@@ -5752,8 +5752,9 @@ static boolean_t zfs_ioc_recv_inject_err;
  */
 static int
 zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
-    nvlist_t *recvprops, nvlist_t *localprops, nvlist_t *hidden_args,
-    boolean_t force, boolean_t heal, boolean_t resumable, int input_fd,
+    boolean_t allow_clone_as_incremental, nvlist_t *recvprops,
+    nvlist_t *localprops, nvlist_t *hidden_args, boolean_t force,
+    boolean_t heal, boolean_t resumable, int input_fd,
     dmu_replay_record_t *begin_record, uint64_t *read_bytes,
     uint64_t *errflags, nvlist_t **errors)
 {
@@ -5780,8 +5781,8 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 
 	noff = off = zfs_file_off(input_fp);
 	error = dmu_recv_begin(tofs, tosnap, begin_record, force, heal,
-	    resumable, localprops, hidden_args, origin, &drc, input_fp,
-	    &off);
+	    resumable, localprops, hidden_args, origin,
+	    allow_clone_as_incremental, &drc, input_fp, &off);
 	if (error != 0)
 		goto out;
 	drc.drc_errors = *errors;
@@ -6142,9 +6143,9 @@ zfs_ioc_recv(zfs_cmd_t *zc)
 	begin_record.drr_payloadlen = 0;
 	begin_record.drr_u.drr_begin = zc->zc_begin_record;
 
-	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvdprops, localprops,
-	    NULL, zc->zc_guid, B_FALSE, B_FALSE, zc->zc_cookie, &begin_record,
-	    &zc->zc_cookie, &zc->zc_obj, &errors);
+	error = zfs_ioc_recv_impl(tofs, tosnap, origin, B_FALSE, recvdprops,
+	    localprops, NULL, zc->zc_guid, B_FALSE, B_FALSE, zc->zc_cookie,
+	    &begin_record, &zc->zc_cookie, &zc->zc_obj, &errors);
 
 	/*
 	 * Now that all props, initial and delayed, are set, report the prop
@@ -6194,18 +6195,19 @@ out:
  * }
  */
 static const zfs_ioc_key_t zfs_keys_recv_new[] = {
-	{"snapname",		DATA_TYPE_STRING,	0},
-	{"props",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
-	{"localprops",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
-	{"origin",		DATA_TYPE_STRING,	ZK_OPTIONAL},
-	{"begin_record",	DATA_TYPE_BYTE_ARRAY,	0},
-	{"input_fd",		DATA_TYPE_INT32,	0},
-	{"force",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
-	{"heal",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
-	{"resumable",		DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
-	{"cleanup_fd",		DATA_TYPE_INT32,	ZK_OPTIONAL},
-	{"action_handle",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
-	{"hidden_args",		DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+	{"snapname",			DATA_TYPE_STRING,	0},
+	{"props",			DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+	{"localprops",			DATA_TYPE_NVLIST,	ZK_OPTIONAL},
+	{"origin",			DATA_TYPE_STRING,	ZK_OPTIONAL},
+	{"allow_clone_as_incremental",	DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"begin_record",		DATA_TYPE_BYTE_ARRAY,	0},
+	{"input_fd",			DATA_TYPE_INT32,	0},
+	{"force",			DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"heal",			DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"resumable",			DATA_TYPE_BOOLEAN,	ZK_OPTIONAL},
+	{"cleanup_fd",			DATA_TYPE_INT32,	ZK_OPTIONAL},
+	{"action_handle",		DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{"hidden_args",			DATA_TYPE_NVLIST,	ZK_OPTIONAL},
 };
 
 static int
@@ -6224,6 +6226,7 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	boolean_t force;
 	boolean_t heal;
 	boolean_t resumable;
+	boolean_t allow_clone_as_incremental;
 	uint64_t read_bytes = 0;
 	uint64_t errflags = 0;
 	int input_fd = -1;
@@ -6256,6 +6259,9 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	heal = nvlist_exists(innvl, "heal");
 	resumable = nvlist_exists(innvl, "resumable");
 
+	allow_clone_as_incremental =
+	    nvlist_exists(innvl, "allow_clone_as_incremental");
+
 	/* we still use "props" here for backwards compatibility */
 	error = nvlist_lookup_nvlist(innvl, "props", &recvprops);
 	if (error && error != ENOENT)
@@ -6269,7 +6275,8 @@ zfs_ioc_recv_new(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	if (error && error != ENOENT)
 		goto out;
 
-	error = zfs_ioc_recv_impl(tofs, tosnap, origin, recvprops, localprops,
+	error = zfs_ioc_recv_impl(tofs, tosnap, origin,
+	    allow_clone_as_incremental, recvprops, localprops,
 	    hidden_args, force, heal, resumable, input_fd, begin_record,
 	    &read_bytes, &errflags, &errors);
 

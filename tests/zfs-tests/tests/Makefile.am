@@ -2326,6 +2326,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/rootpool/rootpool_007_pos.ksh \
 	functional/rootpool/setup.ksh \
 	functional/rsend/cleanup.ksh \
+	functional/rsend/recv_clone_as_incremental.ksh \
 	functional/rsend/recv_dedup_encrypted_zvol.ksh \
 	functional/rsend/recv_dedup.ksh \
 	functional/rsend/recv_dot_name_neg.ksh \
