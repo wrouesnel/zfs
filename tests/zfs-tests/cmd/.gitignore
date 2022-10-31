@@ -45,6 +45,7 @@
 /mmapwrite
 /mmap_write_sync
 /mount_null_source
+/nvlist_packed
 /nvlist_to_lua
 /open_by_fid
 /quotactl_fd
