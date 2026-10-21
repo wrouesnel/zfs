@@ -201,7 +201,8 @@ tests = ['zdb_002_pos', 'zdb_003_pos', 'zdb_004_pos', 'zdb_005_pos',
     'zdb_display_block', 'zdb_encrypted', 'zdb_encrypted_raw',
     'zdb_file_layout_001', 'zdb_file_layout_002', 'zdb_file_layout_003',
     'zdb_file_layout_neg', 'zdb_label_checksum', 'zdb_object_range_neg',
-    'zdb_object_range_pos', 'zdb_objset_id', 'zdb_decompress_zstd',
+    'zdb_object_range_pos', 'zdb_objset_id', 'zdb_parent_cookie',
+    'zdb_decompress_zstd',
     'zdb_recover', 'zdb_recover_2', 'zdb_simulated_ddt_errors', 'zdb_backup',
     'zdb_tunables',
     'zdb_il_saxattr', 'zdb_meta_dnode_damaged']
@@ -269,7 +270,8 @@ tags = ['functional', 'cli_root', 'zfs_destroy']
 
 [tests/functional/cli_root/zfs_diff]
 tests = ['zfs_diff_changes', 'zfs_diff_cliargs', 'zfs_diff_timestamp',
-    'zfs_diff_types', 'zfs_diff_encrypted', 'zfs_diff_mangle']
+    'zfs_diff_types', 'zfs_diff_encrypted', 'zfs_diff_hardlinks',
+    'zfs_diff_mangle']
 tags = ['functional', 'cli_root', 'zfs_diff']
 
 [tests/functional/cli_root/zfs_get]
@@ -827,6 +829,10 @@ tags = ['functional', 'direct']
 [tests/functional/exec]
 tests = ['exec_001_pos', 'exec_002_neg']
 tags = ['functional', 'exec']
+
+[tests/functional/exportfs]
+tests = ['exportfs_cookie_layout', 'exportfs_parent_cookie']
+tags = ['functional', 'exportfs']
 
 [tests/functional/fadvise]
 tests = ['fadvise_dontneed', 'fadvise_willneed', 'fadvise_willneed_limit']

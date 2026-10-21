@@ -324,6 +324,7 @@ ZTS_DATA_FILES = \
 	functional/direct/dio.kshlib \
 	functional/events/events.cfg \
 	functional/events/events_common.kshlib \
+	functional/exportfs/blockfiles/older_module.zsend.bz2 \
 	functional/failmode/failmode.kshlib \
 	functional/fault/fault.cfg \
 	functional/gang_blocks/gang_blocks.kshlib \
@@ -844,6 +845,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zdb/zdb_object_range_neg.ksh \
 	functional/cli_root/zdb/zdb_object_range_pos.ksh \
 	functional/cli_root/zdb/zdb_objset_id.ksh \
+	functional/cli_root/zdb/zdb_parent_cookie.ksh \
 	functional/cli_root/zdb/zdb_recover_2.ksh \
 	functional/cli_root/zdb/zdb_recover.ksh \
 	functional/cli_root/zdb/zdb_simulated_ddt_errors.ksh \
@@ -946,6 +948,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_diff/zfs_diff_changes.ksh \
 	functional/cli_root/zfs_diff/zfs_diff_cliargs.ksh \
 	functional/cli_root/zfs_diff/zfs_diff_encrypted.ksh \
+	functional/cli_root/zfs_diff/zfs_diff_hardlinks.ksh \
 	functional/cli_root/zfs_diff/zfs_diff_mangle.ksh \
 	functional/cli_root/zfs_diff/zfs_diff_timestamp.ksh \
 	functional/cli_root/zfs_diff/zfs_diff_types.ksh \
@@ -1885,6 +1888,8 @@ ZTS_SCRIPT_FILES = \
 	functional/exec/exec_002_neg.ksh \
 	functional/exec/setup.ksh \
 	functional/exportfs/cleanup.ksh \
+	functional/exportfs/exportfs_cookie_layout.ksh \
+	functional/exportfs/exportfs_parent_cookie.ksh \
 	functional/exportfs/exportfs_reconnect_dir.ksh \
 	functional/exportfs/setup.ksh \
 	functional/fadvise/cleanup.ksh \
