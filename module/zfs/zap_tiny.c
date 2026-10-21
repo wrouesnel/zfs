@@ -284,6 +284,7 @@ tzap_addent(zap_name_t *zn, const void *val)
 
 	uint16_t start = zap->zap_m.zap_alloc_next;
 	uint32_t cd = mze_find_unused_cd(zap, zn->zn_hash);
+	zn->zn_cd = cd;
 	/* TinyZAP capacity is small; this must not happen */
 	ASSERT(cd < zap_maxcd(zap));
 

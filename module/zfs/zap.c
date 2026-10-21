@@ -511,10 +511,21 @@ mzap_chunk_entry(zap_t *zap, uint16_t chunkid, uint64_t *valuep)
 
 /* zap_add */
 
-int
-zap_add_by_dnode(dnode_t *dn, const char *key,
+/*
+ * The cookie of an entry: [ cd | hash >> (64 - hashbits) ], as
+ * zap_cursor_serialize() builds it.
+ */
+static uint64_t
+zap_hashcd_to_cookie(zap_t *zap, uint64_t hash, uint32_t cd)
+{
+	int hb = zap_hashbits(zap);
+	return ((hash >> (64 - hb)) | ((uint64_t)cd << hb));
+}
+
+static int
+zap_add_by_dnode_impl(dnode_t *dn, const char *key,
     int integer_size, uint64_t num_integers,
-    const void *val, dmu_tx_t *tx)
+    const void *val, uint64_t *cookiep, dmu_tx_t *tx)
 {
 	zap_t *zap;
 	int err =
@@ -673,7 +684,75 @@ zap_add_by_dnode(dnode_t *dn, const char *key,
 		}
 	}
 	ASSERT(zap == zn->zn_zap);
+	if (err == 0 && cookiep != NULL)
+		*cookiep = zap_hashcd_to_cookie(zap, zn->zn_hash, zn->zn_cd);
 	zap_name_free(zn);
+	zap_unlock(zap, FTAG);
+	return (err);
+}
+
+int
+zap_add_by_dnode(dnode_t *dn, const char *key,
+    int integer_size, uint64_t num_integers,
+    const void *val, dmu_tx_t *tx)
+{
+	return (zap_add_by_dnode_impl(dn, key, integer_size, num_integers,
+	    val, NULL, tx));
+}
+
+int
+zap_add_cookie(objset_t *os, uint64_t zapobj, const char *key,
+    int integer_size, uint64_t num_integers, const void *val,
+    uint64_t *cookiep, dmu_tx_t *tx)
+{
+	dnode_t *dn;
+	int err = dnode_hold(os, zapobj, FTAG, &dn);
+	if (err != 0)
+		return (err);
+	err = zap_add_by_dnode_impl(dn, key, integer_size, num_integers, val,
+	    cookiep, tx);
+	dnode_rele(dn, FTAG);
+	return (err);
+}
+
+int
+zap_lookup_cookie(objset_t *os, uint64_t zapobj, uint64_t cookie,
+    uint64_t *valuep, char *name, uint64_t namelen)
+{
+	zap_t *zap;
+	int err = zap_lock(os, zapobj, NULL, RW_READER, TRUE, FALSE, FTAG,
+	    &zap);
+	if (err != 0)
+		return (err);
+
+	int hb = zap_hashbits(zap);
+	uint64_t hash = cookie << (64 - hb);
+	uint64_t cd = cookie >> hb;
+
+	if (cd >= zap_maxcd(zap)) {
+		err = SET_ERROR(ENOENT);
+	} else if (!zap->zap_ismicro) {
+		err = fzap_lookup_cookie(zap, hash, cd, valuep, name, namelen);
+	} else if (cd > UINT16_MAX) {
+		err = SET_ERROR(ENOENT);
+	} else {
+		zfs_btree_index_t idx;
+		mzap_ent_t mze_tofind;
+		mze_tofind.mze_hash = hash >> 32;
+		mze_tofind.mze_cd = cd;
+		mzap_ent_t *mze = zfs_btree_find(&zap->zap_m.zap_tree,
+		    &mze_tofind, &idx);
+		if (mze == NULL) {
+			err = SET_ERROR(ENOENT);
+		} else if (zap->zap_m.zap_stride > sizeof (uint64_t)) {
+			err = SET_ERROR(EINVAL);
+		} else {
+			const char *ename = mzap_chunk_entry(zap,
+			    mze->mze_chunkid, valuep);
+			if (strlcpy(name, ename, namelen) >= namelen)
+				err = SET_ERROR(ENAMETOOLONG);
+		}
+	}
 	zap_unlock(zap, FTAG);
 	return (err);
 }
@@ -1586,6 +1665,8 @@ EXPORT_SYMBOL(zap_prefetch_uint64);
 EXPORT_SYMBOL(zap_prefetch_object);
 EXPORT_SYMBOL(zap_add);
 EXPORT_SYMBOL(zap_add_by_dnode);
+EXPORT_SYMBOL(zap_add_cookie);
+EXPORT_SYMBOL(zap_lookup_cookie);
 EXPORT_SYMBOL(zap_add_uint64);
 EXPORT_SYMBOL(zap_add_uint64_by_dnode);
 EXPORT_SYMBOL(zap_update);

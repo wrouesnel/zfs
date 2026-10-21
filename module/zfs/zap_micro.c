@@ -623,6 +623,7 @@ mzap_addent(zap_name_t *zn, uint64_t value)
 	uint32_t cd = mze_find_unused_cd(zap, zn->zn_hash);
 	/* given the limited size of the microzap, this can't happen */
 	ASSERT(cd < zap_maxcd(zap));
+	zn->zn_cd = cd;
 
 again:
 	for (uint16_t i = start; i < zap->zap_m.zap_num_chunks; i++) {

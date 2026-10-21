@@ -162,6 +162,12 @@ mock_dnode_block_data(mock_dnode_t *mdn, uint64_t blkid)
 }
 
 uint64_t
+mock_dnode_object(mock_dnode_t *mdn)
+{
+	return (mdn->mdn_dn.dn_object);
+}
+
+uint64_t
 mock_dnode_refcount(mock_dnode_t *mdn)
 {
 	return (mdn->mdn_refcount);
@@ -379,15 +385,25 @@ byteswap_uint64_array(void *buf, size_t size)
 }
 
 /*
- * Various objset+object calls; returning error, as they need to use
- * _by_dnode() variants to get the mock.
+ * For functions without a _by_dnode() variant, a test can pass its
+ * mock_dnode_t cast to objset_t, as dmu_buf_get_objset() returns it.
  */
 int
 dnode_hold(objset_t *os, uint64_t object, const void *tag, dnode_t **dnp)
 {
-	(void) os; (void) object; (void) tag; (void) dnp;
-	return (EIO);
+	dnode_t *dn = (dnode_t *)os;
+
+	if (dn == NULL || object != dn->dn_object)
+		return (EIO);
+	VERIFY(dnode_add_ref(dn, tag));
+	*dnp = dn;
+	return (0);
 }
+
+/*
+ * Various objset+object calls; returning error, as they need to use
+ * _by_dnode() variants to get the mock.
+ */
 
 int
 dmu_object_free(objset_t *os, uint64_t object, dmu_tx_t *tx)

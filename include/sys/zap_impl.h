@@ -352,6 +352,7 @@ typedef struct zap_name {
 	const void *zn_key_norm;
 	int zn_key_norm_numints;
 	uint64_t zn_hash;
+	uint32_t zn_cd;		/* of the entry added for this name */
 	matchtype_t zn_matchtype;
 	int zn_normflags;
 	int zn_normbuf_len;
@@ -559,6 +560,8 @@ int fzap_cursor_retrieve(zap_t *zap, zap_cursor_t *zc, zap_attribute_t *za);
 void fzap_get_stats(zap_t *zap, zap_stats_t *zs);
 int fzap_value_search(zap_t *zap, uint64_t value, uint64_t mask,
     char *name, uint64_t namelen);
+int fzap_lookup_cookie(zap_t *zap, uint64_t hash, uint32_t cd,
+    uint64_t *valuep, char *name, uint64_t namelen);
 void zap_put_leaf(struct zap_leaf *l);
 int fzap_add_cd(zap_name_t *zn, uint64_t integer_size, uint64_t num_integers,
     const void *val, uint32_t cd, dmu_tx_t *tx);

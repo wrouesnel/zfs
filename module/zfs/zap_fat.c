@@ -910,6 +910,7 @@ retry:
 	    integer_size, num_integers, val, &zeh);
 
 	if (err == 0) {
+		zn->zn_cd = zeh.zeh_cd;
 		zap_increment_num_entries(zap, 1, tx);
 	} else if (err == EAGAIN) {
 		err = zap_expand_leaf(zn, l, tx, &l);
@@ -1201,6 +1202,38 @@ fzap_value_search(zap_t *zap, uint64_t value, uint64_t mask, char *name,
 		rw_exit(&zap->zap_rwlock);
 		rw_enter(&zap->zap_rwlock, RW_READER);
 	}
+}
+
+/*
+ * Read the value and name of the entry with this hash and cd (see
+ * zap_lookup_cookie()).
+ */
+int
+fzap_lookup_cookie(zap_t *zap, uint64_t hash, uint32_t cd, uint64_t *valuep,
+    char *name, uint64_t namelen)
+{
+	zap_leaf_t *l;
+	zap_entry_handle_t zeh;
+
+	ASSERT(RW_LOCK_HELD(&zap->zap_rwlock));
+
+	int err = zap_deref_leaf(zap, hash, NULL, RW_READER, &l);
+	if (err != 0)
+		return (err);
+	err = zap_leaf_lookup_hashcd(l, hash, cd, &zeh);
+	if (err == 0 && (zeh.zeh_integer_size != 8 ||
+	    zeh.zeh_num_integers != 1))
+		err = SET_ERROR(EINVAL);
+	if (err == 0)
+		err = zap_entry_read(&zeh, 8, 1, valuep);
+	if (err == 0) {
+		err = zap_entry_read_name(zap, &zeh, MIN(namelen, UINT16_MAX),
+		    name);
+		if (err == EOVERFLOW)
+			err = SET_ERROR(ENAMETOOLONG);
+	}
+	zap_put_leaf(l);
+	return (err);
 }
 
 static void

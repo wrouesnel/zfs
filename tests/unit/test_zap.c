@@ -1311,6 +1311,175 @@ test_cursor_release_one(const MunitParameter params[], void *data)
 
 /* ========== */
 
+/*
+ * zap_add_cookie, zap_lookup_cookie: an entry's cookie finds its value and
+ * name, and stays the same when the ZAP is upgraded.
+ */
+static MunitResult
+test_zap_cookie(const MunitParameter params[], void *data)
+{
+	(void) data;
+
+	dnode_t *dn = mock_zap_create_params(params, "type");
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+
+	/* mock_dmu's dnode_hold() takes the mock dnode as the objset */
+	objset_t *os = (objset_t *)dn;
+	uint64_t obj = mock_dnode_object((mock_dnode_t *)dn);
+	uint64_t refcount = mock_dnode_refcount((mock_dnode_t *)dn);
+
+	enum { NENTS = 24 };
+	char keys[NENTS][116];	/* longest name in a 128-byte TinyZAP chunk */
+	size_t maxsz = strcmp(munit_parameters_get(params, "type"),
+	    "micro") == 0 ? MZAP_NAME_LEN : sizeof (keys[0]);
+	uint64_t vals[NENTS], cookies[NENTS];
+	uint64_t v, c;
+	char name[ZAP_MAXNAMELEN];
+
+	/* The last entry's name is the longest. The index keeps them unique. */
+	for (int i = 0; i < NENTS; i++) {
+		size_t sz = i == NENTS - 1 ? maxsz :
+		    munit_rand_int_range(4, maxsz);
+		unit_rand_str(keys[i], sz);
+		keys[i][0] = 'a' + i;
+		vals[i] = unit_rand_uint64();
+		cookies[i] = ZAP_COOKIE_NONE;
+		unit_ok(zap_add_cookie(os, obj, keys[i], sizeof (uint64_t), 1,
+		    &vals[i], &cookies[i], tx));
+		unit_ne(cookies[i], ZAP_COOKIE_NONE);
+	}
+	unit_true(mock_zap_is_params(dn, params, "type"));
+
+	/* The second pass is after an upgrade to a fat ZAP. */
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < NENTS; i++) {
+			c = cookies[i];
+			v = ~vals[i];
+			unit_ok(zap_lookup_cookie(os, obj, c, &v, name,
+			    sizeof (name)));
+			unit_eq(v, vals[i]);
+			unit_str_eq(name, keys[i]);
+
+			/* No room for the NUL; the value is still returned. */
+			v = ~vals[i];
+			unit_err(zap_lookup_cookie(os, obj, c, &v, name,
+			    strlen(keys[i])), ENAMETOOLONG);
+			unit_eq(v, vals[i]);
+		}
+		if (pass == 0) {
+			uint16_t upgrade = 0;
+			unit_ok(zap_add_by_dnode(dn, "_upgrade",
+			    sizeof (upgrade), 1, &upgrade, tx));
+			unit_true(mock_zap_is_fatzap(dn));
+		}
+	}
+
+	/* The cookie of a removed entry finds nothing. */
+	unit_ok(zap_remove_by_dnode(dn, keys[0], tx));
+	unit_err(zap_lookup_cookie(os, obj, cookies[0], &v, name,
+	    sizeof (name)), ENOENT);
+
+	unit_eq(refcount, mock_dnode_refcount((mock_dnode_t *)dn));
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
+/*
+ * Cookies of names that have the same hash, as names that differ only in case
+ * do in a normalized ZAP: only the cd in the cookie tells them apart.
+ */
+static MunitResult
+test_zap_cookie_collision(const MunitParameter params[], void *data)
+{
+	(void) data;
+
+	dnode_t *dn =
+	    mock_zap_create_norm_params(params, "type", U8_TEXTPREP_TOUPPER);
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	objset_t *os = (objset_t *)dn;
+	uint64_t obj = mock_dnode_object((mock_dnode_t *)dn);
+
+	enum { NENTS = 8 };	/* the case variants of three letters */
+	char keys[NENTS][16];
+	uint64_t cookies[NENTS];
+	uint64_t v, c;
+	char name[ZAP_MAXNAMELEN];
+
+	for (uint64_t i = 0; i < NENTS; i++) {
+		snprintf(keys[i], sizeof (keys[i]), "%c%c%c-samehash",
+		    (i & 1) ? 'A' : 'a', (i & 2) ? 'B' : 'b',
+		    (i & 4) ? 'C' : 'c');
+		unit_ok(zap_add_cookie(os, obj, keys[i], sizeof (uint64_t), 1,
+		    &i, &cookies[i], tx));
+		for (int j = 0; j < i; j++)
+			unit_ne(cookies[i], cookies[j]);
+	}
+	unit_true(mock_zap_is_params(dn, params, "type"));
+
+	/* The second pass is after an upgrade to a fat ZAP. */
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < NENTS; i++) {
+			unit_ok(zap_lookup_cookie(os, obj, cookies[i], &v,
+			    name, sizeof (name)));
+			unit_eq(v, i);
+			unit_str_eq(name, keys[i]);
+		}
+
+		/* A removed one isn't mistaken for one of the others. */
+		uint64_t gone = 3 + pass;
+		unit_ok(zap_remove_norm_by_dnode(dn, keys[gone],
+		    MT_MATCH_CASE, tx));
+		unit_err(zap_lookup_cookie(os, obj, cookies[gone], &v, name,
+		    sizeof (name)), ENOENT);
+
+		/* Added again, it gets the unused cd, so the same cookie. */
+		unit_ok(zap_add_cookie(os, obj, keys[gone], sizeof (uint64_t),
+		    1, &gone, &c, tx));
+		unit_eq(c, cookies[gone]);
+
+		if (pass == 0) {
+			uint16_t upgrade = 0;
+			unit_ok(zap_add_by_dnode(dn, "_upgrade",
+			    sizeof (upgrade), 1, &upgrade, tx));
+			unit_true(mock_zap_is_fatzap(dn));
+		}
+	}
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
+/* zap_lookup_cookie: a TinyZAP whose values are several integers. */
+static MunitResult
+test_zap_cookie_multi_int(const MunitParameter params[], void *data)
+{
+	(void) params; (void) data;
+
+	mock_dnode_t *mdn = mock_dnode_create(4096, DMU_OT_DIRECTORY_CONTENTS);
+	dnode_t *dn = (dnode_t *)mdn;
+	objset_t *os = (objset_t *)mdn;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	mzap_create_impl(dn, 0, 0, tx);
+
+	uint64_t obj = mock_dnode_object(mdn);
+	uint64_t vals[2] = { 1, 2 }, v, c;
+	char name[ZAP_MAXNAMELEN];
+	unit_ok(zap_add_cookie(os, obj, "two_ints",
+	    sizeof (uint64_t), 2, vals, &c, tx));
+	unit_true(mock_zap_is_tinyzap(dn));
+	unit_err(zap_lookup_cookie(os, obj, c, &v, name,
+	    sizeof (name)), EINVAL);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
 /* zap_value_search: find key with given uint64 value. */
 static MunitResult
 test_zap_value_search(const MunitParameter params[], void *data)
@@ -2032,6 +2201,12 @@ static const MunitTest zap_tests[] = {
 	    "cursor_release_empty",	test_cursor_release_empty),
 	UNIT_TEST_ZAP_TYPES(
 	    "cursor_release_one",	test_cursor_release_one),
+
+	UNIT_TEST_ZAP_TYPES(
+	    "zap_cookie",		test_zap_cookie),
+	UNIT_TEST_ZAP_TYPES(
+	    "zap_cookie_collision",	test_zap_cookie_collision),
+	UNIT_TEST("zap_cookie_multi_int", test_zap_cookie_multi_int, NULL),
 
 	UNIT_TEST_ZAP_TYPES(
 	    "zap_value_search",		test_zap_value_search),
