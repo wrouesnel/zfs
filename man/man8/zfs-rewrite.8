@@ -12,7 +12,7 @@
 .\" Copyright (c) 2025 iXsystems, Inc.
 .\" Copyright (c) 2025, Klara, Inc.
 .\"
-.Dd November 3, 2026
+.Dd December 31, 2026
 .Dt ZFS-REWRITE 8
 .Os
 .
@@ -25,6 +25,11 @@
 .Oo Fl CPSWrvx Ns Oc
 .Op Fl l Ar length
 .Op Fl o Ar offset
+.Ar file Ns | Ns Ar directory Ns …
+.Nm zfs
+.Cm rewrite
+.Fl N
+.Oo Fl rvx Ns Oc
 .Ar file Ns | Ns Ar directory Ns …
 .
 .Sh DESCRIPTION
@@ -40,6 +45,39 @@ Skip blocks that are shared via block cloning (BRT).
 Cloned blocks are referenced by multiple files or datasets.
 Rewriting these blocks would create separate copies and increase space usage.
 This flag prevents such expansion by skipping cloned blocks.
+.It Fl N
+Rewrite no data; only record, for each file and directory, the position
+of its entry in its parent directory, if it doesn't have it or has an
+outdated one.
+ZFS records this hint when a file or directory is created, linked or renamed,
+and uses it to find the object's name without searching the directory, as
+the Linux NFS server does to reconnect directory file handles.
+Objects linked by an implementation that doesn't record it, such as older
+versions of ZFS, don't have it.
+The
+.Sy dirent_name
+kstat shows whether that matters: it counts the names found by the hint
+.Pq Sy cookie_hits
+and the searches of a directory
+.Pq Sy searches ,
+because the hint was outdated
+.Pq Sy cookie_stale
+or missing
+.Pq Sy cookie_missing .
+Directories given as arguments are included, and with
+.Fl r
+so are the directories found under them.
+Symbolic links are skipped, since they don't have the hint.
+A file or directory whose extended attributes leave no room for the hint
+next to its other attributes stays without it, which isn't an error.
+Nor is it an error if the hint can't be recorded because the directory in
+which a file was last linked no longer holds it, as when the newest of its
+hard links was removed: the file is left as it is.
+One in the format of file system versions before 5 can't have it, which is
+reported as an error; it is converted when its attributes are next changed
+after the file system was upgraded.
+Needs write permission on each object, as rewriting its data does.
+Cannot be combined with the options that rewrite data.
 .It Fl P
 Perform physical rewrite, preserving logical birth time of blocks.
 By default, rewrite updates logical birth times, making blocks appear
@@ -89,7 +127,8 @@ Start at this offset in bytes.
 .It Fl r
 Recurse into directories.
 .It Fl v
-Print names of all successfully rewritten files.
+Print names of all successfully rewritten files
+.Pq and directories, with Fl N .
 .It Fl x
 Don't cross file system mount points when recursing.
 .El

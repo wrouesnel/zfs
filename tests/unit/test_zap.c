@@ -1312,8 +1312,8 @@ test_cursor_release_one(const MunitParameter params[], void *data)
 /* ========== */
 
 /*
- * zap_add_cookie, zap_lookup_cookie: an entry's cookie finds its value and
- * name, and stays the same when the ZAP is upgraded.
+ * zap_add_cookie, zap_cookie_by_name, zap_lookup_cookie: an entry's cookie
+ * finds its value and name, and stays the same when the ZAP is upgraded.
  */
 static MunitResult
 test_zap_cookie(const MunitParameter params[], void *data)
@@ -1353,7 +1353,9 @@ test_zap_cookie(const MunitParameter params[], void *data)
 	/* The second pass is after an upgrade to a fat ZAP. */
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < NENTS; i++) {
-			c = cookies[i];
+			unit_ok(zap_cookie_by_name(os, obj, keys[i], &c));
+			unit_eq(c, cookies[i]);
+
 			v = ~vals[i];
 			unit_ok(zap_lookup_cookie(os, obj, c, &v, name,
 			    sizeof (name)));
@@ -1374,10 +1376,16 @@ test_zap_cookie(const MunitParameter params[], void *data)
 		}
 	}
 
+	/* Not one 8-byte integer. */
+	unit_ok(zap_cookie_by_name(os, obj, "_upgrade", &c));
+	unit_err(zap_lookup_cookie(os, obj, c, &v, name, sizeof (name)),
+	    EINVAL);
+
 	/* The cookie of a removed entry finds nothing. */
 	unit_ok(zap_remove_by_dnode(dn, keys[0], tx));
 	unit_err(zap_lookup_cookie(os, obj, cookies[0], &v, name,
 	    sizeof (name)), ENOENT);
+	unit_err(zap_cookie_by_name(os, obj, keys[0], &c), ENOENT);
 
 	unit_eq(refcount, mock_dnode_refcount((mock_dnode_t *)dn));
 	mock_tx_destroy((mock_dmu_tx_t *)tx);

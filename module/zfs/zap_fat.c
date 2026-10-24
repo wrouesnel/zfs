@@ -1205,6 +1205,30 @@ fzap_value_search(zap_t *zap, uint64_t value, uint64_t mask, char *name,
 }
 
 /*
+ * Return the hash and cd of the entry named by zn (see zap_cookie_by_name()).
+ */
+int
+fzap_lookup_hashcd(zap_name_t *zn, uint64_t *hashp, uint32_t *cdp)
+{
+	zap_leaf_t *l;
+	zap_entry_handle_t zeh;
+
+	ASSERT(RW_LOCK_HELD(&zn->zn_zap->zap_rwlock));
+
+	int err = zap_deref_leaf(zn->zn_zap, zn->zn_hash, NULL, RW_READER,
+	    &l);
+	if (err != 0)
+		return (err);
+	err = zap_leaf_lookup(l, zn, &zeh);
+	if (err == 0) {
+		*hashp = zeh.zeh_hash;
+		*cdp = zeh.zeh_cd;
+	}
+	zap_put_leaf(l);
+	return (err);
+}
+
+/*
  * Read the value and name of the entry with this hash and cd (see
  * zap_lookup_cookie()).
  */

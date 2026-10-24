@@ -757,6 +757,50 @@ zap_lookup_cookie(objset_t *os, uint64_t zapobj, uint64_t cookie,
 	return (err);
 }
 
+/* The cookie of the entry named by zn. */
+static int
+zap_name_cookie(zap_name_t *zn, uint64_t *cookiep)
+{
+	zap_t *zap = zn->zn_zap;
+	uint64_t hash;
+	uint32_t cd;
+
+	if (zap->zap_ismicro) {
+		zfs_btree_index_t idx;
+		mzap_ent_t *mze = mze_find(zn, &idx);
+		if (mze == NULL)
+			return (SET_ERROR(ENOENT));
+		hash = (uint64_t)mze->mze_hash << 32;
+		cd = mze->mze_cd;
+	} else {
+		int err = fzap_lookup_hashcd(zn, &hash, &cd);
+		if (err != 0)
+			return (err);
+	}
+	*cookiep = zap_hashcd_to_cookie(zap, hash, cd);
+	return (0);
+}
+
+int
+zap_cookie_by_name(objset_t *os, uint64_t zapobj, const char *name,
+    uint64_t *cookiep)
+{
+	zap_t *zap;
+	int err = zap_lock(os, zapobj, NULL, RW_READER, TRUE, FALSE, FTAG,
+	    &zap);
+	if (err != 0)
+		return (err);
+	zap_name_t *zn = zap_name_alloc_str(zap, name, 0);
+	if (zn == NULL) {
+		zap_unlock(zap, FTAG);
+		return (SET_ERROR(ENOTSUP));
+	}
+	err = zap_name_cookie(zn, cookiep);
+	zap_name_free(zn);
+	zap_unlock(zap, FTAG);
+	return (err);
+}
+
 int
 zap_add(objset_t *os, uint64_t zapobj, const char *key,
     int integer_size, uint64_t num_integers,
@@ -1667,6 +1711,7 @@ EXPORT_SYMBOL(zap_add);
 EXPORT_SYMBOL(zap_add_by_dnode);
 EXPORT_SYMBOL(zap_add_cookie);
 EXPORT_SYMBOL(zap_lookup_cookie);
+EXPORT_SYMBOL(zap_cookie_by_name);
 EXPORT_SYMBOL(zap_add_uint64);
 EXPORT_SYMBOL(zap_add_uint64_by_dnode);
 EXPORT_SYMBOL(zap_update);
