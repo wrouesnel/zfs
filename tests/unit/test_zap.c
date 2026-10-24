@@ -1346,6 +1346,76 @@ test_zap_value_search(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/* The first entry with this value that a cursor finds. */
+static void
+cursor_value_search(dnode_t *dn, uint64_t value, char *name, size_t namelen)
+{
+	zap_cursor_t zc;
+	zap_attribute_t *za = zap_attribute_alloc();
+
+	name[0] = '\0';
+	for (zap_cursor_init_by_dnode(&zc, dn);
+	    zap_cursor_retrieve(&zc, za) == 0; zap_cursor_advance(&zc)) {
+		if (za->za_first_integer == value) {
+			strlcpy(name, za->za_name, namelen);
+			break;
+		}
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+}
+
+/*
+ * zap_value_search: with several matches the first in hash order is found,
+ * as by a cursor, whatever order they were added in.  zfs diff relies on it:
+ * it compares the names found for a file in two snapshots.
+ */
+static MunitResult
+test_zap_value_search_order(const MunitParameter params[], void *data)
+{
+	(void) data;
+
+	dnode_t *dn = mock_zap_create_params(params, "type");
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+
+	uint64_t v = 1;
+	char keys[100][17];
+	for (int i = 0; i < ARRAY_SIZE(keys); i++) {
+		unit_rand_str(keys[i], sizeof (keys[i]));
+		unit_ok(zap_add_by_dnode(dn, keys[i], sizeof (uint64_t), 1,
+		    &v, tx));
+	}
+
+	/*
+	 * Remove the first match and add it again, which moves it behind the
+	 * others wherever the order of adding matters; it must still be the
+	 * first.  Then remove it for good, and go on with the next one.
+	 */
+	for (int i = 0; i < ARRAY_SIZE(keys); i++) {
+		char first[ZAP_MAXNAMELEN], name[ZAP_MAXNAMELEN];
+
+		cursor_value_search(dn, v, first, sizeof (first));
+		unit_ok(zap_value_search_by_dnode(dn, v, 0, name,
+		    sizeof (name)));
+		unit_str_eq(name, first);
+
+		unit_ok(zap_remove_by_dnode(dn, first, tx));
+		unit_ok(zap_add_by_dnode(dn, first, sizeof (uint64_t), 1,
+		    &v, tx));
+		unit_ok(zap_value_search_by_dnode(dn, v, 0, name,
+		    sizeof (name)));
+		unit_str_eq(name, first);
+
+		unit_ok(zap_remove_by_dnode(dn, first, tx));
+	}
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	unit_true(mock_zap_is_params(dn, params, "type"));
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
 /* zap_value_search: value masks */
 static MunitResult
 test_zap_value_search_mask(const MunitParameter params[], void *data)
@@ -1965,6 +2035,8 @@ static const MunitTest zap_tests[] = {
 
 	UNIT_TEST_ZAP_TYPES(
 	    "zap_value_search",		test_zap_value_search),
+	UNIT_TEST_ZAP_TYPES(
+	    "zap_value_search_order",	test_zap_value_search_order),
 	UNIT_TEST_ZAP_TYPES(
 	    "zap_value_search_mask",	test_zap_value_search_mask),
 
