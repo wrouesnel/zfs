@@ -243,6 +243,23 @@ zpl_generic_permission(const zidmap_t *idmap, struct inode *ip, int mask)
 }
 
 /*
+ * The idmap of the mount a file was opened through, for permission checks
+ * that must see inode ownership as that mount presents it.
+ */
+static inline zidmap_t *
+zpl_file_mnt_idmap(struct file *filp)
+{
+#if defined(HAVE_IDMAP_MNTIDMAP)
+	return ((zidmap_t *)file_mnt_idmap(filp));
+#elif defined(HAVE_IDMAP_USERNS)
+	return ((zidmap_t *)file_mnt_user_ns(filp));
+#else
+	(void) filp;
+	return (zfs_init_idmap);
+#endif
+}
+
+/*
  * True if the mount a file was opened through is read-only, as a
  * read-only bind mount of a writable file system is.  mnt_want_write_file()
  * would also hold off a remount, but it is GPL-only.
