@@ -191,7 +191,8 @@ tags = ['functional', 'luks']
 
 [tests/functional/mmap:Linux]
 tests = ['mmap_libaio_001_pos', 'mmap_resume_recv_readahead',
-    'mmap_resume_rollback_readahead', 'mmap_sync_001_pos']
+    'mmap_resume_rollback_readahead', 'mmap_rollback_deadlock',
+    'mmap_sync_001_pos']
 tags = ['functional', 'mmap']
 
 [tests/functional/mmp:Linux]
