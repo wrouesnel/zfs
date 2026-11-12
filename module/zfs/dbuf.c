@@ -2365,6 +2365,41 @@ dbuf_dirty_lightweight(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx)
 	return (dr);
 }
 
+/*
+ * For testing, after dbuf_dirty() has published the first dirty record of
+ * an L0 block of a data object that is not on disk (such as a new block past
+ * dn_maxblkid), sleep this many milliseconds before going on, and note it in
+ * the debug log.  This widens the window in which other threads can see the
+ * new dirty block before dbuf_dirty() has updated the dnode for it.
+ */
+static uint_t dbuf_dirty_new_block_delay_ms = 0;
+
+static void
+dbuf_dirty_new_block_delay(dmu_buf_impl_t *db, dnode_t *dn)
+{
+	if (db->db_level != 0 || db->db_blkid == DMU_BONUS_BLKID ||
+	    db->db_blkid == DMU_SPILL_BLKID || DMU_OT_IS_METADATA(dn->dn_type))
+		return;
+
+	if (db->db_blkptr != NULL) {
+		db_lock_type_t dblt = dmu_buf_lock_parent(db, RW_READER, FTAG);
+		boolean_t hole = BP_IS_HOLE(db->db_blkptr);
+		dmu_buf_unlock_parent(db, dblt, FTAG);
+		if (!hole)
+			return;
+	}
+
+	spa_t *spa = dn->dn_objset->os_spa;
+	zfs_dbgmsg("dbuf_dirty: delaying %u ms: spa %s guid %llu objset %llu "
+	    "object %llu blkid %llu maxblkid %llu",
+	    dbuf_dirty_new_block_delay_ms, spa_name(spa),
+	    (u_longlong_t)spa_guid(spa),
+	    (u_longlong_t)dmu_objset_id(dn->dn_objset),
+	    (u_longlong_t)db->db.db_object, (u_longlong_t)db->db_blkid,
+	    (u_longlong_t)dn->dn_maxblkid);
+	delay(MSEC_TO_TICK(dbuf_dirty_new_block_delay_ms));
+}
+
 dbuf_dirty_record_t *
 dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 {
@@ -2525,6 +2560,9 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 	ASSERT3U(db->db_dirtycnt, <=, 3);
 
 	mutex_exit(&db->db_mtx);
+
+	if (dbuf_dirty_new_block_delay_ms != 0 && dr_head == NULL)
+		dbuf_dirty_new_block_delay(db, dn);
 
 	if (db->db_blkid == DMU_BONUS_BLKID ||
 	    db->db_blkid == DMU_SPILL_BLKID) {
@@ -5676,3 +5714,7 @@ ZFS_MODULE_PARAM(zfs_dbuf, dbuf_, metadata_cache_shift, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_dbuf, dbuf_, mutex_cache_shift, UINT, ZMOD_RD,
 	"Set size of dbuf cache mutex array as log2 shift.");
+
+ZFS_MODULE_PARAM(zfs_dbuf, dbuf_, dirty_new_block_delay_ms, UINT, ZMOD_RW,
+	"Delay after dirtying a new data block, before updating its dnode "
+	"(testing)");

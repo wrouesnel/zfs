@@ -73,6 +73,14 @@ When set to
 .Sy 0
 the array is dynamically sized based on total system memory.
 .
+.It Sy dbuf_dirty_new_block_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+When non-zero, after the first dirty record of a level-0 block of a data
+object that is not on disk
+.Pq such as a new block past the end of the object
+is published, wait this many milliseconds before updating the object for it,
+and note it in the debug log.
+This option is used by the test suite to trigger race conditions.
+.
 .It Sy dmu_object_alloc_chunk_shift Ns = Ns Sy 7 Po 128 Pc Pq uint
 dnode slots allocated in a single operation as a power of 2.
 The default value minimizes lock contention for the bulk operation performed.
