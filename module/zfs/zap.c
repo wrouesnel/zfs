@@ -1304,7 +1304,9 @@ zap_increment(objset_t *os, uint64_t zapobj, const char *name, int64_t delta,
  * Find the name of an entry whose value, masked, equals value & mask.  This
  * is a linear search (the ZAP is indexed by name), so it takes the locks
  * once per leaf rather than going through a cursor, which takes them for
- * every entry.
+ * every entry.  A matching entry whose name doesn't fit in namelen is
+ * skipped, so that a shorter one (another hard link) is found if there is
+ * one; ENAMETOOLONG means that there are matches, but none fits.
  */
 static int
 zap_value_search_impl(zap_t *zap, uint64_t value, uint64_t mask,
@@ -1316,16 +1318,20 @@ zap_value_search_impl(zap_t *zap, uint64_t value, uint64_t mask,
 	if (!zap->zap_ismicro)
 		return (fzap_value_search(zap, value, mask, name, namelen));
 
+	boolean_t toolong = B_FALSE;
 	for (uint16_t i = 0; i < zap->zap_m.zap_num_chunks; i++) {
 		uint64_t v;
 		const char *ename = mzap_chunk_entry(zap, i, &v);
 		if (ename[0] == '\0' || (v & mask) != (value & mask))
 			continue;
-		if (strlcpy(name, ename, namelen) >= namelen)
-			return (SET_ERROR(ENAMETOOLONG));
+		if (strnlen(ename, namelen) >= namelen) {
+			toolong = B_TRUE;
+			continue;
+		}
+		(void) strlcpy(name, ename, namelen);
 		return (0);
 	}
-	return (SET_ERROR(ENOENT));
+	return (SET_ERROR(toolong ? ENAMETOOLONG : ENOENT));
 }
 
 int
