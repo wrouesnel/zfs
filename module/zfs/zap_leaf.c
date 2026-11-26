@@ -528,17 +528,19 @@ zap_leaf_lookup_closest(zap_leaf_t *l,
 
 /*
  * Find the first entry, in the order of a cursor (hash, then cd), whose
- * first integer, masked, equals value & mask.  Unlike stepping a cursor
- * through the leaf (zap_leaf_lookup_closest() for each entry), this walks
- * the hash chains once.  The chains are in hash order, but each is sorted
- * by cd only, so the whole chain of the first match is searched.  The value
- * is read as zap_cursor_retrieve() reads za_first_integer: 0 for an entry
- * with no integers, and entries with integers wider than 8 bytes never
- * match.
+ * first integer, masked, equals value & mask and whose name fits in
+ * max_name_numints integers.  Matching entries with longer names are
+ * skipped, and *toolong set, so that a caller looking for a name that fits a
+ * buffer can still find a shorter one.  Unlike stepping a cursor through the
+ * leaf (zap_leaf_lookup_closest() for each entry), this walks the hash
+ * chains once.  The chains are in hash order, but each is sorted by cd only,
+ * so the whole chain of the first match is searched.  The value is read as
+ * zap_cursor_retrieve() reads za_first_integer: 0 for an entry with no
+ * integers, and entries with integers wider than 8 bytes never match.
  */
 int
 zap_leaf_value_search(zap_leaf_t *l, uint64_t value, uint64_t mask,
-    zap_entry_handle_t *zeh)
+    uint64_t max_name_numints, boolean_t *toolong, zap_entry_handle_t *zeh)
 {
 	struct zap_leaf_entry *le;
 	boolean_t found = B_FALSE;
@@ -563,6 +565,10 @@ zap_leaf_value_search(zap_leaf_t *l, uint64_t value, uint64_t mask,
 			}
 			if ((v & mask) != (value & mask))
 				continue;
+			if (le->le_name_numints > max_name_numints) {
+				*toolong = B_TRUE;
+				continue;
+			}
 			if (found && (le->le_hash > zeh->zeh_hash ||
 			    (le->le_hash == zeh->zeh_hash &&
 			    le->le_cd > zeh->zeh_cd)))

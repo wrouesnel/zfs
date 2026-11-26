@@ -1307,7 +1307,10 @@ zap_increment(objset_t *os, uint64_t zapobj, const char *name, int64_t delta,
  * every entry.  If several entries match (hard links), the first one in hash
  * order is returned, as a cursor would find it: zfs diff compares the names
  * found in two snapshots, so the choice must depend only on the entries, not
- * on the order in which they were added.
+ * on the order in which they were added.  A matching entry whose name
+ * doesn't fit in namelen is skipped, so that a shorter one (another hard
+ * link) is found if there is one; ENAMETOOLONG means that there are matches,
+ * but none fits.
  */
 static int
 zap_value_search_impl(zap_t *zap, uint64_t value, uint64_t mask,
@@ -1319,6 +1322,7 @@ zap_value_search_impl(zap_t *zap, uint64_t value, uint64_t mask,
 	if (!zap->zap_ismicro)
 		return (fzap_value_search(zap, value, mask, name, namelen));
 
+	boolean_t toolong = B_FALSE;
 	zfs_btree_index_t idx;
 	for (mzap_ent_t *mze = zfs_btree_first(&zap->zap_m.zap_tree, &idx);
 	    mze != NULL; mze = zfs_btree_next(&zap->zap_m.zap_tree, &idx,
@@ -1327,11 +1331,14 @@ zap_value_search_impl(zap_t *zap, uint64_t value, uint64_t mask,
 		const char *ename = mzap_chunk_entry(zap, mze->mze_chunkid, &v);
 		if ((v & mask) != (value & mask))
 			continue;
-		if (strlcpy(name, ename, namelen) >= namelen)
-			return (SET_ERROR(ENAMETOOLONG));
+		if (strnlen(ename, namelen) >= namelen) {
+			toolong = B_TRUE;
+			continue;
+		}
+		(void) strlcpy(name, ename, namelen);
 		return (0);
 	}
-	return (SET_ERROR(ENOENT));
+	return (SET_ERROR(toolong ? ENAMETOOLONG : ENOENT));
 }
 
 int
