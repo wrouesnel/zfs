@@ -1892,6 +1892,7 @@ ZTS_SCRIPT_FILES = \
 	functional/exportfs/exportfs_cookie_layout.ksh \
 	functional/exportfs/exportfs_parent_cookie.ksh \
 	functional/exportfs/exportfs_reconnect_dir.ksh \
+	functional/exportfs/exportfs_reconnect_file_longname.ksh \
 	functional/exportfs/setup.ksh \
 	functional/fadvise/cleanup.ksh \
 	functional/fadvise/fadvise_dontneed.ksh \
