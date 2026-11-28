@@ -2068,6 +2068,7 @@ ZTS_SCRIPT_FILES = \
 	functional/mmap/mmap_sync_error.ksh \
 	functional/mmap/mmap_sync_truncate.ksh \
 	functional/mmap/mmap_write_001_pos.ksh \
+	functional/mmap/mmap_write_selfmap.ksh \
 	functional/mmap/mmap_ftruncate.ksh \
 	functional/mmap/mmap_read_truncate.ksh \
 	functional/mmap/mmap_cached_rollback.ksh \
