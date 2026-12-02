@@ -34,8 +34,9 @@
 #
 # STRATEGY:
 #	1. Create a draid1 pool where every redundancy group spans every disk.
-#	2. Write a file with known contents.
-#	3. Disable the scrub which normally follows a sequential rebuild.
+#	2. Write a file with known contents, in one txg (see below).
+#	3. Disable the scrub which normally follows a sequential rebuild,
+#	   use small rebuild reads and don't aggregate reads (see below).
 #	4. Inject read corruption on disk Q, fault disk X and sequentially
 #	   rebuild X to the distributed spare.  The spare's copy of the columns
 #	   rebuilt from corrupted reads of Q is silently wrong.
@@ -67,6 +68,9 @@ function cleanup
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
 	rm -f $REF_FILE ${VDEV_PREFIX}.*
 	log_must restore_tunable REBUILD_SCRUB_ENABLED
+	log_must restore_tunable REBUILD_MAX_SEGMENT
+	log_must restore_tunable VDEV_AGGREGATION_LIMIT_NONROT
+	restore_tunable SPA_ASIZE_INFLATION
 }
 
 log_onexit cleanup
@@ -88,12 +92,36 @@ done
 log_must zpool create -f -O compression=off -O recordsize=128k \
     -O atime=off $TESTPOOL draid1:2d:4c:1s ${DISKS[@]}
 
+# Write the whole file in one txg.  The default spa_asize_inflation makes
+# the write wait for a new txg after about 32M on this small pool, and the
+# file then spans several txgs.  Only the txgs in which the scrub fails a
+# repair write to X end up in X's DTL, and the resilver only reads the
+# blocks born in those txgs.  A txg whose damaged blocks were all
+# unrecoverable was left out, and so were the blocks to compare.
+log_must save_tunable SPA_ASIZE_INFLATION
+log_must set_tunable32 SPA_ASIZE_INFLATION 6
 log_must dd if=/dev/urandom of=$REF_FILE bs=1M count=64
 log_must cp $REF_FILE /$TESTPOOL/file
 log_must zpool sync $TESTPOOL
+log_must restore_tunable SPA_ASIZE_INFLATION
 
 log_must save_tunable REBUILD_SCRUB_ENABLED
 log_must set_tunable32 REBUILD_SCRUB_ENABLED 0
+
+# zinject's corrupt flips one bit per read of Q, so each rebuild read
+# damages at most one block's copy on the spare.  With the default 1M
+# rebuild segment that left as few as no unrecoverable blocks, and then
+# the resilver had nothing to compare (more often with larger segments).
+# Small rebuild reads damage dozens of blocks on every run.
+log_must save_tunable REBUILD_MAX_SEGMENT
+log_must set_tunable64 REBUILD_MAX_SEGMENT 131072
+
+# For the same reason, don't aggregate reads: an aggregated read of Q is
+# corrupted once, in its first block only, so the scrub and the resilver
+# see Q's copy of some blocks intact, and which ones varies from run to
+# run.  The resilver then repairs those blocks without comparing.
+log_must save_tunable VDEV_AGGREGATION_LIMIT_NONROT
+log_must set_tunable32 VDEV_AGGREGATION_LIMIT_NONROT 0
 
 # X = DISKS[1] is faulted and spared, Q = DISKS[2] returns corrupted reads.
 log_must zinject -d ${DISKS[2]} -e corrupt -T read -f 100 $TESTPOOL
@@ -117,12 +145,10 @@ log_note "retry compare mismatches during resilver: " \
     "$((after_mis - before_mis))"
 log_must check_pool_status $TESTPOOL "scan" "with 0 errors"
 
-# It can happen sometimes when file's data on dRAID spare under
-# disk X turns out not to be corrupted. In this case the test is not
-# actually testing anything and can be skipped. That's why we have it
-# added to the the maybe list at zts-report.py.in.
+# Without mismatches the resilver never compared the copies under the
+# spare, and the test would not test what it claims.
 if (( after_mis <= before_mis )); then
-	log_unsupported "No retry compare mismatches were recorded during resilver"
+	log_fail "No retry compare mismatches were recorded during resilver"
 fi
 
 log_must zinject -c all
