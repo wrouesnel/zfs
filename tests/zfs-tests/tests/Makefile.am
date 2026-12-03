@@ -2068,6 +2068,7 @@ ZTS_SCRIPT_FILES = \
 	functional/mmap/mmap_read_truncate.ksh \
 	functional/mmap/mmap_cached_rollback.ksh \
 	functional/mmap/mmap_cached_receive.ksh \
+	functional/mmap/mmap_delete_inode.ksh \
 	functional/mmap/mmap_fadvise_readahead_subpage.ksh \
 	functional/mmap/mmap_fadvise_readahead_writer.ksh \
 	functional/mmap/mmap_fadvise_readahead_zero_partial.ksh \
