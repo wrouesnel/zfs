@@ -108,11 +108,19 @@ zpl_dirty_inode(struct inode *ip, int flags)
  * Note that the "last reference" doesn't always mean the last _userspace_
  * reference; the dentry cache also holds a reference, so "busy" inodes will
  * still be kept alive that way (subject to dcache tuning).
+ *
+ * An inode that still has dirty pages is never deleted early: when we
+ * return "destroy immediately", iput_final() skips the write_inode_now()
+ * it does for an inode it keeps, and zpl_evict_inode() truncates the page
+ * cache. Data written through a shared mapping exists only in those pages
+ * until writeback, so it would be lost. Such an inode is cached as usual;
+ * writeback cleans it and normal reclaim frees it later.
  */
 static int
 zpl_drop_inode(struct inode *ip)
 {
-	if (zfs_delete_inode)
+	if (zfs_delete_inode &&
+	    !mapping_tagged(ip->i_mapping, PAGECACHE_TAG_DIRTY))
 		return (generic_delete_inode(ip));
 	return (generic_drop_inode(ip));
 }
