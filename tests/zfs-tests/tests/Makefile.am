@@ -370,6 +370,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/raidz/blockfiles/raidz_dedup_overrun-1.dat.bz2 \
 	functional/raidz/blockfiles/raidz_dedup_overrun-2.dat.bz2 \
 	functional/raidz/blockfiles/raidz_dedup_overrun-3.dat.bz2 \
+	functional/redacted_send/blockfiles/redaction_spill.dat.bz2 \
 	functional/redacted_send/redacted.cfg \
 	functional/redacted_send/redacted.kshlib \
 	functional/redundancy/redundancy.cfg \
@@ -2145,6 +2146,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/redacted_send/redacted_panic.ksh \
 	functional/redacted_send/redacted_props.ksh \
 	functional/redacted_send/redacted_resume.ksh \
+	functional/redacted_send/redacted_scrub_spill.ksh \
 	functional/redacted_send/redacted_size.ksh \
 	functional/redacted_send/redacted_volume.ksh \
 	functional/redacted_send/setup.ksh \
