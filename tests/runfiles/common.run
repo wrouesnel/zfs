@@ -971,7 +971,7 @@ tests = ['redacted_compressed', 'redacted_contents', 'redacted_deleted',
     'redacted_many_clones', 'redacted_meta_dnode',
     'redacted_mixed_recsize', 'redacted_mounts', 'redacted_negative',
     'redacted_origin', 'redacted_panic', 'redacted_props', 'redacted_resume',
-    'redacted_size', 'redacted_volume']
+    'redacted_size', 'redacted_spill_list_size', 'redacted_volume']
 tags = ['functional', 'redacted_send']
 
 [tests/functional/raidz]
