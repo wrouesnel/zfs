@@ -2348,8 +2348,17 @@ dsl_scan_recurse(dsl_scan_t *scn, dsl_dataset_t *ds, dmu_objset_type_t ostype,
 	 * dn_bonuslen and DNODE_FLAG_SPILL_BLKPTR flag before in files created
 	 * or modified before commit 4254acb was merged. As it is not possible
 	 * to know which of the two is correct, report an error.
+	 *
+	 * Skip the check for a dnode with no bonus buffer.  An object
+	 * allocated with dn_bonuslen 0 keeps all the block pointers that fit
+	 * (dn_nblkptr 3) and can still be given a spill block, as the
+	 * redaction lists of redaction bookmarks are (see dsl_bookmark.c).
+	 * Its spill block pointer then overlaps the last block pointer, so
+	 * DN_MAX_BONUS_LEN() is negative; with an empty bonus that overlap is
+	 * harmless, and flagging it would report a permanent error for a
+	 * healthy object.
 	 */
-	if (dnp != NULL &&
+	if (dnp != NULL && dnp->dn_bonuslen != 0 &&
 	    dnp->dn_bonuslen > DN_MAX_BONUS_LEN(dnp)) {
 		scn->scn_phys.scn_errors++;
 		spa_log_error(spa, zb, BP_GET_PHYSICAL_BIRTH(bp));
