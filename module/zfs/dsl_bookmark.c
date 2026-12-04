@@ -466,9 +466,21 @@ dsl_bookmark_create_sync_impl_snap(const char *bookmark, const char *snapshot,
 		    num_redact_snaps * sizeof (uint64_t);
 		if (bonuslen > dmu_bonus_max())
 			spill = B_TRUE;
+		/*
+		 * If the header goes in a spill block, the spill block
+		 * pointer takes the last 128 bytes of the dnode.  With a
+		 * bonus length of 0 the object would get three block
+		 * pointers, and the third one overlaps the spill block
+		 * pointer, so the list's third data block would overwrite
+		 * it.  Ask for a bonus buffer of one block pointer's size,
+		 * so the object gets two block pointers, and drop the bonus
+		 * buffer below: the list then grows by adding indirect
+		 * blocks.
+		 */
 		dbn->dbn_phys.zbm_redaction_obj = dmu_object_alloc(mos,
 		    DMU_OTN_UINT64_METADATA, SPA_OLD_MAXBLOCKSIZE,
-		    DMU_OTN_UINT64_METADATA, spill ? 0 : bonuslen, tx);
+		    DMU_OTN_UINT64_METADATA,
+		    spill ? sizeof (blkptr_t) : bonuslen, tx);
 		spa_feature_incr(dp->dp_spa,
 		    SPA_FEATURE_REDACTION_BOOKMARKS, tx);
 		if (spill) {
@@ -485,6 +497,7 @@ dsl_bookmark_create_sync_impl_snap(const char *bookmark, const char *snapshot,
 			dmu_buf_will_dirty(local_rl->rl_bonus, tx);
 		} else {
 			dmu_buf_t *db;
+			VERIFY0(dmu_set_bonus(local_rl->rl_bonus, 0, tx));
 			VERIFY0(dmu_spill_hold_by_bonus(local_rl->rl_bonus,
 			    DB_RF_MUST_SUCCEED, tag, &db));
 			dmu_buf_will_fill(db, tx, B_FALSE);

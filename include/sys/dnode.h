@@ -409,6 +409,7 @@ void dnode_special_open(struct objset *dd, dnode_phys_t *dnp,
 void dnode_special_close(dnode_handle_t *dnh);
 
 void dnode_setbonuslen(dnode_t *dn, int newsize, dmu_tx_t *tx);
+void dnode_shrink_nblkptr(dnode_t *dn, int nblkptr, dmu_tx_t *tx);
 void dnode_setbonus_type(dnode_t *dn, dmu_object_type_t, dmu_tx_t *tx);
 void dnode_rm_spill(dnode_t *dn, dmu_tx_t *tx);
 

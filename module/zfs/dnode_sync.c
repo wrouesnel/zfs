@@ -870,8 +870,12 @@ dnode_sync(dnode_t *dn, dmu_tx_t *tx)
 	}
 
 	if (dn->dn_next_nblkptr[txgoff]) {
-		/* this should only happen on a realloc */
-		ASSERT(dn->dn_allocated_txg == tx->tx_txg);
+		/*
+		 * This should only happen on a realloc, or to drop unused
+		 * block pointers (dnode_shrink_nblkptr()).
+		 */
+		ASSERT(dn->dn_allocated_txg == tx->tx_txg ||
+		    dn->dn_next_nblkptr[txgoff] < dnp->dn_nblkptr);
 		if (dn->dn_next_nblkptr[txgoff] > dnp->dn_nblkptr) {
 			/* zero the new blkptrs we are gaining */
 			memset(dnp->dn_blkptr + dnp->dn_nblkptr, 0,

@@ -507,6 +507,28 @@ dnode_buf_byteswap(void *vbuf, size_t size)
 	}
 }
 
+/*
+ * Give an object fewer block pointers.  It must have only one level and
+ * no blocks past the new count, so the block pointers it loses are holes.
+ */
+void
+dnode_shrink_nblkptr(dnode_t *dn, int nblkptr, dmu_tx_t *tx)
+{
+	ASSERT3U(zfs_refcount_count(&dn->dn_holds), >=, 1);
+
+	rw_enter(&dn->dn_struct_rwlock, RW_WRITER);
+	VERIFY3S(nblkptr, >, 0);
+	VERIFY3S(nblkptr, <, dn->dn_nblkptr);
+	VERIFY3U(dn->dn_nlevels, ==, 1);
+	VERIFY3U(dn->dn_maxblkid, <, nblkptr);
+	dnode_setdirty(dn, tx);
+	mutex_enter(&dn->dn_mtx);
+	dn->dn_nblkptr = nblkptr;
+	dn->dn_next_nblkptr[tx->tx_txg & TXG_MASK] = nblkptr;
+	mutex_exit(&dn->dn_mtx);
+	rw_exit(&dn->dn_struct_rwlock);
+}
+
 void
 dnode_setbonuslen(dnode_t *dn, int newsize, dmu_tx_t *tx)
 {

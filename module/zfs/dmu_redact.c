@@ -496,6 +496,28 @@ update_avl_trees(avl_tree_t *start_tree, avl_tree_t *end_tree,
 }
 
 /*
+ * Older versions allocated a redaction list whose header is in a spill block
+ * with three block pointers, and the third one overlaps the spill block
+ * pointer (see dsl_bookmark_create_sync_impl_snap()).  Such a list can only
+ * have used the first two, since its third data block would have overwritten
+ * the spill block pointer, so give it two before a resumed redaction appends
+ * to it.  It then grows by adding indirect blocks.
+ */
+static void
+redaction_list_nblkptr_sync(void *arg, dmu_tx_t *tx)
+{
+	redaction_list_t *rl = arg;
+	dnode_t *dn;
+
+	VERIFY0(dnode_hold(tx->tx_pool->dp_meta_objset, rl->rl_object, FTAG,
+	    &dn));
+	if (dn->dn_have_spill && dn->dn_num_slots == 1 &&
+	    dn->dn_nblkptr == DN_MAX_NBLKPTR)
+		dnode_shrink_nblkptr(dn, DN_MAX_NBLKPTR - 1, tx);
+	dnode_rele(dn, FTAG);
+}
+
+/*
  * Synctask for updating redaction lists.  We first take this txg's list of
  * redacted blocks and append those to the redaction list.  We then update the
  * redaction list's bonus buffer.  We store the furthest blocks we visited and
@@ -1103,6 +1125,11 @@ dmu_redact_snap(const char *snapname, nvlist_t *redactnvl,
 		}
 		dsl_pool_rele(dp, FTAG);
 		dp = NULL;
+		err = dsl_sync_task(snapname, NULL,
+		    redaction_list_nblkptr_sync, new_rl, 0,
+		    ZFS_SPACE_CHECK_RESERVED);
+		if (err != 0)
+			goto out;
 	} else {
 		uint64_t *guids = NULL;
 		if (numsnaps > 0) {
