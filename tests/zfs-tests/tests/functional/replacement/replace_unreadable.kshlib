@@ -175,10 +175,10 @@ function check_files # mode [all]
 }
 
 # Two scrubs clear the error log; the pool must then be healthy, also after
-# an export and import.
-function check_clean # mode
+# an export and import.  The old device must be gone, unless "keep".
+function check_clean # mode [keep]
 {
-	typeset mode=$1
+	typeset mode=$1 keep=$2
 
 	sync_pool $TESTPOOL1
 	log_must zpool scrub -w $TESTPOOL1
@@ -191,8 +191,108 @@ function check_clean # mode
 	log_must check_state $TESTPOOL1 "" "ONLINE"
 	zpool status $TESTPOOL1 | grep -q "resilver in progress" &&
 	    log_fail "$mode: a resilver started after the import"
-	zpool status -g $TESTPOOL1 | grep -qw $aguid &&
+	[[ -z "$keep" ]] && zpool status -g $TESTPOOL1 | grep -qw $aguid &&
 	    log_fail "$mode: the old device is still in the pool"
 	check_not_replace_held $mode
 	check_files $mode
+}
+
+#
+# Overwrite, in the vdev files in $1 other than a, the sectors that hold the
+# blocks saved in $1/blk<N> for each N in the remaining arguments, on the
+# first such device that holds any of them.  Layout-independent: the
+# sectors are found by their contents (the files are random data).
+#
+UNREADABLE_DAMAGE_PY=$(cat <<'EOF'
+import hashlib, os, sys
+d, bad = sys.argv[1], sys.argv[2:]
+want = {}
+for i in bad:
+    with open(f"{d}/blk{i}", "rb") as f:
+        b = f.read()
+    for k in range(0, len(b), 4096):
+        want[hashlib.sha1(b[k:k + 4096]).digest()] = i
+hits = {}
+for dev in "bcd":
+    p = f"{d}/{dev}"
+    if not os.path.exists(p):
+        continue
+    with open(p, "rb") as f:
+        off = 0
+        while True:
+            s = f.read(4096)
+            if not s:
+                break
+            i = want.get(hashlib.sha1(s).digest())
+            if i is not None:
+                hits.setdefault(i, {}).setdefault(dev, []).append(off)
+            off += 4096
+rc = 0
+for i in bad:
+    devs = hits.get(i)
+    if not devs:
+        print(f"f{i}: no sectors found")
+        rc = 1
+        continue
+    dev = sorted(devs)[0]
+    with open(f"{d}/{dev}", "r+b") as f:
+        for off in devs[dev]:
+            f.seek(off)
+            f.write(os.urandom(4096))
+    print(f"f{i}: overwrote {len(devs[dev])} sectors on {dev}")
+sys.exit(rc)
+EOF
+)
+
+#
+# As unreadable_mirror_create, for a "raidz1" pool of a, b and c, or a
+# "draid1" pool (draid1:2d:1s) of a, b, c and d: overwrite the sectors of
+# the first block of each file in $BAD on one device other than a, so that
+# only a can supply those blocks.  "mirror" is unreadable_mirror_create.
+# Sets mnt, aguid and sums.
+#
+function unreadable_layout_create # layout
+{
+	typeset layout=$1
+	typeset d=$UNREADABLE_DIR i vdevs
+
+	if [[ $layout == mirror ]]; then
+		unreadable_mirror_create
+		return
+	fi
+	case $layout in
+	raidz1)	vdevs="raidz1 $d/a $d/b $d/c" ;;
+	draid1)	vdevs="draid1:2d:1s $d/a $d/b $d/c $d/d" ;;
+	*)	log_fail "unknown layout $layout" ;;
+	esac
+
+	unreadable_cleanup
+	log_must mkdir -p $d/gone
+	log_must truncate -s 256M $d/a $d/b $d/c $d/d
+	log_must zpool create -f -o ashift=12 -O compression=off \
+	    -O primarycache=metadata -O recordsize=128k $TESTPOOL1 $vdevs
+	mnt=$(get_prop mountpoint $TESTPOOL1)
+	set -A sums
+	for i in $(seq $NFILES); do
+		log_must dd if=/dev/urandom of=$mnt/f$i bs=128k count=8 \
+		    status=none
+		sums[$i]=$(xxh128digest $mnt/f$i)
+	done
+	sync_pool $TESTPOOL1
+	aguid=$(zdb -l $d/a | awk '$1 == "guid:" { print $2; exit }')
+	for i in $BAD; do
+		log_must dd if=$mnt/f$i of=$d/blk$i bs=128k count=1 status=none
+	done
+	log_must zpool export $TESTPOOL1
+	log_must python3 -c "$UNREADABLE_DAMAGE_PY" $d $BAD
+}
+
+# The device that replaces a in a "layout" pool.
+function unreadable_new_device # layout
+{
+	case $1 in
+	mirror)	echo $UNREADABLE_DIR/c ;;
+	raidz1)	echo $UNREADABLE_DIR/d ;;
+	draid1)	echo draid1-0-0 ;;
+	esac
 }
