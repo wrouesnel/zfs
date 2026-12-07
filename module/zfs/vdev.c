@@ -3400,6 +3400,39 @@ vdev_dtl_max(vdev_t *vd)
 }
 
 /*
+ * A scan that couldn't repair some blocks leaves only their txgs in vd's
+ * DTL (see vdev_dtl_scrub_unrepaired()), and they can lie before or after
+ * vdev_resilver_txg, the txg of the attach.  The next resilver's range is
+ * set from what is left, and vdev_dtl_should_excise() expects
+ * vdev_resilver_txg in it: it is stored in the label, and a release that
+ * doesn't keep such txgs asserts it when it imports the pool.  Move it to
+ * the latest txg that vd still misses; with dirty, have the label updated.
+ * On load, this also mends a label written without it: the next resilver
+ * rewrites all labels.
+ */
+static void
+vdev_dtl_resilver_txg_clip(vdev_t *vd, boolean_t dirty)
+{
+	ASSERT(MUTEX_HELD(&vd->vdev_dtl_lock));
+
+	if (vd->vdev_resilver_txg == 0 || !vd->vdev_ops->vdev_op_leaf ||
+	    zfs_range_tree_is_empty(vd->vdev_dtl[DTL_MISSING]))
+		return;
+
+	uint64_t last = vdev_dtl_max(vd) - 1;
+	if (vd->vdev_resilver_txg > vdev_dtl_min(vd) &&
+	    vd->vdev_resilver_txg <= last)
+		return;
+
+	zfs_dbgmsg("vdev %llu resilver_txg %llu -> %llu",
+	    (u_longlong_t)vd->vdev_guid,
+	    (u_longlong_t)vd->vdev_resilver_txg, (u_longlong_t)last);
+	vd->vdev_resilver_txg = last;
+	if (dirty)
+		vdev_config_dirty(vd->vdev_top);
+}
+
+/*
  * Determine if a resilvering vdev should remove any DTL entries from
  * its range. If the vdev was resilvering for the entire duration of the
  * scan then it should excise that range from its DTLs. Otherwise, this
@@ -3456,14 +3489,13 @@ vdev_dtl_should_excise(vdev_t *vd, boolean_t rebuild_done)
 		 * scan (i.e. it is not in the range (scn_min_txg, scn_max_txg]
 		 * then it is not eligible for excision.
 		 *
-		 * The scan must cover the whole DTL.  vdev_resilver_txg (the
-		 * txg of the attach) need not be in its range: a resilver
-		 * that couldn't repair some blocks leaves only their txgs in
-		 * the DTL, which can lie entirely before or after it, and a
-		 * later resilver's range is set from what is left.
+		 * vdev_resilver_txg lies within the DTL (see
+		 * vdev_dtl_resilver_txg_clip()), so it is in the range too.
 		 */
 		if (vdev_dtl_max(vd) <= scn->scn_phys.scn_max_txg) {
 			ASSERT3U(scnp->scn_min_txg, <=, vdev_dtl_min(vd));
+			ASSERT3U(scnp->scn_min_txg, <, vd->vdev_resilver_txg);
+			ASSERT3U(vd->vdev_resilver_txg, <=, scnp->scn_max_txg);
 			return (B_TRUE);
 		}
 	}
@@ -3582,6 +3614,7 @@ vdev_dtl_reassess_impl(vdev_t *vd, uint64_t txg, uint64_t scrub_txg,
 				zfs_dbgmsg("update DTL_MISSING:%llu/%llu",
 				    (u_longlong_t)vdev_dtl_min(vd),
 				    (u_longlong_t)vdev_dtl_max(vd));
+				vdev_dtl_resilver_txg_clip(vd, txg != 0);
 			} else if (!wasempty) {
 				zfs_dbgmsg("DTL_MISSING is now empty");
 			}
@@ -3767,6 +3800,7 @@ vdev_dtl_load(vdev_t *vd)
 			mutex_enter(&vd->vdev_dtl_lock);
 			zfs_range_tree_walk(rt, zfs_range_tree_add,
 			    vd->vdev_dtl[DTL_MISSING]);
+			vdev_dtl_resilver_txg_clip(vd, B_FALSE);
 			mutex_exit(&vd->vdev_dtl_lock);
 		}
 
