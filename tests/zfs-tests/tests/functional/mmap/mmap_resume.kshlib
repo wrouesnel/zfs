@@ -1,0 +1,255 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Shared code of the mmap_resume_* tests.
+#
+# A rollback or a forced receive suspends a mounted filesystem: it holds
+# the teardown lock as writer while the dataset is replaced, and
+# zfs_resume_fs() then reloads every cached file.  Page faults, readahead
+# and writeback lock pages before they wait for the teardown lock, so
+# zfs_resume_fs() must not wait for page locks (openzfs #20155).
+#
+# resume_case OP MODE runs one such access while OP (rollback or recv)
+# holds the filesystem suspended.  The access is set up before OP starts,
+# so that only the page fault (or the writeback) happens in the window:
+#
+#   fault      a mapped file is faulted in page by page
+#   dirty      pages dirtied through a shared mapping before OP are
+#              written back with msync()
+#   exec       a program on the filesystem calls a function on a page
+#              that it has not run yet (an instruction fetch fault)
+#   readahead  a fault on a MADV_HUGEPAGE mapping, which reads ahead a
+#              locked batch of pages (Linux)
+#
+# The window: the pool's writes are delayed with zinject, so OP waits for
+# its txg with the filesystem suspended.  A stat() that doesn't return
+# within two seconds shows that the filesystem is suspended; the helper is
+# then let go, and the delay removed two seconds later, after checking that
+# the same stat() still waits, so the access started inside the window.  OP and the helper
+# must then finish within their bounds, the helper must exit 0, and the
+# file (or the program) must hold the contents of the snapshot OP went to.
+#
+# If OP hangs, the kernel stacks of OP and of the helper are logged and the
+# test fails without waiting for them: the hung tasks can't be killed, so
+# the cleanup leaves the pool alone.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+RC_DISK=${DISKS%% *}
+RC_FS=$TESTPOOL/$TESTFS
+RC_FILE=$TESTDIR/mmap_resume_file
+RC_PROG=$TESTDIR/mmap_resume_prog
+RC_PROBE=$TESTDIR/mmap_resume_probe
+RC_READY=$TEST_BASE_DIR/mmap_resume.ready
+RC_OUT=$TEST_BASE_DIR/mmap_resume.out
+RC_STREAM=$TEST_BASE_DIR/mmap_resume.zstream
+RC_HUNG=""
+RC_PIDS=""
+RC_SPID=""
+
+function resume_cleanup
+{
+	zinject -c all >/dev/null 2>&1
+	if [[ -n "$RC_HUNG" ]]; then
+		log_note "$RC_HUNG hung: not cleaning up the suspended pool"
+		return
+	fi
+	[[ -n "$RC_PIDS" ]] && kill $RC_PIDS >/dev/null 2>&1
+	datasetexists $RC_FS@b && destroy_dataset $RC_FS@b
+	datasetexists $RC_FS@a && destroy_dataset $RC_FS@a
+	rm -f $RC_FILE $RC_PROG $RC_PROBE $RC_READY $RC_OUT $RC_STREAM
+}
+
+# Return 0 once PID exits within SECS seconds, 1 if it still runs.
+function resume_wait_pid
+{
+	typeset pid=$1 secs=$2 i=0
+
+	while kill -0 $pid 2>/dev/null; do
+		((i += 1))
+		((i > secs * 10)) && return 1
+		sleep 0.1
+	done
+	return 0
+}
+
+function resume_stack
+{
+	typeset pid=$1
+
+	if is_linux; then
+		cat /proc/$pid/stack 2>/dev/null
+	elif is_freebsd; then
+		procstat -kk $pid 2>/dev/null
+	fi
+}
+
+# Log the kernel stacks of OP and the helper, and fail.
+function resume_hung
+{
+	typeset what=$1 op=$2 opid=$3 hpid=$4
+
+	RC_HUNG="$what"
+	log_note "$op (pid $opid) kernel stack:"
+	resume_stack $opid
+	log_note "helper (pid $hpid) kernel stack:"
+	resume_stack $hpid
+	log_fail "$what did not finish: deadlock between $op and a" \
+	    "page $RC_MODE"
+}
+
+#
+# Return 0 once the filesystem is suspended, 1 if OPID exits first.  A
+# stat() of a cached file waits for the teardown lock and nothing else, so
+# one still running after two seconds shows the suspension; RC_SPID is left
+# running, and while it does, the filesystem has stayed suspended.
+#
+function resume_wait_suspended
+{
+	typeset opid=$1 spid i
+
+	for i in {1..300}; do
+		kill -0 $opid 2>/dev/null || return 1
+		stat $RC_PROBE >/dev/null 2>&1 &
+		spid=$!
+		sleep 2
+		if kill -0 $spid 2>/dev/null; then
+			RC_SPID=$spid
+			RC_PIDS="$RC_PIDS $spid"
+			return 0
+		fi
+		wait $spid
+	done
+	return 1
+}
+
+#
+# resume_case OP MODE
+#
+function resume_case
+{
+	typeset op=$1
+	RC_MODE=$2
+	typeset expect opid hpid
+
+	log_onexit resume_cleanup
+
+	# Contents A in @a, contents B in @b; the case goes from one to the
+	# other: a rollback from B to @a, a forced receive from A to @b.
+	log_must dd if=/dev/urandom of=$RC_FILE bs=1M count=8
+	log_must cp $(command -v mmap_exec_fault) $RC_PROG
+	log_must chmod 755 $RC_PROG
+	log_must touch $RC_PROBE
+	log_must zfs snapshot $RC_FS@a
+	typeset sum_a=$(mmap_stale_check csum $RC_FILE)
+	log_must dd if=/dev/urandom of=$RC_FILE bs=1M count=8 conv=notrunc
+	log_must zfs snapshot $RC_FS@b
+	typeset sum_b=$(mmap_stale_check csum $RC_FILE)
+	[[ $sum_a != $sum_b ]] || log_fail "the file did not change"
+
+	case $op in
+	rollback)
+		log_must zfs destroy $RC_FS@b
+		expect=$sum_a
+		;;
+	recv)
+		log_must eval "zfs send -i @a $RC_FS@b > $RC_STREAM"
+		log_must zfs rollback -r $RC_FS@a
+		expect=$sum_b
+		;;
+	*)
+		log_fail "unknown operation $op"
+		;;
+	esac
+
+	# Nothing of the dataset is cached after a reimport.
+	log_must zpool export $TESTPOOL
+	log_must zpool import ${DEVICE_DIR:+-d $DEVICE_DIR} $TESTPOOL
+	log_must eval "stat $RC_PROBE >/dev/null"
+
+	rm -f $RC_READY $RC_OUT
+	case $RC_MODE in
+	exec)
+		$RC_PROG $RC_READY >$RC_OUT 2>&1 &
+		;;
+	*)
+		mmap_stale_check $RC_MODE $RC_FILE $RC_READY >$RC_OUT 2>&1 &
+		;;
+	esac
+	hpid=$!
+	RC_PIDS="$RC_PIDS $hpid"
+	typeset i=0
+	while [[ ! -f $RC_READY ]]; do
+		if ! kill -0 $hpid 2>/dev/null; then
+			wait $hpid
+			typeset rc=$?
+			cat $RC_OUT
+			((rc == 4)) && log_unsupported \
+			    "the kernel can't read ahead on a mapping fault"
+			log_fail "the $RC_MODE helper exited with $rc"
+		fi
+		((i += 1))
+		((i > 300)) && log_fail "the $RC_MODE helper did not start"
+		sleep 0.1
+	done
+
+	log_must zinject -d $RC_DISK -D 1000:1 -T write $TESTPOOL
+	case $op in
+	rollback)
+		zfs rollback $RC_FS@a &
+		;;
+	recv)
+		zfs receive -F $RC_FS < $RC_STREAM &
+		;;
+	esac
+	opid=$!
+	RC_PIDS="$RC_PIDS $opid"
+
+	if ! resume_wait_suspended $opid; then
+		zinject -c all >/dev/null 2>&1
+		log_fail "$op finished before the filesystem was seen suspended"
+	fi
+	log_note "$op has the filesystem suspended; starting the $RC_MODE"
+	log_must kill -USR1 $hpid
+	sleep 2
+	# The access must have started inside the window, not after it.
+	kill -0 $RC_SPID 2>/dev/null ||
+	    log_fail "the filesystem was resumed before the $RC_MODE started"
+	log_must zinject -c all
+
+	resume_wait_pid $opid 60 || resume_hung "$op" $op $opid $hpid
+	wait $opid || log_fail "$op failed"
+	resume_wait_pid $hpid 60 || resume_hung "the $RC_MODE helper" \
+	    $op $opid $hpid
+	wait $hpid
+	typeset hrc=$?
+	cat $RC_OUT
+	((hrc == 0)) || log_fail "the $RC_MODE helper exited with $hrc"
+	RC_PIDS=""
+
+	if [[ $RC_MODE == exec ]]; then
+		grep -q "far_away ran" $RC_OUT ||
+		    log_fail "the program did not run its far function"
+		log_must cmp $(command -v mmap_exec_fault) $RC_PROG
+	fi
+	typeset got=$(mmap_stale_check csum $RC_FILE)
+	[[ $got == $expect ]] || log_fail \
+	    "read() after $op with a page $RC_MODE returned $got, not $expect"
+	got=$(mmap_stale_check msum $RC_FILE)
+	[[ $got == $expect ]] || log_fail \
+	    "mmap() after $op with a page $RC_MODE returned $got, not $expect"
+
+	log_pass "$op completes with a page $RC_MODE while suspended," \
+	    "contents match the snapshot"
+}
