@@ -77,27 +77,57 @@ zap_normalize(zap_t *zap, const char *name, char *namenorm, int normflags,
 	return (err);
 }
 
+static zap_name_t *
+zap_name_alloc_len(zap_t *zap, size_t len)
+{
+	zap_name_t *zn;
+
+	if (len == ZAP_MAXNAMELEN)
+		zn = kmem_cache_alloc(zap_name_cache, KM_SLEEP);
+	else if (len == ZAP_MAXNAMELEN_NEW)
+		zn = kmem_cache_alloc(zap_name_long_cache, KM_SLEEP);
+	else
+		zn = kmem_alloc(sizeof (zap_name_t) + len, KM_SLEEP);
+
+	zn->zn_zap = zap;
+	zn->zn_normbuf_len = len;
+	return (zn);
+}
+
 zap_name_t *
 zap_name_alloc(zap_t *zap, boolean_t longname)
 {
-	kmem_cache_t *cache = longname ? zap_name_long_cache : zap_name_cache;
-	zap_name_t *zn = kmem_cache_alloc(cache, KM_SLEEP);
-
-	zn->zn_zap = zap;
-	zn->zn_normbuf_len = longname ? ZAP_MAXNAMELEN_NEW : ZAP_MAXNAMELEN;
-	return (zn);
+	return (zap_name_alloc_len(zap,
+	    longname ? ZAP_MAXNAMELEN_NEW : ZAP_MAXNAMELEN));
 }
+
+/*
+ * A name's normalized form can be much longer than the name: NFKC and
+ * NFKD turn U+FDFA (3 bytes) into 33 bytes, and case folding can turn a
+ * 2-byte character into a 3-byte one.  So when the name does not fit
+ * the buffer its length calls for, try the long buffer and then one
+ * sized for the worst case, ZAP_NORM_GROWTH bytes per byte of the name.
+ */
+#define	ZAP_NORM_GROWTH	18
 
 zap_name_t *
 zap_name_alloc_str(zap_t *zap, const char *key, matchtype_t mt)
 {
 	size_t key_len = strlen(key) + 1;
-	zap_name_t *zn = zap_name_alloc(zap, (key_len > ZAP_MAXNAMELEN));
-	if (zap_name_init_str(zn, key, mt) != 0) {
+	size_t len = key_len > ZAP_MAXNAMELEN ?
+	    ZAP_MAXNAMELEN_NEW : ZAP_MAXNAMELEN;
+	size_t maxlen = MAX(ZAP_MAXNAMELEN_NEW, key_len * ZAP_NORM_GROWTH);
+
+	for (;;) {
+		zap_name_t *zn = zap_name_alloc_len(zap, len);
+		int err = zap_name_init_str(zn, key, mt);
+		if (err == 0)
+			return (zn);
 		zap_name_free(zn);
-		return (NULL);
+		if (err != E2BIG || len >= maxlen)
+			return (NULL);
+		len = (len < ZAP_MAXNAMELEN_NEW) ? ZAP_MAXNAMELEN_NEW : maxlen;
 	}
-	return (zn);
 }
 
 zap_name_t *
@@ -120,12 +150,12 @@ zap_name_alloc_uint64(zap_t *zap, const uint64_t *key, int numints)
 void
 zap_name_free(zap_name_t *zn)
 {
-	if (zn->zn_normbuf_len == ZAP_MAXNAMELEN) {
+	if (zn->zn_normbuf_len == ZAP_MAXNAMELEN)
 		kmem_cache_free(zap_name_cache, zn);
-	} else {
-		ASSERT3U(zn->zn_normbuf_len, ==, ZAP_MAXNAMELEN_NEW);
+	else if (zn->zn_normbuf_len == ZAP_MAXNAMELEN_NEW)
 		kmem_cache_free(zap_name_long_cache, zn);
-	}
+	else
+		kmem_free(zn, sizeof (zap_name_t) + zn->zn_normbuf_len);
 }
 
 int
@@ -136,7 +166,7 @@ zap_name_init_str(zap_name_t *zn, const char *key, matchtype_t mt)
 
 	/* Make sure zn is allocated for longname if key is long */
 	IMPLY(key_len > ZAP_MAXNAMELEN,
-	    zn->zn_normbuf_len == ZAP_MAXNAMELEN_NEW);
+	    zn->zn_normbuf_len >= ZAP_MAXNAMELEN_NEW);
 
 	zn->zn_key_intlen = sizeof (*key);
 	zn->zn_key_orig = key;
@@ -157,9 +187,10 @@ zap_name_init_str(zap_name_t *zn, const char *key, matchtype_t mt)
 		 * We *must* use zap_normflags because this normalization is
 		 * what the hash is computed from.
 		 */
-		if (zap_normalize(zap, key, zn->zn_normbuf,
-		    zap->zap_normflags, zn->zn_normbuf_len) != 0)
-			return (SET_ERROR(ENOTSUP));
+		int err = zap_normalize(zap, key, zn->zn_normbuf,
+		    zap->zap_normflags, zn->zn_normbuf_len);
+		if (err != 0)
+			return (SET_ERROR(err));
 		zn->zn_key_norm = zn->zn_normbuf;
 		zn->zn_key_norm_numints = strlen(zn->zn_key_norm) + 1;
 	} else {
@@ -176,9 +207,10 @@ zap_name_init_str(zap_name_t *zn, const char *key, matchtype_t mt)
 		 * We *must* use zn_normflags because this normalization is
 		 * what the matching is based on.  (Not the hash!)
 		 */
-		if (zap_normalize(zap, key, zn->zn_normbuf,
-		    zn->zn_normflags, zn->zn_normbuf_len) != 0)
-			return (SET_ERROR(ENOTSUP));
+		int err = zap_normalize(zap, key, zn->zn_normbuf,
+		    zn->zn_normflags, zn->zn_normbuf_len);
+		if (err != 0)
+			return (SET_ERROR(err));
 		zn->zn_key_norm_numints = strlen(zn->zn_key_norm) + 1;
 	}
 

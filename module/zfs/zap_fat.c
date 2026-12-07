@@ -802,10 +802,12 @@ zap_put_leaf_maybe_grow_ptrtbl(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx)
 static int
 fzap_checkname(zap_name_t *zn)
 {
-	uint32_t maxnamelen = zn->zn_normbuf_len;
 	uint64_t len = (uint64_t)zn->zn_key_orig_numints * zn->zn_key_intlen;
-	/* Only allow directory zap to have longname */
-	if (len > maxnamelen ||
+	/*
+	 * Only allow directory zap to have longname.  The normalization
+	 * buffer can be longer than the longest name, so don't use its size.
+	 */
+	if (len > ZAP_MAXNAMELEN_NEW ||
 	    (len > ZAP_MAXNAMELEN &&
 	    zn->zn_zap->zap_dnode->dn_type != DMU_OT_DIRECTORY_CONTENTS))
 		return (SET_ERROR(ENAMETOOLONG));

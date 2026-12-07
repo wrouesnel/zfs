@@ -202,7 +202,9 @@ zap_name_t *zap_name_alloc(zap_t *zap, boolean_t longname);
 
 /*
  * Allocate a zap_name_t for the given key. zap_name_init_str() will be
- * called to normalise the key and initialise the struct.
+ * called to normalise the key and initialise the struct.  The buffer
+ * grows to fit the normalised key, which can be longer than the key.
+ * Returns NULL if the key can't be normalised.
  */
 zap_name_t *zap_name_alloc_str(zap_t *zap, const char *key, matchtype_t mt);
 
@@ -218,7 +220,8 @@ void zap_name_free(zap_name_t *zn);
 
 /*
  * Initialise an existing zap_name_t with the normalised form of the key,
- * computed according to the given matchtype.
+ * computed according to the given matchtype.  Returns E2BIG if the
+ * normalised key doesn't fit zn's buffer.
  */
 int zap_name_init_str(zap_name_t *zn, const char *key, matchtype_t mt);
 

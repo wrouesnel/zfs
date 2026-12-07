@@ -96,10 +96,15 @@ mze_compare(const void *arg1, const void *arg2)
 ZFS_BTREE_FIND_IN_BUF_FUNC(mze_find_in_buf, mzap_ent_t,
     mze_compare)
 
-static void
+/*
+ * Returns EEXIST if the tree already has an entry with the same hash and
+ * collision differentiator, which only a damaged micro ZAP can have.
+ */
+static int
 mze_insert(zap_t *zap, uint16_t chunkid, uint64_t hash)
 {
 	mzap_ent_t mze;
+	zfs_btree_index_t where;
 
 	ASSERT(zap->zap_ismicro);
 	ASSERT(RW_WRITE_HELD(&zap->zap_rwlock));
@@ -107,10 +112,78 @@ mze_insert(zap_t *zap, uint16_t chunkid, uint64_t hash)
 	mze.mze_chunkid = chunkid;
 	ASSERT0(hash & 0xffffffff);
 	mze.mze_hash = hash >> 32;
-	ASSERT3U(MZE_PHYS(zap, &mze)->mze_cd, <=, 0xffff);
+	if (MZE_PHYS(zap, &mze)->mze_cd > 0xffff)
+		return (SET_ERROR(ECKSUM));
 	mze.mze_cd = (uint16_t)MZE_PHYS(zap, &mze)->mze_cd;
 	ASSERT(MZE_PHYS(zap, &mze)->mze_name[0] != 0);
-	zfs_btree_add(&zap->zap_m.zap_tree, &mze);
+	if (zfs_btree_find(&zap->zap_m.zap_tree, &mze, &where) != NULL)
+		return (SET_ERROR(EEXIST));
+	zfs_btree_add_idx(&zap->zap_m.zap_tree, &mze, &where);
+	return (0);
+}
+
+/*
+ * Compute the hash of a name read from a micro ZAP.  zn is a short name
+ * the caller reuses; a name whose normalized form doesn't fit it gets a
+ * longer one.
+ */
+static int
+mze_name_hash(zap_name_t *zn, const char *name, uint64_t *hashp)
+{
+	if (zap_name_init_str(zn, name, 0) == 0) {
+		*hashp = zn->zn_hash;
+		return (0);
+	}
+	zap_name_t *lzn = zap_name_alloc_str(zn->zn_zap, name, 0);
+	if (lzn == NULL)
+		return (SET_ERROR(ENOTSUP));
+	*hashp = lzn->zn_hash;
+	zap_name_free(lzn);
+	return (0);
+}
+
+/*
+ * Build the in-core tree of a micro ZAP's entries.
+ */
+static int
+mzap_load(zap_t *zap)
+{
+	int err = 0;
+
+	zap->zap_salt = zap_m_phys(zap)->mz_salt;
+	zap->zap_normflags = zap_m_phys(zap)->mz_normflags;
+	zap->zap_m.zap_num_chunks = zap->zap_dbuf->db_size / MZAP_ENT_LEN - 1;
+
+	/*
+	 * Reduce B-tree leaf from 4KB to 512 bytes to reduce memmove()
+	 * overhead on massive inserts below.  It still allows to store
+	 * 62 entries before we have to add 2KB B-tree core node.
+	 */
+	zfs_btree_create_custom(&zap->zap_m.zap_tree, mze_compare,
+	    mze_find_in_buf, sizeof (mzap_ent_t), 512);
+
+	zap_name_t *zn = zap_name_alloc(zap, B_FALSE);
+	for (uint16_t i = 0; i < zap->zap_m.zap_num_chunks; i++) {
+		mzap_ent_phys_t *mze = &zap_m_phys(zap)->mz_chunk[i];
+		uint64_t hash;
+
+		if (mze->mze_name[0] == 0)
+			continue;
+		err = mze_name_hash(zn, mze->mze_name, &hash);
+		if (err == 0)
+			err = mze_insert(zap, i, hash);
+		if (err != 0) {
+			zfs_dbgmsg("can't load micro ZAP object %llu: "
+			    "entry %u error %d",
+			    (u_longlong_t)zap->zap_object, i, err);
+			break;
+		}
+		zap->zap_m.zap_num_entries++;
+	}
+	zap_name_free(zn);
+	if (err != 0)
+		mze_destroy(zap);
+	return (err);
 }
 
 mzap_ent_t *
@@ -238,6 +311,14 @@ mzap_open(dmu_buf_t *db)
 		}
 	} else {
 		zap->zap_ismicro = TRUE;
+		/*
+		 * Load the entries before others can see the zap_t, so a
+		 * micro ZAP that can't be loaded is never published.
+		 */
+		if (mzap_load(zap) != 0) {
+			winner = NULL;	/* mzap_load() cleaned up */
+			goto handle_winner;
+		}
 	}
 
 	/*
@@ -247,34 +328,13 @@ mzap_open(dmu_buf_t *db)
 	dmu_buf_init_user(&zap->zap_dbu, zap_evict_sync, NULL, &zap->zap_dbuf);
 	winner = dmu_buf_set_user(db, &zap->zap_dbu);
 
-	if (winner != NULL)
+	if (winner != NULL) {
+		if (zap->zap_ismicro)
+			mze_destroy(zap);
 		goto handle_winner;
+	}
 
-	if (zap->zap_ismicro) {
-		zap->zap_salt = zap_m_phys(zap)->mz_salt;
-		zap->zap_normflags = zap_m_phys(zap)->mz_normflags;
-		zap->zap_m.zap_num_chunks = db->db_size / MZAP_ENT_LEN - 1;
-
-		/*
-		 * Reduce B-tree leaf from 4KB to 512 bytes to reduce memmove()
-		 * overhead on massive inserts below.  It still allows to store
-		 * 62 entries before we have to add 2KB B-tree core node.
-		 */
-		zfs_btree_create_custom(&zap->zap_m.zap_tree, mze_compare,
-		    mze_find_in_buf, sizeof (mzap_ent_t), 512);
-
-		zap_name_t *zn = zap_name_alloc(zap, B_FALSE);
-		for (uint16_t i = 0; i < zap->zap_m.zap_num_chunks; i++) {
-			mzap_ent_phys_t *mze =
-			    &zap_m_phys(zap)->mz_chunk[i];
-			if (mze->mze_name[0]) {
-				zap->zap_m.zap_num_entries++;
-				zap_name_init_str(zn, mze->mze_name, 0);
-				mze_insert(zap, i, zn->zn_hash);
-			}
-		}
-		zap_name_free(zn);
-	} else {
+	if (!zap->zap_ismicro) {
 		zap->zap_salt = zap_f_phys(zap)->zap_salt;
 		zap->zap_normflags = zap_f_phys(zap)->zap_normflags;
 
@@ -338,19 +398,24 @@ mzap_upgrade(zap_t **zapp, dmu_tx_t *tx, zap_flags_t flags)
 
 	fzap_upgrade(zap, tx, flags);
 
-	zap_name_t *zn = zap_name_alloc(zap, B_FALSE);
 	for (int i = 0; i < nchunks; i++) {
 		mzap_ent_phys_t *mze = &mzp->mz_chunk[i];
 		if (mze->mze_name[0] == 0)
 			continue;
 		dprintf("adding %s=%llu\n",
 		    mze->mze_name, (u_longlong_t)mze->mze_value);
-		zap_name_init_str(zn, mze->mze_name, 0);
+		/*
+		 * The normalized name can be longer than the name, so let
+		 * zap_name_alloc_str() size the buffer.  mzap_load() already
+		 * normalized every name, so this can't fail.
+		 */
+		zap_name_t *zn = zap_name_alloc_str(zap, mze->mze_name, 0);
+		VERIFY3P(zn, !=, NULL);
 		/* If we fail here, we would end up losing entries */
 		VERIFY0(fzap_add_cd(zn, 8, 1, &mze->mze_value, mze->mze_cd,
 		    tx));
+		zap_name_free(zn);
 	}
-	zap_name_free(zn);
 	vmem_free(mzp, sz);
 	*zapp = zap;
 	return (0);
@@ -421,6 +486,8 @@ mzap_normalization_conflict(zap_t *zap, zap_name_t *zn, mzap_ent_t *mze,
 		if (zn == NULL) {
 			zn = zap_name_alloc_str(zap,
 			    MZE_PHYS(zap, mze)->mze_name, MT_NORMALIZE);
+			if (zn == NULL)
+				return (B_FALSE);
 			allocdzn = B_TRUE;
 		}
 		if (zap_match(zn, MZE_PHYS(zap, other)->mze_name)) {
@@ -437,6 +504,8 @@ mzap_normalization_conflict(zap_t *zap, zap_name_t *zn, mzap_ent_t *mze,
 		if (zn == NULL) {
 			zn = zap_name_alloc_str(zap,
 			    MZE_PHYS(zap, mze)->mze_name, MT_NORMALIZE);
+			if (zn == NULL)
+				return (B_FALSE);
 			allocdzn = B_TRUE;
 		}
 		if (zap_match(zn, MZE_PHYS(zap, other)->mze_name)) {
@@ -483,7 +552,8 @@ again:
 			if (zap->zap_m.zap_alloc_next ==
 			    zap->zap_m.zap_num_chunks)
 				zap->zap_m.zap_alloc_next = 0;
-			mze_insert(zap, i, zn->zn_hash);
+			/* cd is unused, so this can't collide */
+			VERIFY0(mze_insert(zap, i, zn->zn_hash));
 			return;
 		}
 	}
