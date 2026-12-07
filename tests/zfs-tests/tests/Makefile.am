@@ -1963,6 +1963,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/mmap/mmap_read_truncate.ksh \
 	functional/mmap/mmap_cached_rollback.ksh \
 	functional/mmap/mmap_cached_receive.ksh \
+	functional/mmap/mmap_rollback_fault.ksh \
 	functional/mmap/mmap_fadvise_readahead_subpage.ksh \
 	functional/mmap/mmap_fadvise_readahead_writer.ksh \
 	functional/mmap/mmap_fadvise_readahead_zero_partial.ksh \
