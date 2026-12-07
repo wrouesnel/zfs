@@ -1,0 +1,30 @@
+#!/bin/ksh -p
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+. $STF_SUITE/tests/functional/mmap/mmap_resume.kshlib
+
+#
+# DESCRIPTION:
+#	A rollback of a mounted filesystem must finish while a process runs
+#	code on a page of a program on the filesystem that it hasn't run yet,
+#	with the filesystem suspended, and leave the file contents of the
+#	snapshot it went to.
+#
+# STRATEGY:
+#	See mmap_resume.kshlib: resume_case rollback exec.
+#
+
+verify_runnable "global"
+
+log_assert "zfs rollback completes with a page exec while suspended"
+resume_case rollback exec

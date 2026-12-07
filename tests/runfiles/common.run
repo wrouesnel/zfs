@@ -892,7 +892,10 @@ tags = ['functional', 'migration']
 tests = ['mmap_mixed', 'mmap_read_001_pos', 'mmap_seek_001_pos',
     'mmap_write_001_pos', 'mmap_ftruncate',
     'mmap_read_truncate', 'mmap_eof_extend', 'mmap_cached_rollback',
-    'mmap_cached_receive']
+    'mmap_cached_receive', 'mmap_resume_recv_dirty',
+    'mmap_resume_recv_exec', 'mmap_resume_recv_fault',
+    'mmap_resume_rollback_dirty', 'mmap_resume_rollback_exec',
+    'mmap_resume_rollback_fault']
 tags = ['functional', 'mmap']
 
 [tests/functional/mount]

@@ -38,6 +38,7 @@
 /mmap_ftruncate
 /mmap_libaio
 /mmap_read_truncate
+/mmap_exec_fault
 /mmap_stale_check
 /mmap_seek
 /mmap_sync

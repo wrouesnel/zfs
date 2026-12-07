@@ -354,6 +354,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/migration/migration.cfg \
 	functional/migration/migration.kshlib \
 	functional/mmap/mmap.cfg \
+	functional/mmap/mmap_resume.kshlib \
 	functional/mmp/mmp.cfg \
 	functional/mmp/mmp.kshlib \
 	functional/mv_files/mv_files.cfg \
@@ -1963,6 +1964,14 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/mmap/mmap_read_truncate.ksh \
 	functional/mmap/mmap_cached_rollback.ksh \
 	functional/mmap/mmap_cached_receive.ksh \
+	functional/mmap/mmap_resume_recv_dirty.ksh \
+	functional/mmap/mmap_resume_recv_exec.ksh \
+	functional/mmap/mmap_resume_recv_fault.ksh \
+	functional/mmap/mmap_resume_recv_readahead.ksh \
+	functional/mmap/mmap_resume_rollback_dirty.ksh \
+	functional/mmap/mmap_resume_rollback_exec.ksh \
+	functional/mmap/mmap_resume_rollback_fault.ksh \
+	functional/mmap/mmap_resume_rollback_readahead.ksh \
 	functional/mmap/mmap_fadvise_readahead_subpage.ksh \
 	functional/mmap/mmap_fadvise_readahead_writer.ksh \
 	functional/mmap/mmap_fadvise_readahead_zero_partial.ksh \
