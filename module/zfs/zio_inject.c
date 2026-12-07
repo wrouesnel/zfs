@@ -1358,8 +1358,15 @@ zio_inject_list_next(int *id, char *name, size_t buflen,
 	inject_handler_t *handler;
 	int ret;
 
-	spa_namespace_enter(FTAG);
 	/*
+	 * No spa_namespace_lock, so that the handlers can be listed while
+	 * an import is paused at a point that it reaches holding that lock
+	 * (spa_load:trusted-config, spa_load:checkpoint, spa_load:uberblock).
+	 * It isn't needed for spa_name(): a handler's spa can't be exported
+	 * or destroyed while the handler holds its injection reference
+	 * (spa_inject_addref()), and the handler can't be removed while
+	 * inject_lock is held.
+	 *
 	 * As a writer, so that no hook is between counting a match and
 	 * counting its injection while the record is copied.
 	 */
@@ -1384,7 +1391,6 @@ zio_inject_list_next(int *id, char *name, size_t buflen,
 	}
 
 	rw_exit(&inject_lock);
-	spa_namespace_exit(FTAG);
 
 	return (ret);
 }
