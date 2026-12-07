@@ -20,8 +20,9 @@
 # zfs_resume_fs() must not wait for page locks (openzfs #20155).
 #
 # resume_case OP MODE runs one such access while OP (rollback or recv)
-# holds the filesystem suspended.  The access is set up before OP starts,
-# so that only the page fault (or the writeback) happens in the window:
+# holds the filesystem suspended.  The access is set up before the
+# filesystem is suspended, so that only the page fault (or the writeback)
+# happens in the window:
 #
 #   fault      a mapped file is faulted in page by page
 #   dirty      pages dirtied through a shared mapping before OP are
@@ -35,9 +36,10 @@
 # its txg with the filesystem suspended.  A stat() that doesn't return
 # within two seconds shows that the filesystem is suspended; the helper is
 # then let go, and the delay removed two seconds later, after checking that
-# the same stat() still waits, so the access started inside the window.  OP and the helper
-# must then finish within their bounds, the helper must exit 0, and the
-# file (or the program) must hold the contents of the snapshot OP went to.
+# the same stat() still waits, so the access started inside the window.
+# OP and the helper must then finish within their bounds, the helper must
+# exit 0, and the file (or the program) must hold the contents of the
+# snapshot OP went to, also after a reimport.
 #
 # If OP hangs, the kernel stacks of OP and of the helper are logged and the
 # test fails without waiting for them: the hung tasks can't be killed, so
@@ -54,6 +56,8 @@ RC_PROBE=$TESTDIR/mmap_resume_probe
 RC_READY=$TEST_BASE_DIR/mmap_resume.ready
 RC_OUT=$TEST_BASE_DIR/mmap_resume.out
 RC_STREAM=$TEST_BASE_DIR/mmap_resume.zstream
+RC_GO=$TEST_BASE_DIR/mmap_resume.go
+RC_FED=$TEST_BASE_DIR/mmap_resume.fed
 RC_HUNG=""
 RC_PIDS=""
 RC_SPID=""
@@ -65,10 +69,12 @@ function resume_cleanup
 		log_note "$RC_HUNG hung: not cleaning up the suspended pool"
 		return
 	fi
+	touch $RC_GO
 	[[ -n "$RC_PIDS" ]] && kill $RC_PIDS >/dev/null 2>&1
 	datasetexists $RC_FS@b && destroy_dataset $RC_FS@b
 	datasetexists $RC_FS@a && destroy_dataset $RC_FS@a
-	rm -f $RC_FILE $RC_PROG $RC_PROBE $RC_READY $RC_OUT $RC_STREAM
+	rm -f $RC_FILE $RC_PROG $RC_PROBE $RC_READY $RC_OUT $RC_STREAM \
+	    $RC_GO $RC_FED
 }
 
 # Return 0 once PID exits within SECS seconds, 1 if it still runs.
@@ -141,7 +147,7 @@ function resume_case
 {
 	typeset op=$1
 	RC_MODE=$2
-	typeset expect opid hpid
+	typeset expect opid hpid i
 
 	log_onexit resume_cleanup
 
@@ -178,7 +184,38 @@ function resume_case
 	log_must zpool import ${DEVICE_DIR:+-d $DEVICE_DIR} $TESTPOOL
 	log_must eval "stat $RC_PROBE >/dev/null"
 
-	rm -f $RC_READY $RC_OUT
+	#
+	# A receive spends a while in its stream before it suspends the
+	# filesystem, long enough for the flusher to write dirty pages back.
+	# So it is started first, with its END record held back: it waits in
+	# its stream, and is let go only once the access is set up.
+	#
+	rm -f $RC_READY $RC_OUT $RC_GO $RC_FED
+	if [[ $op == recv ]]; then
+		typeset size=$(wc -c < $RC_STREAM)
+		typeset end=312		# sizeof (dmu_replay_record_t)
+		{
+			head -c $((size - end)) $RC_STREAM
+			touch $RC_FED
+			while [[ ! -f $RC_GO ]]; do
+				sleep 0.1
+			done
+			tail -c $end $RC_STREAM
+		} | zfs receive -F $RC_FS &
+		opid=$!
+		RC_PIDS="$RC_PIDS $opid"
+		i=0
+		while [[ ! -f $RC_FED ]]; do
+			((i += 1))
+			((i > 600)) &&
+			    log_fail "the receive did not read its stream"
+			sleep 0.1
+		done
+		sleep 2
+		kill -0 $opid 2>/dev/null ||
+		    log_fail "the receive exited before its END record"
+	fi
+
 	case $RC_MODE in
 	exec)
 		$RC_PROG $RC_READY >$RC_OUT 2>&1 &
@@ -189,7 +226,7 @@ function resume_case
 	esac
 	hpid=$!
 	RC_PIDS="$RC_PIDS $hpid"
-	typeset i=0
+	i=0
 	while [[ ! -f $RC_READY ]]; do
 		if ! kill -0 $hpid 2>/dev/null; then
 			wait $hpid
@@ -205,16 +242,13 @@ function resume_case
 	done
 
 	log_must zinject -d $RC_DISK -D 1000:1 -T write $TESTPOOL
-	case $op in
-	rollback)
+	if [[ $op == rollback ]]; then
 		zfs rollback $RC_FS@a &
-		;;
-	recv)
-		zfs receive -F $RC_FS < $RC_STREAM &
-		;;
-	esac
-	opid=$!
-	RC_PIDS="$RC_PIDS $opid"
+		opid=$!
+		RC_PIDS="$RC_PIDS $opid"
+	else
+		log_must touch $RC_GO
+	fi
 
 	if ! resume_wait_suspended $opid; then
 		zinject -c all >/dev/null 2>&1
@@ -249,6 +283,16 @@ function resume_case
 	got=$(mmap_stale_check msum $RC_FILE)
 	[[ $got == $expect ]] || log_fail \
 	    "mmap() after $op with a page $RC_MODE returned $got, not $expect"
+
+	# And what is on disk, read back after a reimport.
+	log_must zpool export $TESTPOOL
+	log_must zpool import ${DEVICE_DIR:+-d $DEVICE_DIR} $TESTPOOL
+	got=$(mmap_stale_check csum $RC_FILE)
+	[[ $got == $expect ]] || log_fail "after $op with a page $RC_MODE" \
+	    "and a reimport, the file holds $got, not $expect"
+	if [[ $RC_MODE == exec ]]; then
+		log_must cmp $(command -v mmap_exec_fault) $RC_PROG
+	fi
 
 	log_pass "$op completes with a page $RC_MODE while suspended," \
 	    "contents match the snapshot"
