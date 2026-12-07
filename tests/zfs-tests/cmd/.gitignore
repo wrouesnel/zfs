@@ -74,6 +74,7 @@
 /truncate_test
 /ereports
 /zfs_diff-socket
+/zfs_diff_pipe
 /dosmode_readonly_write
 /blake3_test
 /edonr_test
