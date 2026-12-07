@@ -427,11 +427,21 @@ differ(void *arg)
 	differ_info_t *di = arg;
 	dmu_diff_record_t dr;
 	FILE *ofp;
+	int ofd;
 	int err = 0;
 
-	if ((ofp = fdopen(di->outputfd, "w")) == NULL) {
+	/*
+	 * Write through a duplicate of the caller's descriptor, so closing
+	 * the stream below does not close the caller's.  The output must
+	 * not end before zfs_show_diffs() has released the temporary
+	 * snapshot: a reader that acts on end-of-file could find it held.
+	 */
+	if ((ofd = dup(di->outputfd)) == -1 ||
+	    (ofp = fdopen(ofd, "w")) == NULL) {
 		di->zerr = errno;
 		strlcpy(di->errbuf, zfs_strerror(errno), sizeof (di->errbuf));
+		if (ofd != -1)
+			(void) close(ofd);
 		(void) close(di->datafd);
 		return ((void *)-1);
 	}
