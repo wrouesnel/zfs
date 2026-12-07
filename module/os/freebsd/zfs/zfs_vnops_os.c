@@ -4404,8 +4404,25 @@ zfs_putpages(struct vnode *vp, vm_page_t *ma, size_t len, int flags,
 	for (i = 0; i < pcount; i++)
 		rtvals[i] = zfs_vm_pagerret_error;
 
-	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+	/*
+	 * The pages are busied, and zfs_rezget() waits for busied valid pages
+	 * while zfs_resume_fs() holds the teardown lock as writer, so don't
+	 * wait for the teardown lock here.  If it isn't available, leave the
+	 * pages dirty: a rollback or receive drops them, otherwise they are
+	 * written back later.  A synchronous request fails instead, so that
+	 * msync() and fsync() don't report data as written that isn't.
+	 */
+	if (!ZFS_TEARDOWN_TRY_ENTER_READ(zfsvfs, FTAG)) {
+		if ((flags & zfs_vm_pagerput_sync) == 0) {
+			for (i = 0; i < pcount; i++)
+				rtvals[i] = zfs_vm_pagerret_again;
+		}
+		return (rtvals[0]);
+	}
+	if (zfsvfs->z_unmounted || zfs_verify_zp(zp) != 0) {
+		zfs_exit(zfsvfs, FTAG);
 		return (zfs_vm_pagerret_error);
+	}
 
 	off = IDX_TO_OFF(ma[0]->pindex);
 	blksz = zp->z_blksz;

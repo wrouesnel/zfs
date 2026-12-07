@@ -110,6 +110,9 @@ struct zfsvfs {
 #define	ZFS_TEARDOWN_ENTER_READ(zfsvfs, tag)	\
 	rms_rlock(&(zfsvfs)->z_teardown_lock);
 
+#define	ZFS_TEARDOWN_TRY_ENTER_READ(zfsvfs, tag)	\
+	rms_try_rlock(&(zfsvfs)->z_teardown_lock)
+
 #define	ZFS_TEARDOWN_EXIT_READ(zfsvfs, tag)	\
 	rms_runlock(&(zfsvfs)->z_teardown_lock)
 
