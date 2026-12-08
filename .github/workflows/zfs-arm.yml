@@ -108,3 +108,28 @@ jobs:
         zpool status
 
         echo "Built ZFS successfully on ARM"
+    - name: "Fork only: #19766 tests on ARM"
+      if: steps.reuse.outputs.url == ''
+      timeout-minutes: 150
+      run: |
+        sudo zpool destroy tank || true
+        rm -f file
+        uname -m; nproc; free -g
+        echo 'kernel.panic_on_oops=0' | sudo tee -a /etc/sysctl.conf >/dev/null || true
+        ZT=/usr/share/zfs/zfs-tests.sh
+        for i in 1 2 3; do
+          echo "##[group]slog_replay_fs_concurrent_new_block run $i"
+          $ZT -vx -t slog_replay_fs_concurrent_new_block 2>&1 | tail -40 | tee -a /tmp/arm19766.txt
+          echo "##[endgroup]"
+        done
+        echo "##[group]T:slog"
+        $ZT -vx -T slog 2>&1 | tail -60 | tee -a /tmp/arm19766.txt
+        echo "##[endgroup]"
+        echo "##[group]zloop 20 min"
+        sudo mkdir -p /mnt/zl/cores /mnt/zl/work
+        sudo /usr/share/zfs/zloop.sh -t 1200 -l -m 1 -c /mnt/zl/cores -f /mnt/zl/work -- -T 120 -P 60 2>&1 | tail -40 | tee -a /tmp/arm19766.txt || true
+        if [ -n "$(sudo ls -A /mnt/zl/cores)" ]; then echo ZLOOP-CORE-FOUND; sudo sh -c 'grep -h -B5 -A30 ASSERT /mnt/zl/cores/*/ztest.out | head -80'; else echo ZLOOP-NO-CORES; fi 2>&1 | tee -a /tmp/arm19766.txt
+        echo "##[endgroup]"
+        sudo dmesg | grep -iE 'panic|VERIFY|assert|BUG:|Call Trace' | tail -20 || true
+        grep -E '\] \[|Percent passed|ZLOOP' /tmp/arm19766.txt | tee -a "$GITHUB_STEP_SUMMARY"
+        ! grep -qE '\[(FAIL|KILLED)\]|ZLOOP-CORE-FOUND' /tmp/arm19766.txt
