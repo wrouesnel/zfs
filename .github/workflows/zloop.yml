@@ -58,7 +58,20 @@ jobs:
     - name: Configure
       if: steps.reuse.outputs.url == ''
       run: |
-        ./configure --prefix=/usr --enable-debug --enable-debuginfo \
+        # ztest is userspace only; the kernel modules are just for the
+        # compressed cipool below.  Build them only when the runner
+        # kernel is one this branch supports (META Linux-Maximum).
+        config=all
+        kmax=$(awk '/^Linux-Maximum:/ { print $2 }' META)
+        kver=$(uname -r | cut -d. -f1-2)
+        if [ "$(printf '%s\n' "$kmax" "$kver" | sort -V | tail -n1)" != \
+            "$kmax" ]; then
+          echo "Kernel $kver is newer than $kmax: userspace only"
+          echo "ZLOOP_USER_ONLY=1" >> "$GITHUB_ENV"
+          config=user
+        fi
+        ./configure --prefix=/usr --with-config=$config \
+           --enable-debug --enable-debuginfo \
            --enable-asan --enable-ubsan \
            --enable-debug-kmem --enable-debug-kmem-tracking
     - name: Make
@@ -69,13 +82,19 @@ jobs:
       if: steps.reuse.outputs.url == ''
       run: |
         sudo make install
-        sudo depmod
-        sudo modprobe zfs
+        if [ -z "${ZLOOP_USER_ONLY:-}" ]; then
+          sudo depmod
+          sudo modprobe zfs
+        fi
     - name: Tests
       if: steps.reuse.outputs.url == ''
       run: |
-        sudo truncate -s 256G /mnt/vdev
-        sudo zpool create cipool -m $WORK_DIR -O compression=on -o autotrim=on /mnt/vdev
+        if [ -z "${ZLOOP_USER_ONLY:-}" ]; then
+          sudo truncate -s 256G /mnt/vdev
+          sudo zpool create cipool -m $WORK_DIR -O compression=on -o autotrim=on /mnt/vdev
+        else
+          sudo mkdir -p $WORK_DIR
+        fi
         sudo /usr/share/zfs/zloop.sh -t 600 -I 6 -l -m 1 -M -c $CORE_DIR -f $WORK_DIR -- -T 120 -P 60
     - name: Prepare artifacts
       if: failure() && steps.reuse.outputs.url == ''
