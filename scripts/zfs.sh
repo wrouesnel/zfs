@@ -152,7 +152,10 @@ load_modules_linux() {
 }
 
 unload_modules_freebsd() {
-	kldunload "$KMOD_FREEBSD" || echo "Failed to unload $KMOD_FREEBSD"
+	if ! kldunload "$KMOD_FREEBSD"; then
+		echo "Failed to unload $KMOD_FREEBSD"
+		return 1
+	fi
 
 	if [ "$VERBOSE" = "yes" ]; then
 		echo "Successfully unloaded ZFS module stack"
@@ -166,12 +169,17 @@ unload_modules_linux() {
 	for KMOD in "$KMOD_ZFS" $legacy_kmods "$KMOD_SPL"; do
 		NAME="${KMOD##*/}"
 		NAME="${NAME%.ko}"
-		! [ -d "/sys/module/$NAME" ] || $DELMOD "$NAME" || return
+		if [ -d "/sys/module/$NAME" ] && ! $DELMOD "$NAME"; then
+			echo "Failed to unload $NAME"
+			return 1
+		fi
 	done
 
 	if [ "$VERBOSE" = "yes" ]; then
 		echo "Successfully unloaded ZFS module stack"
 	fi
+
+	return 0
 }
 
 stack_clear_linux() {
@@ -211,11 +219,11 @@ if [ "$UNLOAD" = "yes" ]; then
 	umount -t zfs -a
 	case $UNAME in
 		FreeBSD)
-		   unload_modules_freebsd
+		   unload_modules_freebsd || exit 1
 		   ;;
 		Linux)
 		   stack_check_linux
-		   unload_modules_linux
+		   unload_modules_linux || exit 1
 		   ;;
 		*)
 		   echo "unknown system: $UNAME" >&2
@@ -226,12 +234,12 @@ fi
 if [ "$LOAD" = "yes" ]; then
 	case $UNAME in
 		FreeBSD)
-		   load_modules_freebsd
+		   load_modules_freebsd || exit 1
 		   ;;
 		Linux)
 		   stack_clear_linux
 		   check_modules_linux
-		   load_modules_linux
+		   load_modules_linux || exit 1
 		   udevadm trigger
 		   udevadm settle
 		   ;;
