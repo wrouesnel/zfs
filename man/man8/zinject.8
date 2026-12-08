@@ -249,6 +249,13 @@ thread is told to stop, and the handler stays in place: at
 .Sy raidz_expand:reflow ,
 the pause ends when the pool is exported, and the reflow is paused at the
 same place again once the pool is imported.
+At
+.Sy spa_async:config-update ,
+which comes before a config update that runs in the background, such as
+the one that grows a pool after
+.Xr zpool-online 8
+.Fl e ,
+the pause ends when the pool is exported, and the update then goes ahead.
 .It Fl A Sy pause Fl D Ar msecs
 Pause as above, but let each thread go on after at most
 .Ar msecs

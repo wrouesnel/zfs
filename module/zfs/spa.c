@@ -10277,6 +10277,23 @@ spa_async_autoexpand(spa_t *spa, vdev_t *vd)
 	spa_event_notify(vd->vdev_spa, vd, NULL, ESC_ZFS_VDEV_AUTOEXPAND);
 }
 
+/*
+ * Whether the async thread has been told to stop: spa_async_suspend() waits
+ * for it to exit.
+ */
+static boolean_t
+spa_async_stopping(void *arg)
+{
+	spa_t *spa = arg;
+	boolean_t stopping;
+
+	mutex_enter(&spa->spa_async_lock);
+	stopping = (spa->spa_async_suspended != 0);
+	mutex_exit(&spa->spa_async_lock);
+
+	return (stopping);
+}
+
 static __attribute__((noreturn)) void
 spa_async_thread(void *arg)
 {
@@ -10296,6 +10313,23 @@ spa_async_thread(void *arg)
 	 */
 	if (tasks & SPA_ASYNC_CONFIG_UPDATE) {
 		uint64_t old_space, new_space;
+
+		/*
+		 * Injection point for tests, before the config update and
+		 * with no lock held: "zinject -n spa_async:config-update"
+		 * can delay or pause the update here.  A pause ends when
+		 * the thread is told to stop, and the update then goes
+		 * ahead.  An error has no effect.
+		 */
+		if (zio_injection_enabled) {
+			zio_inject_point_t zp = {
+				.zp_name = "spa_async:config-update",
+				.zp_stop = spa_async_stopping,
+				.zp_stop_arg = spa,
+			};
+			int error = 0;
+			(void) zio_handle_point_injection(spa, &zp, &error);
+		}
 
 		spa_namespace_enter(FTAG);
 		old_space = metaslab_class_get_space(spa_normal_class(spa));

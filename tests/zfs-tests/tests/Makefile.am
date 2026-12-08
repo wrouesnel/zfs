@@ -741,6 +741,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/cli_root/json/json_sanity.ksh \
 	functional/cli_root/zinject/zinject_args.ksh \
 	functional/cli_root/zinject/zinject_counts.ksh \
+	functional/cli_root/zinject/zinject_point_config_update.ksh \
 	functional/cli_root/zinject/zinject_point_delay.ksh \
 	functional/cli_root/zinject/zinject_point_export.ksh \
 	functional/cli_root/zinject/zinject_point_list.ksh \
