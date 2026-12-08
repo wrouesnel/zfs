@@ -4757,6 +4757,7 @@ typedef struct iostat_cbdata {
 	zpool_list_t *cb_list;
 	vdev_cmd_data_list_t *vcdl;
 	vdev_cbdata_t cb_vdevs;
+	nvlist_t *cb_oldnvroot;	/* previous interval's vdev tree */
 } iostat_cbdata_t;
 
 /*  iostat labels */
@@ -5165,6 +5166,18 @@ print_one_stat(uint64_t value, enum zfs_nicenum_format format,
 }
 
 /*
+ * The difference between two readings of a cumulative counter.  The
+ * counters of a vdev with children are the sums of its children's, so
+ * they go down when a child leaves (zpool replace, detach, remove).
+ * Don't let that wrap around to a huge value.
+ */
+static uint64_t
+counter_delta(uint64_t newval, uint64_t oldval)
+{
+	return (newval >= oldval ? newval - oldval : 0);
+}
+
+/*
  * Calculate the default vdev stats
  *
  * Subtract oldvs from newvs, apply a scaling factor, and save the resulting
@@ -5178,10 +5191,12 @@ calc_default_iostats(vdev_stat_t *oldvs, vdev_stat_t *newvs,
 
 	memcpy(calcvs, newvs, sizeof (*calcvs));
 	for (i = 0; i < ARRAY_SIZE(calcvs->vs_ops); i++)
-		calcvs->vs_ops[i] = (newvs->vs_ops[i] - oldvs->vs_ops[i]);
+		calcvs->vs_ops[i] = counter_delta(newvs->vs_ops[i],
+		    oldvs->vs_ops[i]);
 
 	for (i = 0; i < ARRAY_SIZE(calcvs->vs_bytes); i++)
-		calcvs->vs_bytes[i] = (newvs->vs_bytes[i] - oldvs->vs_bytes[i]);
+		calcvs->vs_bytes[i] = counter_delta(newvs->vs_bytes[i],
+		    oldvs->vs_bytes[i]);
 }
 
 /*
@@ -5282,8 +5297,10 @@ calc_and_alloc_stats_ex(const char **names, unsigned int len, nvlist_t *oldnv,
 		if (oldnvx) {
 			verify(nvpair64_to_stat_array(oldnvx, names[j],
 			    &oldnva[j]) == 0);
-			for (i = 0; i < oldnva[j].count; i++)
-				calcnva[j].data[i] -= oldnva[j].data[i];
+			for (i = 0; i < MIN(oldnva[j].count,
+			    calcnva[j].count); i++)
+				calcnva[j].data[i] = counter_delta(
+				    calcnva[j].data[i], oldnva[j].data[i]);
 		}
 	}
 	free(newnva);
@@ -5578,6 +5595,56 @@ static const char *const class_name[] = {
 };
 
 /*
+ * Find the vdev with the given GUID anywhere in a vdev tree.
+ */
+static nvlist_t *
+iostat_find_vdev(nvlist_t *nv, uint64_t guid)
+{
+	const char *const arrays[] = { ZPOOL_CONFIG_CHILDREN,
+	    ZPOOL_CONFIG_L2CACHE, ZPOOL_CONFIG_SPARES };
+	nvlist_t **child, *found;
+	uint_t children;
+	uint64_t g;
+
+	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &g) == 0 && g == guid)
+		return (nv);
+
+	for (int a = 0; a < ARRAY_SIZE(arrays); a++) {
+		if (nvlist_lookup_nvlist_array(nv, arrays[a], &child,
+		    &children) != 0)
+			continue;
+		for (uint_t c = 0; c < children; c++) {
+			if ((found = iostat_find_vdev(child[c], guid)) != NULL)
+				return (found);
+		}
+	}
+	return (NULL);
+}
+
+/*
+ * The previous interval's stats for a child vdev, to subtract from its
+ * current ones.  Children are added, removed and replaced between two
+ * intervals, and a vdev can move in the tree (a replacing or spare vdev
+ * comes and goes above it), so match it by GUID, not by position.  A
+ * vdev that wasn't there before is compared with itself, so that it
+ * shows no activity for this interval rather than its lifetime totals.
+ * Without a previous interval, return NULL: the stats are since boot.
+ */
+static nvlist_t *
+iostat_old_vdev(iostat_cbdata_t *cb, nvlist_t *newnv)
+{
+	nvlist_t *oldnv;
+	uint64_t guid;
+
+	if (cb->cb_oldnvroot == NULL)
+		return (NULL);
+	if (nvlist_lookup_uint64(newnv, ZPOOL_CONFIG_GUID, &guid) != 0 ||
+	    (oldnv = iostat_find_vdev(cb->cb_oldnvroot, guid)) == NULL)
+		return (newnv);
+	return (oldnv);
+}
+
+/*
  * Print out all the statistics for the given vdev.  This can either be the
  * toplevel configuration, or called recursively.  If 'name' is NULL, then this
  * is a verbose output, and we don't want to display the toplevel pool stats.
@@ -5588,8 +5655,8 @@ static unsigned int
 print_vdev_stats(zpool_handle_t *zhp, const char *name, nvlist_t *oldnv,
     nvlist_t *newnv, iostat_cbdata_t *cb, int depth)
 {
-	nvlist_t **oldchild, **newchild;
-	uint_t c, children, oldchildren;
+	nvlist_t **newchild;
+	uint_t c, children;
 	vdev_stat_t *oldvs, *newvs, *calcvs;
 	vdev_stat_t zerovs = { 0 };
 	char *vname;
@@ -5704,14 +5771,6 @@ children:
 	    &newchild, &children) != 0)
 		return (ret);
 
-	if (oldnv) {
-		if (nvlist_lookup_nvlist_array(oldnv, ZPOOL_CONFIG_CHILDREN,
-		    &oldchild, &oldchildren) != 0)
-			return (ret);
-
-		children = MIN(oldchildren, children);
-	}
-
 	/*
 	 * print normal top-level devices
 	 */
@@ -5732,8 +5791,9 @@ children:
 
 		vname = zpool_vdev_name(g_zfs, zhp, newchild[c],
 		    cb->cb_vdevs.cb_name_flags | VDEV_NAME_TYPE_ID);
-		ret += print_vdev_stats(zhp, vname, oldnv ? oldchild[c] : NULL,
-		    newchild[c], cb, depth + 2);
+		ret += print_vdev_stats(zhp, vname,
+		    iostat_old_vdev(cb, newchild[c]), newchild[c], cb,
+		    depth + 2);
 		free(vname);
 	}
 
@@ -5776,8 +5836,9 @@ children:
 
 			vname = zpool_vdev_name(g_zfs, zhp, newchild[c],
 			    cb->cb_vdevs.cb_name_flags | VDEV_NAME_TYPE_ID);
-			ret += print_vdev_stats(zhp, vname, oldnv ?
-			    oldchild[c] : NULL, newchild[c], cb, depth + 2);
+			ret += print_vdev_stats(zhp, vname,
+			    iostat_old_vdev(cb, newchild[c]), newchild[c], cb,
+			    depth + 2);
 			free(vname);
 		}
 	}
@@ -5789,14 +5850,6 @@ children:
 	    &newchild, &children) != 0)
 		return (ret);
 
-	if (oldnv) {
-		if (nvlist_lookup_nvlist_array(oldnv, ZPOOL_CONFIG_L2CACHE,
-		    &oldchild, &oldchildren) != 0)
-			return (ret);
-
-		children = MIN(oldchildren, children);
-	}
-
 	if (children > 0) {
 		if ((!(cb->cb_flags & IOS_ANYHISTO_M)) && !cb->cb_scripted &&
 		    !cb->cb_vdevs.cb_names) {
@@ -5807,8 +5860,9 @@ children:
 		for (c = 0; c < children; c++) {
 			vname = zpool_vdev_name(g_zfs, zhp, newchild[c],
 			    cb->cb_vdevs.cb_name_flags);
-			ret += print_vdev_stats(zhp, vname, oldnv ? oldchild[c]
-			    : NULL, newchild[c], cb, depth + 2);
+			ret += print_vdev_stats(zhp, vname,
+			    iostat_old_vdev(cb, newchild[c]), newchild[c], cb,
+			    depth + 2);
 			free(vname);
 		}
 	}
@@ -5841,8 +5895,10 @@ print_iostat(zpool_handle_t *zhp, void *data)
 		verify(nvlist_lookup_nvlist(oldconfig, ZPOOL_CONFIG_VDEV_TREE,
 		    &oldnvroot) == 0);
 
+	cb->cb_oldnvroot = oldnvroot;
 	ret = print_vdev_stats(zhp, zpool_get_name(zhp), oldnvroot, newnvroot,
 	    cb, 0);
+	cb->cb_oldnvroot = NULL;
 	if ((ret != 0) && !(cb->cb_flags & IOS_ANYHISTO_M) &&
 	    !cb->cb_scripted && cb->cb_verbose &&
 	    !cb->cb_vdevs.cb_names_count) {
