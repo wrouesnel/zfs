@@ -1123,6 +1123,13 @@ dsl_prop_get_all_impl(objset_t *mos, uint64_t propobj,
 			source = ((flags & DSL_PROP_GET_INHERITING) ?
 			    setpoint : ZPROP_SOURCE_VAL_RECVD);
 		} else if (strcmp(suffix, ZPROP_IUV_SUFFIX) == 0) {
+			/*
+			 * A $iuv entry holds a local value.  Skip it if we
+			 * only want received properties.
+			 */
+			if (flags & DSL_PROP_GET_RECEIVED)
+				continue;
+
 			(void) strlcpy(buf, za->za_name,
 			    MIN(sizeof (buf), suffix - za->za_name + 1));
 			propname = buf;
