@@ -93,8 +93,23 @@ dmu_object_alloc_impl(objset_t *os, dmu_object_type_t ot, int blocksize,
 		if ((P2PHASE(object, dnodes_per_chunk) == 0) ||
 		    (P2PHASE(object + dn_slots - 1, dnodes_per_chunk) <
 		    dn_slots)) {
-			DNODE_STAT_BUMP(dnode_alloc_next_chunk);
 			mutex_enter(&os->os_obj_lock);
+
+			/*
+			 * Another thread using this CPU's allocator may
+			 * have given it a new chunk while we waited for the
+			 * lock, or since we read its position.  Allocate
+			 * from that chunk rather than replace it: a chunk
+			 * replaced here is never used again, and leaves a
+			 * hole of up to a chunk's worth of dnode slots.
+			 */
+			if (*cpuobj != object) {
+				object = *cpuobj;
+				mutex_exit(&os->os_obj_lock);
+				continue;
+			}
+
+			DNODE_STAT_BUMP(dnode_alloc_next_chunk);
 			ASSERT0(P2PHASE(os->os_obj_next_chunk,
 			    dnodes_per_chunk));
 			object = os->os_obj_next_chunk;
@@ -153,16 +168,25 @@ dmu_object_alloc_impl(objset_t *os, dmu_object_type_t ot, int blocksize,
 			os->os_obj_next_chunk =
 			    P2ALIGN_TYPED(object, dnodes_per_chunk, uint64_t) +
 			    dnodes_per_chunk;
-			(void) atomic_swap_64(cpuobj, object);
-			mutex_exit(&os->os_obj_lock);
-		}
 
-		/*
-		 * The value of (*cpuobj) before adding dn_slots is the object
-		 * ID assigned to us.  The value afterwards is the object ID
-		 * assigned to whoever wants to do an allocation next.
-		 */
-		object = atomic_add_64_nv(cpuobj, dn_slots) - dn_slots;
+			/*
+			 * Take the first dnode of the new chunk ourselves
+			 * before others can see it.  A position at the start
+			 * of a chunk looks the same as one at the end of a
+			 * used up chunk, so a thread that saw it would take
+			 * another chunk.
+			 */
+			(void) atomic_swap_64(cpuobj, object + dn_slots);
+			mutex_exit(&os->os_obj_lock);
+		} else {
+			/*
+			 * The value of (*cpuobj) before adding dn_slots is
+			 * the object ID assigned to us.  The value afterwards
+			 * is the object ID assigned to whoever wants to do an
+			 * allocation next.
+			 */
+			object = atomic_add_64_nv(cpuobj, dn_slots) - dn_slots;
+		}
 
 		/*
 		 * XXX We should check for an i/o error here and return
