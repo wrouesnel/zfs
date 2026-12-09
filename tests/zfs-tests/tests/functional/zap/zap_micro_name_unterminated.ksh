@@ -51,15 +51,31 @@ function cleanup
 	[[ -d $vdir ]] && rmdir $vdir
 }
 
-# Run a command that must fail with EIO.
+# Check that a system call fails with EIO: list (readdir), stat, or
+# create.  The errno is checked, not a tool's message: busybox words EIO
+# "I/O error", and the ls of FreeBSD 14.4 and older exits 0 with an
+# empty listing when readdir fails (FreeBSD PR 287451).
 function must_eio
 {
-	typeset msg
+	typeset op=$1 path=$2
 
-	msg=$("$@" 2>&1) && log_fail "$* succeeded: $msg"
-	[[ $msg == *"Input/output error"* ]] ||
-	    log_fail "$* did not fail with EIO: $msg"
-	log_note "$*: EIO as expected"
+	log_must python3 -c '
+import errno, os, sys
+op, path = sys.argv[1], sys.argv[2]
+try:
+    if op == "list":
+        r = os.listdir(path)
+    elif op == "stat":
+        r = os.stat(path)
+    else:
+        r = os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o644))
+except OSError as e:
+    if e.errno == errno.EIO:
+        print("%s %s: EIO as expected" % (op, path))
+        sys.exit(0)
+    sys.exit("%s %s: %s, not EIO" % (op, path, os.strerror(e.errno)))
+sys.exit("%s %s succeeded: %r" % (op, path, r))
+' $op $path
 }
 
 function load_logged
@@ -116,10 +132,10 @@ typeset dst=$(get_prop mountpoint $TESTPOOL/dst)
 
 typeset list=$(ls -1 $dst/bad 2>&1)
 [[ $list == *"$long"* ]] && log_fail "readdir returned the 50-byte name: $list"
-must_eio ls -1 $dst/bad
+must_eio list $dst/bad
 must_eio stat $dst/bad/first
 must_eio stat $dst/bad/$long
-must_eio touch $dst/bad/new
+must_eio create $dst/bad/new
 log_must load_logged
 
 # The rest of the pool works.
