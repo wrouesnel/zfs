@@ -37,7 +37,8 @@ function cleanup
 log_onexit cleanup
 
 # Set snapshot expiry time to something we can test sanely.
-log_must set_tunable64 EXPIRE_SNAPSHOT 2
+typeset -i expire=3
+log_must set_tunable64 EXPIRE_SNAPSHOT $expire
 
 # Create a pool and a snapshot, with some files we can stat later
 create_pool $TESTPOOL $DISKS
@@ -47,20 +48,74 @@ for s in {1..5} ; do
 done
 log_must zfs snapshot $TESTPOOL/$TESTFS@snap
 
-# Trigger the mount
-log_must ls -l $TESTDIR/fs/$SNAPROOT/snap >/dev/null
-log_must test "$(get_mount_paths $TESTPOOL/$TESTFS@snap)" == "$TESTDIR/fs/$SNAPROOT/snap"
+typeset snapdir=$TESTDIR/fs/$SNAPROOT/snap
 
-# Keep the mount busy for a few seconds, checking its mounted each time
-for s in {1..5} ; do
-	log_must test -f $TESTDIR/fs/$SNAPROOT/snap/$s
-	sleep 1
-	log_must test "$(get_mount_paths $TESTPOOL/$TESTFS@snap)" == "$TESTDIR/fs/$SNAPROOT/snap"
+# The mount ID of the snapshot mount, so we can tell if it was expired and
+# then remounted by a later access.
+function snap_mount_id
+{
+	awk -v mp=$snapdir '$5 == mp { print $1 }' /proc/self/mountinfo | xargs
+}
+
+#
+# Keep the mount busy for two expiry periods, accessing it every half
+# second and checking after each access that it's still the same mount.
+#
+# The expiry timer only unmounts the snapshot once it has been idle for
+# $expire seconds. A check is only meaningful if it completed within
+# $expire seconds of the access before the one it follows: then the mount
+# was still due to be there at its own access, which pushed the expiry
+# on again. If the test was stalled for longer than that (eg on a loaded
+# CI host), the mount may have expired correctly, so we start over with
+# a fresh mount instead of failing. If every check is meaningful and
+# sees the same mount, the mount was never expired while busy.
+#
+typeset -F3 t_start t_prev t_access t_check
+typeset -i tries=0 checks stalled
+while true ; do
+	(( tries++ < 10 )) || \
+	    log_fail "every attempt stalled for ${expire}s or more"
+
+	# Trigger the mount
+	t_prev=$SECONDS
+	log_must ls -l $snapdir >/dev/null
+	log_must test "$(get_mount_paths $TESTPOOL/$TESTFS@snap)" == "$snapdir"
+	mntid=$(snap_mount_id)
+	log_must test -n "$mntid"
+
+	checks=0
+	stalled=0
+	t_start=$SECONDS
+	while (( SECONDS - t_start < 2 * expire )) ; do
+		t_access=$SECONDS
+		log_must test -f $snapdir/$(( checks % 5 + 1 ))
+		sleep 0.5
+		paths=$(get_mount_paths $TESTPOOL/$TESTFS@snap)
+		id=$(snap_mount_id)
+		t_check=$SECONDS
+		if (( t_check - t_prev >= expire - 0.25 )) ; then
+			log_note "check finished" \
+			    "$(printf %.2f $(( t_check - t_prev )))s" \
+			    "after the previous access; starting over"
+			stalled=1
+			break
+		fi
+		log_must test "$paths" == "$snapdir"
+		log_must test "$id" == "$mntid"
+		(( checks++ ))
+		t_prev=$t_access
+	done
+	(( stalled )) || break
 done
+log_note "busy mount stayed mounted for $checks checks (attempt $tries)"
 
 # Wait for the expiry, then check it has been unmounted
-log_note "sleeping until snapshot expiry time has passed"
-sleep 4
+log_note "waiting for the idle snapshot to expire"
+typeset -i i
+for i in {1..60} ; do
+	[[ -z "$(get_mount_paths $TESTPOOL/$TESTFS@snap)" ]] && break
+	sleep 0.5
+done
 log_must test -z "$(get_mount_paths $TESTPOOL/$TESTFS@snap)"
 
 log_pass "Busy snapshot automounts do not expire."
