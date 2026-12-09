@@ -4724,10 +4724,14 @@ usage:
  * Array of prefixes to exclude –
  * a linear search, even if executed for each dataset,
  * is plenty good enough.
+ * matched[i] records whether list[i] excluded any dataset of the send,
+ * and visited whether the send asked about any dataset at all.
  */
 typedef struct zfs_send_exclude_arg {
 	size_t count;
 	const char **list;
+	boolean_t *matched;
+	boolean_t visited;
 } zfs_send_exclude_arg_t;
 
 static boolean_t
@@ -4735,15 +4739,50 @@ zfs_do_send_exclude(zfs_handle_t *zhp, void *context)
 {
 	zfs_send_exclude_arg_t *excludes = context;
 	const char *name = zfs_get_name(zhp);
+	boolean_t include = B_TRUE;
 
+	excludes->visited = B_TRUE;
 	for (size_t i = 0; i < excludes->count; ++i) {
 		size_t len = strlen(excludes->list[i]);
 		if (strncmp(name, excludes->list[i], len) == 0 &&
-		    memchr("/@", name[len], sizeof ("/@")))
-			return (B_FALSE);
+		    memchr("/@", name[len], sizeof ("/@"))) {
+			excludes->matched[i] = B_TRUE;
+			include = B_FALSE;
+		}
 	}
 
-	return (B_TRUE);
+	return (include);
+}
+
+/*
+ * Warn about each exclude that matched no dataset of the send, such as a
+ * relative or misspelled name or one outside the send root: it excluded
+ * nothing.  An existing dataset below another exclude that matched was
+ * never visited, but it was excluded all the same, so it gets no warning.
+ */
+static void
+zfs_send_exclude_warn(const zfs_send_exclude_arg_t *excludes)
+{
+	if (!excludes->visited)
+		return;
+
+	for (size_t i = 0; i < excludes->count; ++i) {
+		const char *ex = excludes->list[i];
+		boolean_t covered = B_FALSE;
+
+		if (excludes->matched[i])
+			continue;
+		for (size_t j = 0; j < excludes->count && !covered; ++j) {
+			size_t len = strlen(excludes->list[j]);
+			covered = excludes->matched[j] &&
+			    strncmp(ex, excludes->list[j], len) == 0 &&
+			    ex[len] == '/';
+		}
+		if (covered && zfs_dataset_exists(g_zfs, ex, ZFS_TYPE_DATASET))
+			continue;
+		(void) fprintf(stderr, "WARNING: -X %s: matches no "
+		    "dataset being sent; nothing excluded\n", ex);
+	}
 }
 
 /*
@@ -5138,9 +5177,18 @@ zfs_do_send(int argc, char **argv)
 	if (flags.replicate && fromname == NULL)
 		flags.doall = B_TRUE;
 
+	if (excludes.count > 0)
+		excludes.matched = safe_malloc(sizeof (boolean_t) *
+		    excludes.count);
+
 	err = zfs_send(zhp, fromname, toname, &flags, STDOUT_FILENO,
 	    excludes.count > 0 ? zfs_do_send_exclude : NULL,
 	    &excludes, flags.verbosity >= 3 ? &dbgnv : NULL);
+
+	if (excludes.count > 0) {
+		zfs_send_exclude_warn(&excludes);
+		free(excludes.matched);
+	}
 
 	if (flags.verbosity >= 3 && dbgnv != NULL) {
 		/*

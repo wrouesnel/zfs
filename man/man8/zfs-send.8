@@ -21,7 +21,7 @@
 .\" Copyright 2019 Joyent, Inc.
 .\" Copyright (c) 2024, Klara, Inc.
 .\"
-.Dd February 20, 2026
+.Dd December 9, 2026
 .Dt ZFS-SEND 8
 .Os
 .
@@ -164,10 +164,19 @@ With
 .Fl X
 specifies a set of datasets (and, hence, their descendants),
 to be excluded from the send stream.
+Each
+.Ar dataset
+is a full dataset name, such as
+.Ar pool Ns / Ns Ar fs Ns / Ns Ar child .
 The root dataset may not be excluded.
 .Fl X Ar a Fl X Ar b
 is equivalent to
 .Fl X Ar a , Ns Ar b .
+A warning is printed to standard error for each
+.Ar dataset
+that matches no dataset being sent, such as a relative name or a dataset
+outside the one being sent;
+it excludes nothing, and the send continues.
 .It Fl e , -embed
 Generate a more compact stream by using
 .Sy WRITE_EMBEDDED
