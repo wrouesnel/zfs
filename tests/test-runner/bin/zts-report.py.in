@@ -414,13 +414,20 @@ if __name__ == "__main__":
     expected = []
     unexpected = []
     all_maybes = True
+    setup_result = {}
 
     for test, result in results:
+        setup = test.replace(os.path.basename(test), "setup")
+        if test == setup:
+            setup_result[setup] = result
+
         if result == "PASS":
             continue
 
-        setup = test.replace(os.path.basename(test), "setup")
-        if result == "SKIP" and test != setup:
+        # A setup SKIP entry only excuses the group's tests when this run's
+        # setup was actually skipped.
+        if result == "SKIP" and test != setup and \
+            setup_result.get(setup) == "SKIP":
             if setup in known and known[setup][0] == "SKIP":
                 continue
             if setup in maybe and maybe[setup][0] == "SKIP":
