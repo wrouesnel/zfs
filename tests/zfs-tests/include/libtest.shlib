@@ -4056,6 +4056,31 @@ function punch_hole # offset length file
 	esac
 }
 
+#
+# Return success when punching a hole in a file in the directory frees its
+# blocks.  File vdevs only shrink after a TRIM when it does: FreeBSD UFS has
+# no VOP_DEALLOCATE, so fspacectl(2) writes zeros there instead.
+#
+function punch_hole_frees_space # dir
+{
+	typeset file="$1/punch_hole_probe.$$"
+	typeset before after
+
+	if ! dd if=/dev/urandom of="$file" bs=1048576 count=4 \
+	    >/dev/null 2>&1; then
+		rm -f "$file"
+		return 1
+	fi
+	sync
+	before=$(du -k "$file" | cut -f1)
+	punch_hole 0 4194304 "$file" >/dev/null 2>&1
+	sync
+	after=$(du -k "$file" | cut -f1)
+	rm -f "$file"
+
+	[[ -n "$before" && -n "$after" ]] && (( after < before / 2 ))
+}
+
 function zero_range # offset length file
 {
 	typeset offset=$1

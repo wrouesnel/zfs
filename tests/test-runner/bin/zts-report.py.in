@@ -105,6 +105,13 @@ fio_reason = 'Fio v2.3 or newer required'
 trim_reason = 'DISKS must support discard (TRIM/UNMAP)'
 
 #
+# Some tests check that TRIM shrinks file vdevs, which needs a file system
+# that frees the blocks of a deallocated range.  FreeBSD UFS, which the CI
+# uses for FILEDIR, has no VOP_DEALLOCATE; fspacectl(2) writes zeros there.
+#
+punch_hole_reason = 'FILEDIR must free space when holes are punched'
+
+#
 # Some tests on FreeBSD require the fspacectl(2) system call and the
 # truncate(1) utility supporting the -d option.  The system call was first
 # introduced in FreeBSD version 1400032.
@@ -242,6 +249,9 @@ if sys.platform.startswith('freebsd'):
         'cli_root/zfs_copies/zfs_copies_002_pos': ['FAIL', known_reason],
         'cli_root/zfs_inherit/zfs_inherit_001_neg': ['FAIL', known_reason],
         'cli_root/zpool_import/zpool_import_012_pos': ['FAIL', known_reason],
+        'cli_root/zpool_trim/zpool_trim_partial': ['SKIP', punch_hole_reason],
+        'cli_root/zpool_trim/zpool_trim_verify_trimmed':
+            ['SKIP', punch_hole_reason],
         'delegate/zfs_allow_003_pos': ['FAIL', known_reason],
         'pool_checkpoint/checkpoint_big_rewind': ['FAIL', 12622],
         'pool_checkpoint/checkpoint_indirect': ['FAIL', 12623],
@@ -269,6 +279,8 @@ if sys.platform.startswith('freebsd'):
         'block_cloning/block_cloning_disabled_copyfilerange_clone':
             ['SKIP', cfr_reason],
         'stat/statx_dioalign': ['SKIP', 'na_reason'],
+        'trim/autotrim_config': ['SKIP', punch_hole_reason],
+        'trim/trim_config': ['SKIP', punch_hole_reason],
     })
 elif sys.platform.startswith('linux'):
     maybe.update({

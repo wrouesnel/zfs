@@ -31,10 +31,10 @@
 #	5. Run 'zpool trim' to perform a full TRIM.
 #	6. Verify the disk is less than 10% of its original size.
 
-# On FreeBSD, manual 'zpool trim' does not reclaim space on file
-# vdevs stored on a ZFS filesystem within the test framework.
-if is_freebsd; then
-	log_unsupported "Manual trim on file vdevs not supported on FreeBSD"
+# The test measures the vdev files, so they have to shrink when their
+# blocks are deallocated (not true on FreeBSD UFS).
+if ! punch_hole_frees_space $TEST_BASE_DIR; then
+	log_unsupported "Hole punching does not free space in $TEST_BASE_DIR"
 fi
 
 function cleanup

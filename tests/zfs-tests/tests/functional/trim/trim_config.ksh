@@ -36,10 +36,10 @@
 
 verify_runnable "global"
 
-# On FreeBSD, manual trim does not reclaim space on file vdevs stored
-# on a ZFS filesystem within the test framework.
-if is_freebsd; then
-	log_unsupported "Manual trim on file vdevs not supported on FreeBSD"
+# The test measures the vdev files, so they have to shrink when their
+# blocks are deallocated (not true on FreeBSD UFS).
+if ! punch_hole_frees_space $TRIM_DIR; then
+	log_unsupported "Hole punching does not free space in $TRIM_DIR"
 fi
 
 log_assert "Run 'zpool trim' verify pool disks were trimmed"
