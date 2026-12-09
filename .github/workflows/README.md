@@ -168,6 +168,46 @@ head commit (`make commitcheck`), so it reuses only a job of a commit
 with the same tree and message. Missing or failed results run normally,
 as do manually requested reruns.
 
+### Using fork CI before opening a PR
+
+Fork results save the base repository hours of QEMU runners for each PR
+and each push to one, but only if they match.  Before opening or
+updating a PR:
+
+1) Push the final branch to your fork.  Its push runs test the default
+   OS list with full tests.
+2) Wait until every workflow is green for that exact head.  To retry a
+   failed job, rerun only that job (`gh run rerun RUN --job JOB`), not
+   the whole run.  To see why a QEMU job failed, read the "unexpected"
+   section of `summary.txt` in its `Logs-functional-OS` artifact; the
+   job log also lists expected failures.
+3) Check what the PR run would reuse:
+
+   ```sh
+   .github/workflows/scripts/reuse-ci.py predict BRANCH        # new PR
+   .github/workflows/scripts/reuse-ci.py predict BRANCH --pr N # update
+   ```
+
+   It runs the same search as `test-config`, from a clone of the
+   repository with the base branch's CI scripts, using `GH_TOKEN`,
+   `GITHUB_TOKEN` or `gh`.  For each job it prints the fork job it
+   would reuse, the unfinished fork job it would wait for, or why it
+   would run.  It exits 0 when nothing would run again.
+4) Open the PR from that branch, or push that commit to the PR branch.
+
+Results are not reused when:
+
+- the tree differs: rebasing or changing the branch needs new fork runs;
+  rewording a commit does not, but checkstyle needs the same message;
+- the CI type differs: commit messages and changed files select the OS
+  list, and a PR whose CI type is `linux` or `freebsd` needs OS that
+  push runs do not test;
+- the fork runs are more than seven days old;
+- the fork job failed or was cancelled, or the run was dispatched by
+  hand;
+- the fork sets `ZTS_OS_OVERRIDE`, which leaves out the other OS;
+- the PR workflow is rerun in the base repository: reruns test again.
+
 ### Supported guests
 
 Auto-selected:
