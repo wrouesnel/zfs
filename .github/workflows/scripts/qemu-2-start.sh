@@ -269,6 +269,9 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
     dir=~/freebsd-ci-image
     cached=$(cat $dir/revision.txt 2>/dev/null || true)
     latest=$($CI_IMAGE revision || true)
+    # FORK TEST ONLY: claim a newer revision that does not exist, so the
+    # download fails and the cached image is used.
+    latest=0000000000000000000000000000000000000000
     echo "FreeBSD CI test image: latest ${latest:-unknown}, cached ${cached:-none}"
     if [ -n "$latest" ] && [ "$latest" != "$cached" ]; then
       # With a cached image, spend at most 20 minutes on a newer one.
