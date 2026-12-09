@@ -86,7 +86,7 @@ user_ns_reason = 'Kernel user namespace support required'
 
 
 #
-# Channel program support disabled at build time
+# Channel program support disabled at build time (configure --disable-zcp)
 #
 zcp_reason = 'channel program support required'
 
@@ -192,6 +192,13 @@ if sys.platform.startswith('freebsd'):
         'uncached/uncached_dontcache': ['SKIP', na_reason],
     })
 
+# Without channel program support the channel_program groups always skip.
+if '@ZCP_ENABLED@' != 'yes':
+    known.update({
+        'channel_program/lua_core/setup': ['SKIP', zcp_reason],
+        'channel_program/synctask_core/setup': ['SKIP', zcp_reason],
+    })
+
 
 #
 # These tests may occasionally fail or be skipped.  We want there failures
@@ -206,8 +213,6 @@ if sys.platform.startswith('freebsd'):
 #
 maybe = {
     'chattr/setup': ['SKIP', exec_reason],
-    'channel_program/lua_core/setup': ['SKIP', zcp_reason],
-    'channel_program/synctask_core/setup': ['SKIP', zcp_reason],
     'crtime/crtime_001_pos': ['SKIP', statx_reason],
     'cli_root/zfs_share/zfs_share_concurrent_shares': ['FAIL', known_reason],
     'cli_root/zfs_unshare/zfs_unshare_006_pos': ['SKIP', na_reason],

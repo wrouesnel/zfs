@@ -25,7 +25,8 @@ subst_sed_cmd = \
 	-e 's|@PYTHON[@]|$(PYTHON)|g' \
 	-e 's|@PYTHON_SHEBANG[@]|$(PYTHON_SHEBANG)|g' \
 	-e 's|@UBSAN_ENABLED[@]|$(UBSAN_ENABLED)|g' \
-	-e 's|@VERSION[@]|$(VERSION)|g'
+	-e 's|@VERSION[@]|$(VERSION)|g' \
+	-e 's|@ZCP_ENABLED[@]|$(ZCP_ENABLED)|g'
 
 define SUBST
 $(1) : $(2)$(1).in Makefile;
