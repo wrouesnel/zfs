@@ -490,7 +490,7 @@ vdev_rebuild_cb(zio_t *zio)
 		uint64_t *off = &vr->vr_scan_offset[zio->io_txg & TXG_MASK];
 		*off = MIN(*off, zio->io_offset);
 	} else if (zio->io_error) {
-		vrp->vrp_errors++;
+		atomic_inc_64(&vrp->vrp_errors);
 	}
 
 	abd_free(zio->io_abd);
@@ -1139,6 +1139,17 @@ void
 vdev_rebuild_stop_all(spa_t *spa)
 {
 	vdev_rebuild_stop_wait(spa->spa_root_vdev);
+}
+
+/*
+ * A repair write of the rebuild failed, so the leaf misses data that the
+ * rebuild would report as rebuilt.  Count it as a rebuild error, which
+ * keeps the DTLs when the rebuild completes.  Called from zio completion.
+ */
+void
+vdev_rebuild_write_error(vdev_t *vd)
+{
+	atomic_inc_64(&vd->vdev_rebuild_config.vr_rebuild_phys.vrp_errors);
 }
 
 /*

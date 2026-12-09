@@ -5515,9 +5515,17 @@ vdev_stat_update(zio_t *zio, uint64_t psize)
 	 * error.  Otherwise, the user may interpret B_FAILFAST I/O errors as
 	 * hard errors, when in reality they can happen for any number of
 	 * innocuous reasons (bus resets, MPxIO link failure, etc).
+	 *
+	 * A repair write of a rebuild is not retried: it is issued only once
+	 * its read has found the data, and only a failed logical I/O is
+	 * retried.  Dropping its error would leave the leaf without a DTL
+	 * entry for data it never got, and the rebuild would take it as
+	 * complete.
 	 */
 	if (zio->io_error == EIO &&
-	    !(zio->io_flags & ZIO_FLAG_IO_RETRY))
+	    !(zio->io_flags & ZIO_FLAG_IO_RETRY) &&
+	    !(zio->io_priority == ZIO_PRIORITY_REBUILD &&
+	    (zio->io_flags & ZIO_FLAG_IO_REPAIR)))
 		return;
 
 	/*
@@ -5568,6 +5576,12 @@ vdev_stat_update(zio_t *zio, uint64_t psize)
 				commit_txg = spa_first_txg(spa);
 			} else if (zio->io_priority == ZIO_PRIORITY_REBUILD) {
 				ASSERT(flags & ZIO_FLAG_IO_REPAIR);
+				/*
+				 * Writes to a faulted leaf under a spare
+				 * fail as expected (only its DTL matters).
+				 */
+				if (vdev_writeable(vd))
+					vdev_rebuild_write_error(vd->vdev_top);
 				vdev_rebuild_txgs(vd->vdev_top, &txg, &size);
 				commit_txg = spa_open_txg(spa);
 			}
