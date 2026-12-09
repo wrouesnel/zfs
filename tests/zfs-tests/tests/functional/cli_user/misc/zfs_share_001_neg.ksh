@@ -35,10 +35,6 @@
 
 verify_runnable "global"
 
-if is_freebsd; then
-	log_unsupported "Requires additional dependencies"
-fi
-
 log_assert "zfs share returns an error when run as a user"
 
 log_must user_run root \
