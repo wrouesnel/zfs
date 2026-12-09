@@ -27,20 +27,21 @@
 #	Changes made by 'zfs promote' can be properly received.
 #
 # STRATEGY:
-#	1. Separately promote pool clone, filesystem clone and volume clone.
+#	1. Separately promote filesystem clone and volume clone.
 #	2. Recursively backup all the POOL and restore in POOL2
 #	3. Verify all the datasets and properties were properly received.
 #
 
 verify_runnable "both"
 
-# See issue: https://github.com/openzfs/zfs/issues/6066
-log_unsupported "Occasionally hangs"
-
+#
+# Promoting $POOL/pclone would make the pool root a clone of its own
+# child, which a replication stream cannot hold (#6066); that is
+# tested by rsend_clone_cycle_neg.
+#
 #		Origin			Clone
 #
-set -A	dtst	"$POOL"			"$POOL/pclone"		\
-		"$POOL/$FS/fs1/fs2"	"$POOL/$FS/fs1/fclone"
+set -A	dtst	"$POOL/$FS/fs1/fs2"	"$POOL/$FS/fs1/fclone"
 if is_global_zone ; then
 	typeset -i n=${#dtst[@]}
 	dtst[((n))]="$POOL/$FS/vol"; 	dtst[((n+1))]="$POOL/$FS/vclone"
@@ -60,10 +61,6 @@ function cleanup
 		((i += 2))
 	done
 
-	origin=$(get_prop origin $POOL2)
-	if [[ $origin != "-" ]]; then
-		log_must zfs promote $POOL2
-	fi
 	log_must cleanup_pool $POOL2
 }
 
@@ -113,7 +110,6 @@ while ((i < ${#pair[@]})); do
 done
 
 # Verify the original filesystem can be promoted
-log_must zfs promote $dstds
 if is_global_zone ; then
 	log_must zfs promote $dstds/$FS/vol
 fi
