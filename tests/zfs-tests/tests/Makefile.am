@@ -463,6 +463,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/zstream/leadtix-old.dump.bz2 \
 	functional/zstream/lelp-new.dump.bz2 \
 	functional/zstream/lelp-old.dump.bz2 \
+	functional/zap/zap_micro_name_unterminated.py \
 	functional/idmap_mount/idmap_mount.cfg \
 	functional/idmap_mount/idmap_mount_common.kshlib
 
@@ -2667,6 +2668,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/zap_shrink/zap_shrink_001_pos.ksh \
 	functional/zap_shrink/zap_shrink_002_pos.ksh \
 	functional/zap_shrink/setup.ksh \
+	functional/zap/zap_micro_name_unterminated.ksh \
 	functional/zpool_influxdb/cleanup.ksh \
 	functional/zpool_influxdb/setup.ksh \
 	functional/zpool_influxdb/zpool_influxdb.ksh \
