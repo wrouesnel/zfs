@@ -263,6 +263,19 @@ esac
 # Install only the needed packages and exit - when used this way.
 test -z "${ONLY_DEPS:-}" || exit 0
 
+# Samba usershares back sharesmb=on on Linux.  Debian and Ubuntu set them up
+# in their samba package; elsewhere create the directory and turn them on.
+function enable_usershares() {
+  sudo -E mkdir -p /var/lib/samba/usershares
+  sudo -E chmod 1770 /var/lib/samba/usershares
+  if [ ! -f /etc/samba/smb.conf ]; then
+    echo '[global]' | sudo -E tee /etc/samba/smb.conf >/dev/null
+  fi
+  sudo -E sed -i -e '/^[[:space:]]*usershare \(path\|max shares\)/d' \
+    -e '/^\[global\]/a\\tusershare path = /var/lib/samba/usershares' \
+    -e '/^\[global\]/a\\tusershare max shares = 100' /etc/samba/smb.conf
+}
+
 # Start services
 echo "##[group]Enable services"
 case "$1" in
@@ -270,6 +283,7 @@ case "$1" in
     sudo -E rc-update add qemu-guest-agent
     sudo -E rc-update add nfs
     sudo -E rc-update add samba
+    enable_usershares
     # Remove services related to cloud-init.
     sudo -E rc-update del cloud-init-local boot
     sudo -E rc-update del cloud-init default
@@ -315,6 +329,7 @@ EOF
     sudo -E systemctl enable nfs-server
     sudo -E systemctl enable qemu-guest-agent
     sudo -E systemctl enable smb
+    enable_usershares
     ;;
 esac
 echo "##[endgroup]"
