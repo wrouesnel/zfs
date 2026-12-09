@@ -93,8 +93,15 @@ for target in 8192 0; do
 	log_must mkdir -p $TESTDIR
 	log_must dd if=/dev/urandom of=$TESTDIR/old bs=128k count=4
 	log_must dd if=/dev/urandom of=$TESTDIR/new bs=128k count=1
-	log_must dd if=$TESTDIR/old of=$VOLUME bs=128k count=4 \
-	    oflag=direct conv=fsync
+	#
+	# O_DIRECT I/O to the volume uses stride_dd, not dd: uutils dd
+	# (Ubuntu 26.04) reads into a buffer that is not 512-byte aligned,
+	# so an O_DIRECT read fails with EINVAL, and an O_DIRECT write that
+	# fails that way is retried without O_DIRECT.  stride_dd's buffer
+	# is page-aligned and it fails rather than fall back.
+	#
+	log_must stride_dd -i $TESTDIR/old -o $VOLUME -b 131072 -c 4 -D
+	log_must dd if=/dev/null of=$VOLUME conv=notrunc,fsync
 	log_must dd if=/dev/urandom of=/$TESTPOOL/fill/f bs=4k count=8192
 	log_must sync_pool $TESTPOOL
 
@@ -106,8 +113,7 @@ for target in 8192 0; do
 	#
 	exec 5<$VOLUME
 	log_must zpool freeze $TESTPOOL
-	log_must dd if=$TESTDIR/new of=$VOLUME bs=128k seek=1 count=1 \
-	    oflag=direct conv=notrunc
+	log_must stride_dd -i $TESTDIR/new -o $VOLUME -b 131072 -c 1 -k 1 -D
 	log_must sync_pool $TESTPOOL
 	for ((i = 0; i < 100; i++)); do
 		f=$(nfree)
@@ -151,7 +157,8 @@ for target in 8192 0; do
 	log_must zpool import -f -d $VDIR $TESTPOOL
 	block_device_wait $VOLUME
 
-	log_must dd if=$VOLUME of=$TESTDIR/r bs=128k count=4 iflag=direct
+	log_must rm -f $TESTDIR/r
+	log_must stride_dd -i $VOLUME -o $TESTDIR/r -b 131072 -c 4 -d
 	log_must dd if=$TESTDIR/r of=$TESTDIR/r1 bs=128k skip=1 count=1
 	log_must dd if=$TESTDIR/old of=$TESTDIR/old1 bs=128k skip=1 count=1
 	log_must dd if=/dev/zero of=$TESTDIR/zeros bs=128k count=1
@@ -171,11 +178,11 @@ for target in 8192 0; do
 	log_must check_pool_status $TESTPOOL errors "No known data errors"
 	log_must is_pool_scrubbed $TESTPOOL
 	log_must eval "zpool status -v $TESTPOOL | grep -q 'repaired 0B'"
-	log_must dd if=$TESTDIR/new of=$VOLUME bs=128k seek=1 count=1 \
-	    oflag=direct conv=notrunc,fsync
+	log_must stride_dd -i $TESTDIR/new -o $VOLUME -b 131072 -c 1 -k 1 -D
+	log_must dd if=/dev/null of=$VOLUME conv=notrunc,fsync
 	log_must sync_pool $TESTPOOL
-	log_must dd if=$VOLUME of=$TESTDIR/r1 bs=128k skip=1 count=1 \
-	    iflag=direct
+	log_must rm -f $TESTDIR/r1
+	log_must stride_dd -i $VOLUME -o $TESTDIR/r1 -b 131072 -c 1 -p 1 -d
 	log_must cmp $TESTDIR/r1 $TESTDIR/new
 	log_must_busy zpool export $TESTPOOL
 	log_must zdb -e -p $VDIR -b $TESTPOOL
