@@ -169,6 +169,18 @@ mzap_load(zap_t *zap)
 
 		if (mze->mze_name[0] == 0)
 			continue;
+		/*
+		 * Every user of the entry treats its name as a C string, so a
+		 * name that doesn't end within the entry would be read past
+		 * the entry, or past the end of the block for the last one.
+		 */
+		if (strnlen(mze->mze_name, MZAP_NAME_LEN) == MZAP_NAME_LEN) {
+			zfs_dbgmsg("can't load micro ZAP object %llu: "
+			    "entry %u name is not NUL-terminated",
+			    (u_longlong_t)zap->zap_object, i);
+			err = SET_ERROR(ECKSUM);
+			break;
+		}
 		err = mze_name_hash(zn, mze->mze_name, &hash);
 		if (err == 0)
 			err = mze_insert(zap, i, hash);
