@@ -30,11 +30,14 @@
  * Linux 6.17: system_percpu_wq introduced as direct replacement for system_wq,
  *             and takes over as the delay workqueue.
  */
+#define	zpl_delay_workqueue		system_percpu_wq
 #define	zpl_flush_delay_workqueue()	__flush_workqueue(system_percpu_wq)
 #else
+#define	zpl_delay_workqueue		system_wq
 #define	zpl_flush_delay_workqueue()	__flush_workqueue(system_wq)
 #endif
 #else
+#define	zpl_delay_workqueue		system_wq
 #define	zpl_flush_delay_workqueue()	flush_workqueue(system_wq)
 #endif
 

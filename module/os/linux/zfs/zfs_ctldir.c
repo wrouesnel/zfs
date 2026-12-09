@@ -1297,15 +1297,76 @@ zfsctl_snapshot_unmount_check(const char *snapname)
  * unmount to occur, if it is going to occur.
  *
  * Delayed work queueing runs on a jiffy timer, so the mntput() may not be on
- * the queue yet when we call zpl_flush_delay_workqueue(). So, we sleep for one
- * jiffy each iteration, and flush the queue each time, for 40 milliseconds.
- * Most of the time we'll see the task within 2-3 jiffies so this is quite a
- * generous timeout. Worst case, we pause a while, timeout, and eventually
- * return EBUSY.
+ * the queue yet when we call zpl_flush_delay_workqueue(). That timer runs on
+ * the CPU that did the last put, and if that CPU stops for a while (a vCPU
+ * descheduled on a busy host, say) while this one goes on, the timer may not
+ * fire until well after a deadline counted here. So we first wait until every
+ * CPU's timers have passed two jiffies from now (zfsctl_timer_barrier()), by
+ * which time the mntput() has been queued, and only then sleep for one jiffy
+ * each iteration, and flush the queue each time, for 40 milliseconds. Most of
+ * the time we'll see the task within 2-3 jiffies so this is quite a generous
+ * timeout. Worst case, we pause a while, timeout, and eventually return EBUSY.
  *
  * if tqid is TASKQID_INVALID, this does a single check unmount check then
  * returns, as there's no point waiting if no task was dispatched.
  */
+typedef struct {
+	atomic_t		tb_pending;
+	struct completion	tb_done;
+} zfsctl_timer_barrier_t;
+
+typedef struct {
+	struct delayed_work	tbw_work;
+	zfsctl_timer_barrier_t	*tbw_barrier;
+} zfsctl_timer_barrier_work_t;
+
+static void
+zfsctl_timer_barrier_cb(struct work_struct *work)
+{
+	zfsctl_timer_barrier_work_t *tbw = container_of(to_delayed_work(work),
+	    zfsctl_timer_barrier_work_t, tbw_work);
+
+	if (atomic_dec_and_test(&tbw->tbw_barrier->tb_pending))
+		complete(&tbw->tbw_barrier->tb_done);
+}
+
+/*
+ * Return once the timers of every online CPU have run past two jiffies from
+ * now: a delayed work item queued on a CPU for two jiffies cannot run before
+ * that CPU has expired its earlier timers, including the one-jiffy timer that
+ * queues a delayed mntput() armed there before we were called.
+ */
+static void
+zfsctl_timer_barrier(void)
+{
+	zfsctl_timer_barrier_t tb;
+	zfsctl_timer_barrier_work_t *tbw;
+	size_t size = nr_cpu_ids * sizeof (zfsctl_timer_barrier_work_t);
+	int cpu;
+
+	tbw = kmem_zalloc(size, KM_SLEEP);
+	atomic_set(&tb.tb_pending, 1);
+	init_completion(&tb.tb_done);
+
+	for_each_online_cpu(cpu) {
+		tbw[cpu].tbw_barrier = &tb;
+		INIT_DELAYED_WORK(&tbw[cpu].tbw_work, zfsctl_timer_barrier_cb);
+		atomic_inc(&tb.tb_pending);
+		queue_delayed_work_on(cpu, zpl_delay_workqueue,
+		    &tbw[cpu].tbw_work, 2);
+	}
+	if (atomic_dec_and_test(&tb.tb_pending))
+		complete(&tb.tb_done);
+	wait_for_completion(&tb.tb_done);
+
+	/* Let the callbacks return before freeing their work items. */
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++) {
+		if (tbw[cpu].tbw_barrier != NULL)
+			flush_delayed_work(&tbw[cpu].tbw_work);
+	}
+	kmem_free(tbw, size);
+}
+
 static bool
 zfsctl_snapshot_unmount_wait(const char *snapname, taskqid_t tqid)
 {
@@ -1313,6 +1374,8 @@ zfsctl_snapshot_unmount_wait(const char *snapname, taskqid_t tqid)
 		return (zfsctl_snapshot_unmount_check(snapname));
 
 	taskq_wait_id(system_taskq, tqid);
+
+	zfsctl_timer_barrier();
 
 	unsigned long deadline = jiffies + MSEC_TO_TICK(40);
 
