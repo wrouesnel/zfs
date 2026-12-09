@@ -24,25 +24,24 @@
 
 #
 # DESCRIPTION:
-# Verify file link count is zero on zfs
+# Verify that stat(2) never sees a bad link count (0, or more than 2)
+# on a file that other threads keep renaming, removing and re-creating.
 #
 # STRATEGY:
 # 1. Make sure this test executes on multi-processes system
 # 2. Make zero size files and remove them in the background
-# 3. Call the binary
-# 4. Make sure the files can be removed successfully
+# 3. Run rm_lnkcnt_zero_file, which only exits when it sees a bad link
+#    count, for $ITERS * $INTERVAL seconds
+# 4. Fail if it exited; otherwise stop it and remove its files
 #
 
 verify_runnable "both"
 
-log_assert "Verify file link count is zero on zfs"
+log_assert "Verify a file's link count stays valid under rename and remove"
 
 export ITERS=10
+export INTERVAL=3
 export NUMFILES=10000
-
-if is_freebsd; then
-	log_unsupported "Not applicable on FreeBSD"
-fi
 
 # Detect and make sure this test must be executed on a multi-process system
 if ! is_mp; then
@@ -61,26 +60,29 @@ sleep 3
 
 rm -f ${TESTDIR}/tmp/x* >/dev/null 2>&1
 
-rm_lnkcnt_zero_file ${TESTDIR}/tmp/test$$ > /dev/null 2>&1 &
+typeset out=${TESTDIR}/rm_lnkcnt_zero_file.out
+rm_lnkcnt_zero_file ${TESTDIR}/tmp/test$$ > $out 2>&1 &
 PID=$!
 log_note "rm_lnkcnt_zero_file ${TESTDIR}/tmp/test$$ pid: $PID"
 
+#
+# Watch the PID: the helper's name is longer than the 15 characters that
+# Linux keeps for a process name, so pgrep(1) can never find it there.
+#
 i=0
 while [ $i -lt $ITERS ]; do
-	if ! pgrep rm_lnkcnt_zero_file > /dev/null ; then
-		log_note "rm_lnkcnt_zero_file completes"
-		break
+	log_must sleep $INTERVAL
+	if ! kill -0 $PID 2>/dev/null; then
+		wait $PID
+		typeset rc=$?
+		log_note "rm_lnkcnt_zero_file output: $(cat $out)"
+		log_fail "rm_lnkcnt_zero_file exited ($rc): bad link count"
 	fi
-	log_must sleep 10
 	(( i = i + 1 ))
 done
 
-if pgrep rm_lnkcnt_zero_file > /dev/null; then
-	log_must kill -TERM $PID
-	log_fail "file link count is zero"
-fi
-
 log_must kill -TERM $PID
-log_must rm -f ${TESTDIR}/tmp/test$$*
+wait $PID
+log_must rm -f ${TESTDIR}/tmp/test$$* $out
 
-log_pass "Verify file link count is zero on zfs"
+log_pass "A file's link count stays valid under rename and remove"
