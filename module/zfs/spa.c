@@ -10145,6 +10145,15 @@ spa_scan_range(spa_t *spa, pool_scan_func_t func, uint64_t txgstart,
 		return (SET_ERROR(ENOTSUP));
 
 	/*
+	 * A healing resilver can't run next to a rebuild: it would excise
+	 * the DTLs the rebuild is working from.  spa_vdev_attach() and the
+	 * async thread hold back for each other the same way.
+	 */
+	if (func == POOL_SCAN_RESILVER &&
+	    vdev_rebuild_active(spa->spa_root_vdev))
+		return (SET_ERROR(ZFS_ERR_REBUILD_IN_PROGRESS));
+
+	/*
 	 * If a resilver was requested, but there is no DTL on a
 	 * writeable leaf device, we have nothing to do.
 	 */
