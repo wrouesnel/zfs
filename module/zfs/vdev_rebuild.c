@@ -160,17 +160,16 @@ vdev_rebuild_should_stop(vdev_t *vd)
 /*
  * Determine if the rebuild should be canceled.  This may happen when all
  * vdevs with MISSING DTLs are detached.
+ *
+ * The rebuild's txg range is set when it starts and must not follow the
+ * DTLs while it runs: a failed repair write adds that range to the DTL,
+ * and a DTL range added after the start has not been rebuilt in the
+ * metaslabs already done.
  */
 static boolean_t
 vdev_rebuild_should_cancel(vdev_t *vd)
 {
-	vdev_rebuild_t *vr = &vd->vdev_rebuild_config;
-	vdev_rebuild_phys_t *vrp = &vr->vr_rebuild_phys;
-
-	if (!vdev_resilver_needed(vd, &vrp->vrp_min_txg, &vrp->vrp_max_txg))
-		return (B_TRUE);
-
-	return (B_FALSE);
+	return (!vdev_resilver_needed(vd, NULL, NULL));
 }
 
 /*
@@ -1154,8 +1153,9 @@ vdev_rebuild_txgs(vdev_t *vd, uint64_t *min_txg, uint64_t *size)
 	vdev_rebuild_t *vr = &vd->vdev_rebuild_config;
 	vdev_rebuild_phys_t *vrp = &vr->vr_rebuild_phys;
 
-	*min_txg = vrp->vrp_min_txg;
-	*size = vrp->vrp_max_txg - vrp->vrp_min_txg;
+	/* vrp_min_txg is one below the first missing txg, like a DTL min. */
+	*min_txg = vrp->vrp_min_txg + 1;
+	*size = vrp->vrp_max_txg - *min_txg;
 }
 
 /*
