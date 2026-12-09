@@ -10,13 +10,16 @@ on:
   schedule:
     - cron: '23 */6 * * *'
   workflow_dispatch:
+  # FORK TEST ONLY: register and run on the test branch.
+  push:
+    branches: [ ci-freebsd16-image-cache ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
 
 jobs:
   refresh:
-    if: github.repository == 'openzfs/zfs' || github.event_name == 'workflow_dispatch'
+    if: github.repository == 'openzfs/zfs' || github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
