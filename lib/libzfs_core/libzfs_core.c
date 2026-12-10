@@ -727,7 +727,26 @@ struct send_worker_ctx {
 	 * and "zfs send >>somewhere" is not the hot path.
 	 */
 	boolean_t copy;
+	/*
+	 * The write end of the pipe, handed to func(), and the relay's
+	 * error, stored before "from" is closed.  A failed relay closes
+	 * "from" under the running send, whose next write to the pipe then
+	 * fails with EPIPE; "err" is what actually went wrong.
+	 */
+	int in;
+	int err;
 };
+
+/* The relay func() runs under in this thread, if any. */
+static __thread struct send_worker_ctx *send_relay;
+
+static void *
+send_worker_exit(struct send_worker_ctx *ctx, int err)
+{
+	__atomic_store_n(&ctx->err, err, __ATOMIC_RELEASE);
+	close(ctx->from);
+	return ((void *)(uintptr_t)err);
+}
 
 /*
  * One splice()-shaped read-then-write-it-all pass, for destinations
@@ -776,16 +795,11 @@ send_worker(void *arg)
 	sigemptyset(&block_mask);
 	sigaddset(&block_mask, SIGUSR1);
 	int err = pthread_sigmask(SIG_BLOCK, &block_mask, NULL);
-	if (err != 0) {
-		close(ctx->from);
-		return ((void *)(uintptr_t)err);
-	}
+	if (err != 0)
+		return (send_worker_exit(ctx, err));
 
-	if (ctx->copy && (buf = malloc(bufsiz)) == NULL) {
-		err = errno;
-		close(ctx->from);
-		return ((void *)(uintptr_t)err);
-	}
+	if (ctx->copy && (buf = malloc(bufsiz)) == NULL)
+		return (send_worker_exit(ctx, errno));
 
 	for (;;) {
 		if (ctx->copy)
@@ -800,8 +814,7 @@ send_worker(void *arg)
 
 	err = (rd == -1) ? errno : 0;
 	free(buf);
-	close(ctx->from);
-	return ((void *)(uintptr_t)err);
+	return (send_worker_exit(ctx, err));
 }
 #endif
 
@@ -815,7 +828,12 @@ send_worker(void *arg)
  * in the background.
  *
  * Returns the error from func(), if nonzero,
- * otherwise the error from the thread.
+ * otherwise the error from the thread.  If the thread fails to write,
+ * it closes the pipe and func() fails on its next write to it (EPIPE,
+ * EIO after a short write, or EINTR from older modules); that error,
+ * and the SIGPIPE it raised, are ours, so the thread's error is returned
+ * instead (in errno too, for nested wrappers, whose caller reports it
+ * from errno).
  *
  * No-op if orig_fd is -1, already a pipe (but the buffer size is bumped),
  * and on not-Linux; as such, it is safe to wrap/call wrapped functions
@@ -829,9 +847,18 @@ lzc_send_wrapper(int (*func)(int, void *), int orig_fd, void *data)
 	if (orig_fd != -1 && fstat(orig_fd, &sb) == -1)
 		return (errno);
 	if (orig_fd == -1 || S_ISFIFO(sb.st_mode)) {
-		if (orig_fd != -1)
-			(void) max_pipe_buffer(orig_fd);
-		return (func(orig_fd, data));
+		if (orig_fd == -1)
+			return (func(orig_fd, data));
+		(void) max_pipe_buffer(orig_fd);
+		int err = func(orig_fd, data);
+		struct send_worker_ctx *relay = send_relay;
+		if (err != 0 && relay != NULL && relay->in == orig_fd) {
+			int rerr = __atomic_load_n(&relay->err,
+			    __ATOMIC_ACQUIRE);
+			if (rerr != 0)
+				errno = err = rerr;
+		}
+		return (err);
 	}
 	int fdflags = fcntl(orig_fd, F_GETFL);
 	if ((fdflags & O_ACCMODE) == O_RDONLY)
@@ -856,6 +883,8 @@ lzc_send_wrapper(int (*func)(int, void *), int orig_fd, void *data)
 	ctx.seekable = (start != -1);
 	ctx.pos = start;
 	ctx.copy = (fdflags != -1 && (fdflags & O_APPEND));
+	ctx.in = rw[1];
+	ctx.err = 0;
 	if ((err = pthread_create(&send_thread, NULL, send_worker, &ctx))
 	    != 0) {
 		close(rw[0]);
@@ -863,13 +892,38 @@ lzc_send_wrapper(int (*func)(int, void *), int orig_fd, void *data)
 		return (errno = err);
 	}
 
+	/*
+	 * If the relay fails, the kernel's next write to the pipe raises
+	 * SIGPIPE in this thread, which would kill a caller that doesn't
+	 * ignore it before it could say why.  Hold it until func() is done.
+	 */
+	sigset_t pipe_mask, old_mask;
+	(void) sigemptyset(&pipe_mask);
+	(void) sigaddset(&pipe_mask, SIGPIPE);
+	(void) pthread_sigmask(SIG_BLOCK, &pipe_mask, &old_mask);
+
+	struct send_worker_ctx *outer = send_relay;
+	send_relay = &ctx;
 	err = func(rw[1], data);
+	send_relay = outer;
 
 	void *send_err;
 	close(rw[1]);
 	pthread_join(send_thread, &send_err);
-	if (err == 0 && send_err != 0)
+	if (send_err != 0) {
+		/*
+		 * The relay failed and closed the pipe: a SIGPIPE pending on
+		 * this thread is ours, unless the caller had it blocked.
+		 */
+		sigset_t pending;
+		struct timespec now = { 0 };
+		if (!sigismember(&old_mask, SIGPIPE) &&
+		    sigpending(&pending) == 0 &&
+		    sigismember(&pending, SIGPIPE))
+			(void) sigtimedwait(&pipe_mask, NULL, &now);
 		errno = err = (uintptr_t)send_err;
+	}
+	(void) pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
 
 	/*
 	 * splice() wrote at our own offset and left "to"'s shared position
