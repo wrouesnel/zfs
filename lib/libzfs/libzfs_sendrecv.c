@@ -1431,6 +1431,41 @@ dump_filesystem(zfs_handle_t *zhp, send_dump_data_t *sdd)
 }
 
 /*
+ * When "zfs promote" has made the send root a clone of a snapshot of one
+ * of its descendants, dump_filesystems() sends that descendant (the seed)
+ * up to the origin snapshot first, and the send root may then go before
+ * it.  Find the origin's guid (0 if there is none) and, for a full send,
+ * the seed and the origin's short snapshot name.
+ */
+static int
+send_root_seed(zfs_handle_t *rzhp, const char *fromsnap, avl_tree_t *fsavl,
+    uint64_t *seed_guid, nvlist_t **seed_fs, const char **seed_snap)
+{
+	const char *root_origin = rzhp->zfs_dmustats.dds_origin;
+	size_t root_len = strlen(rzhp->zfs_name);
+
+	*seed_guid = 0;
+	*seed_fs = NULL;
+	*seed_snap = NULL;
+	if (strncmp(root_origin, rzhp->zfs_name, root_len) != 0 ||
+	    root_origin[root_len] != '/')
+		return (0);
+
+	zfs_handle_t *origin = zfs_open(rzhp->zfs_hdl, root_origin,
+	    ZFS_TYPE_SNAPSHOT);
+	if (origin == NULL)
+		return (-1);
+	if (fromsnap == NULL ||
+	    get_snap_txg(rzhp->zfs_hdl, rzhp->zfs_name, fromsnap) >=
+	    zfs_prop_get_int(origin, ZFS_PROP_CREATETXG))
+		*seed_guid = origin->zfs_dmustats.dds_guid;
+	zfs_close(origin);
+	if (fromsnap == NULL)
+		*seed_fs = fsavl_find(fsavl, *seed_guid, seed_snap);
+	return (0);
+}
+
+/*
  * Send all snapshots for all filesystems in sdd.
  */
 static int
@@ -1468,40 +1503,26 @@ dump_filesystems(zfs_handle_t *rzhp, send_dump_data_t *sdd)
 			}
 		}
 	}
-	const char *root_origin = rzhp->zfs_dmustats.dds_origin;
-	size_t root_len = strlen(rzhp->zfs_name);
-	if (strncmp(root_origin, rzhp->zfs_name, root_len) == 0 &&
-	    root_origin[root_len] == '/') {
-		zfs_handle_t *origin = zfs_open(rzhp->zfs_hdl, root_origin,
-		    ZFS_TYPE_SNAPSHOT);
-		if (origin == NULL)
+	if (send_root_seed(rzhp, sdd->fromsnap, sdd->fsavl, &seed_guid,
+	    &seed_fs, &seed_snap) != 0)
+		return (-1);
+	if (seed_fs != NULL) {
+		zfs_handle_t *zhp = zfs_open(rzhp->zfs_hdl,
+		    fnvlist_lookup_string(seed_fs, "name"),
+		    ZFS_TYPE_DATASET);
+		if (zhp == NULL)
 			return (-1);
-		if (sdd->fromsnap == NULL ||
-		    get_snap_txg(rzhp->zfs_hdl, rzhp->zfs_name,
-		    sdd->fromsnap) >= zfs_prop_get_int(origin,
-		    ZFS_PROP_CREATETXG))
-			seed_guid = origin->zfs_dmustats.dds_guid;
-		zfs_close(origin);
-		if (sdd->fromsnap == NULL)
-			seed_fs = fsavl_find(sdd->fsavl, seed_guid, &seed_snap);
-		if (seed_fs != NULL) {
-			zfs_handle_t *zhp = zfs_open(rzhp->zfs_hdl,
-			    fnvlist_lookup_string(seed_fs, "name"),
-			    ZFS_TYPE_DATASET);
-			if (zhp == NULL)
-				return (-1);
-			send_dump_data_t seed = *sdd;
-			seed.replicate = B_FALSE;
-			seed.fromorigin = B_TRUE;
-			seed.doall = B_TRUE;
-			seed.tosnap = seed_snap;
-			int err = dump_filesystem(zhp, &seed);
-			zfs_close(zhp);
-			sdd->size = seed.size;
-			sdd->err |= seed.err;
-			if (err != 0)
-				return (err);
-		}
+		send_dump_data_t seed = *sdd;
+		seed.replicate = B_FALSE;
+		seed.fromorigin = B_TRUE;
+		seed.doall = B_TRUE;
+		seed.tosnap = seed_snap;
+		int err = dump_filesystem(zhp, &seed);
+		zfs_close(zhp);
+		sdd->size = seed.size;
+		sdd->err |= seed.err;
+		if (err != 0)
+			return (err);
 	}
 again:
 	needagain = progress = B_FALSE;
@@ -1562,7 +1583,13 @@ again:
 			return (err);
 	}
 	if (needagain) {
-		assert(progress);
+		/* send_order_check() has made sure that we get there. */
+		if (!progress) {
+			zfs_error_aux(rzhp->zfs_hdl, "the file systems "
+			    "cannot be ordered for a replication stream");
+			return (zfs_error_fmt(rzhp->zfs_hdl, EZFS_BADBACKUP,
+			    "cannot send '%s'", rzhp->zfs_name));
+		}
 		goto again;
 	}
 
@@ -2247,6 +2274,106 @@ send_conclusion_record(int fd, zio_cksum_t *zc)
 }
 
 /*
+ * dump_filesystems() sends a file system only after its parent and after
+ * the file system that holds its origin.  When a file system is a clone of
+ * a snapshot of one of its own descendants (after "zfs promote" of a child
+ * clone, say), neither can go first.  dump_filesystems() orders that only
+ * for the send root (see send_root_seed()); anywhere else in the tree its
+ * loop would never finish.  Find such a file system before any of the
+ * stream is written.
+ */
+static int
+send_order_check(libzfs_handle_t *hdl, const char *sendname,
+    const char *tofs, const char *fromsnap, nvlist_t *fss, avl_tree_t *fsavl)
+{
+	nvlist_t *sent, *stuck = NULL, *seed_fs;
+	const char *stuck_origin = NULL, *seed_snap;
+	uint64_t seed_guid;
+	boolean_t needagain, progress;
+	nvpair_t *fspair;
+	zfs_handle_t *rzhp;
+	int err;
+
+	rzhp = zfs_open(hdl, tofs, ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME);
+	if (rzhp == NULL)
+		return (-1);
+	err = send_root_seed(rzhp, fromsnap, fsavl, &seed_guid, &seed_fs,
+	    &seed_snap);
+	zfs_close(rzhp);
+	if (err != 0)
+		return (-1);
+
+	sent = fnvlist_alloc();
+	do {
+		needagain = progress = B_FALSE;
+		for (fspair = nvlist_next_nvpair(fss, NULL); fspair != NULL;
+		    fspair = nvlist_next_nvpair(fss, fspair)) {
+			nvlist_t *nvfs = fnvpair_value_nvlist(fspair);
+			const char *name = fnvlist_lookup_string(nvfs, "name");
+			uint64_t parent_guid = 0, origin_guid = 0;
+			nvlist_t *wait_nv;
+			const char *snapname;
+
+			if (nvlist_exists(sent, name))
+				continue;
+			(void) nvlist_lookup_uint64(nvfs, "parentfromsnap",
+			    &parent_guid);
+			(void) nvlist_lookup_uint64(nvfs, "origin",
+			    &origin_guid);
+
+			/* The same tests as dump_filesystems(). */
+			if (parent_guid != 0) {
+				wait_nv = fsavl_find(fsavl, parent_guid, NULL);
+				if (wait_nv == NULL || !nvlist_exists(sent,
+				    fnvlist_lookup_string(wait_nv, "name"))) {
+					needagain = B_TRUE;
+					continue;
+				}
+			}
+			if (origin_guid != 0 && origin_guid != seed_guid) {
+				wait_nv = fsavl_find(fsavl, origin_guid,
+				    &snapname);
+				if (wait_nv != NULL && !nvlist_exists(sent,
+				    fnvlist_lookup_string(wait_nv, "name"))) {
+					if (stuck == NULL) {
+						stuck = nvfs;
+						stuck_origin = snapname;
+					}
+					needagain = B_TRUE;
+					continue;
+				}
+			}
+			fnvlist_add_boolean(sent, name);
+			progress = B_TRUE;
+		}
+		if (progress)
+			stuck = NULL;
+	} while (needagain && progress);
+	fnvlist_free(sent);
+
+	if (!needagain)
+		return (0);
+
+	if (stuck != NULL) {
+		uint64_t origin_guid = fnvlist_lookup_uint64(stuck, "origin");
+		nvlist_t *onv = fsavl_find(fsavl, origin_guid, NULL);
+
+		zfs_error_aux(hdl, "'%s' is a clone of '%s@%s', which "
+		    "can only be sent after '%s': below the send root, a "
+		    "replication stream cannot hold a file system that is a "
+		    "clone of its own descendant",
+		    fnvlist_lookup_string(stuck, "name"),
+		    fnvlist_lookup_string(onv, "name"), stuck_origin,
+		    fnvlist_lookup_string(stuck, "name"));
+	} else {
+		zfs_error_aux(hdl, "the file systems cannot be ordered "
+		    "for a replication stream");
+	}
+	return (zfs_error_fmt(hdl, EZFS_BADBACKUP, "cannot send '%s'",
+	    sendname));
+}
+
+/*
  * This function is responsible for sending the records that contain the
  * necessary information for the target system's libzfs to be able to set the
  * properties of the filesystem being received, or to be able to prepare for
@@ -2312,6 +2439,15 @@ send_prelim_records(zfs_handle_t *zhp, const char *from, int fd,
 		    &fss, fsavlp, filter_func, cb_arg) != 0) {
 			return (zfs_error(zhp->zfs_hdl, EZFS_BADBACKUP,
 			    errbuf));
+		}
+		if (replicate && fsavlp != NULL && (err = send_order_check(
+		    zhp->zfs_hdl, zhp->zfs_name, tofs, from, fss,
+		    *fsavlp)) != 0) {
+			fsavl_destroy(*fsavlp);
+			*fsavlp = NULL;
+			fnvlist_free(fss);
+			fnvlist_free(hdrnv);
+			return (err);
 		}
 		/*
 		 * Do not allow the size of the properties list to exceed
