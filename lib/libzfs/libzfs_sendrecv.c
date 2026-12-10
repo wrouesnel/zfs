@@ -2287,7 +2287,7 @@ send_order_check(libzfs_handle_t *hdl, const char *sendname,
     const char *tofs, const char *fromsnap, nvlist_t *fss, avl_tree_t *fsavl)
 {
 	nvlist_t *sent, *stuck = NULL, *seed_fs;
-	const char *stuck_origin = NULL, *seed_snap;
+	const char *stuck_origin = NULL, *seed_snap, *snapname;
 	uint64_t seed_guid;
 	boolean_t needagain, progress;
 	nvpair_t *fspair;
@@ -2303,6 +2303,42 @@ send_order_check(libzfs_handle_t *hdl, const char *sendname,
 	if (err != 0)
 		return (-1);
 
+	if (seed_fs != NULL) {
+		const char *seed_name = fnvlist_lookup_string(seed_fs, "name");
+		const char *tosnap = strchr(sendname, '@');
+		uint64_t seed_origin = 0;
+		nvlist_t *onv = NULL;
+
+		/*
+		 * The seed goes first, as a clone of its own origin: that
+		 * origin cannot be in the stream, which has sent nothing yet.
+		 */
+		(void) nvlist_lookup_uint64(seed_fs, "origin", &seed_origin);
+		if (seed_origin != 0)
+			onv = fsavl_find(fsavl, seed_origin, &snapname);
+		if (onv != NULL) {
+			zfs_error_aux(hdl, "'%s' must be sent first, as the "
+			    "origin of '%s', but it is a clone of '%s@%s', "
+			    "which is in the same stream", seed_name, tofs,
+			    fnvlist_lookup_string(onv, "name"), snapname);
+			return (zfs_error_fmt(hdl, EZFS_BADBACKUP,
+			    "cannot send '%s'", sendname));
+		}
+
+		/*
+		 * The seed is sent up to the origin snapshot, then from
+		 * there to the snapshot being sent, which must differ.
+		 */
+		if (tosnap != NULL && strcmp(seed_snap, tosnap + 1) == 0) {
+			zfs_error_aux(hdl, "'%s' is a clone of '%s@%s', which "
+			    "has the same name as the snapshot being sent: "
+			    "send a later snapshot", tofs, seed_name,
+			    seed_snap);
+			return (zfs_error_fmt(hdl, EZFS_BADBACKUP,
+			    "cannot send '%s'", sendname));
+		}
+	}
+
 	sent = fnvlist_alloc();
 	do {
 		needagain = progress = B_FALSE;
@@ -2312,7 +2348,6 @@ send_order_check(libzfs_handle_t *hdl, const char *sendname,
 			const char *name = fnvlist_lookup_string(nvfs, "name");
 			uint64_t parent_guid = 0, origin_guid = 0;
 			nvlist_t *wait_nv;
-			const char *snapname;
 
 			if (nvlist_exists(sent, name))
 				continue;
