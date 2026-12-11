@@ -797,6 +797,7 @@ zfs_send_space(zfs_handle_t *zhp, const char *snapname, const char *from,
 		}
 		return (zfs_error(hdl, EZFS_NOENT, errbuf));
 
+	case ECONNRESET:
 	case EDQUOT:
 	case EFBIG:
 	case EIO:
@@ -880,6 +881,7 @@ dump_ioctl(zfs_handle_t *zhp, const char *fromsnap, uint64_t fromsnap_obj,
 			}
 			return (zfs_error(hdl, EZFS_NOENT, errbuf));
 
+		case ECONNRESET:
 		case EDQUOT:
 		case EFBIG:
 		case EIO:
@@ -2010,6 +2012,7 @@ zfs_send_resume_impl_cb_impl(libzfs_handle_t *hdl, sendflags_t *flags,
 
 		case EXDEV:
 		case ENOENT:
+		case ECONNRESET:
 		case EDQUOT:
 		case EFBIG:
 		case EIO:
@@ -2834,6 +2837,7 @@ zfs_send_one_cb_impl(zfs_handle_t *zhp, const char *from, int fd,
 			    "it must not be mounted");
 			return (zfs_error(hdl, EZFS_BUSY, errbuf));
 
+		case ECONNRESET:
 		case EDQUOT:
 		case EFAULT:
 		case EFBIG:
