@@ -28,6 +28,8 @@
 #	4. Move the file back, check that the pool is ONLINE, and that the
 #	   file written in step 1 reads back the same.
 #	5. Check that the pool exports and imports, with the file intact.
+#	6. Do it all again on a pool with the default features, which
+#	   include device_rebuild.
 #
 
 . $STF_SUITE/include/libtest.shlib
@@ -94,5 +96,10 @@ function unload_faulted # create options
 # device_rebuild disabled: 'zpool get' must give a pool with no DSL pool
 # the properties held in its config.
 unload_faulted -o feature@device_rebuild=disabled
+
+# Default features: device_rebuild is enabled, so the config of each
+# top-level vdev asks for its rebuild stats, which are in the MOS.  The
+# pool must not say a feature is enabled while it has no MOS.
+unload_faulted
 
 log_pass "A pool unloaded by 'zinject -u' that fails to load is FAULTED"
