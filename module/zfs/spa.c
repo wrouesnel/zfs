@@ -628,8 +628,13 @@ spa_prop_get(spa_t *spa, nvlist_t *nv)
 	dsl_pool_t *dp;
 	int err = 0;
 
+	/*
+	 * A pool that failed to load has no DSL pool, and gets only the
+	 * properties in its config.
+	 */
 	dp = spa_get_dsl(spa);
-	dsl_pool_config_enter(dp, FTAG);
+	if (dp != NULL)
+		dsl_pool_config_enter(dp, FTAG);
 	za = zap_attribute_alloc();
 	mutex_enter(&spa->spa_props_lock);
 
@@ -714,7 +719,8 @@ spa_prop_get(spa_t *spa, nvlist_t *nv)
 	zap_cursor_fini(&zc);
 out:
 	mutex_exit(&spa->spa_props_lock);
-	dsl_pool_config_exit(dp, FTAG);
+	if (dp != NULL)
+		dsl_pool_config_exit(dp, FTAG);
 	zap_attribute_free(za);
 
 	if (err && err != ENOENT)
