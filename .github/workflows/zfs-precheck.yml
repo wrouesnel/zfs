@@ -54,6 +54,7 @@ jobs:
         id: detect
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           INPUT_BASE: ${{ github.event.inputs.base }}
           UPSTREAM: ${{ vars.FAILFIRST_UPSTREAM || 'https://github.com/openzfs/zfs' }}
         run: |
@@ -69,7 +70,7 @@ jobs:
           base=$(git merge-base "$base" "$HEAD_SHA")
           echo "Commits in $base..$HEAD_SHA"
           python3 .github/workflows/scripts/failfirst-detect.py \
-            "$base" "$HEAD_SHA" > /tmp/detect.json
+            "$base" "$HEAD_SHA" "$PR_BASE_REF" > /tmp/detect.json
           jq . /tmp/detect.json
           echo "found=$(jq -r .found /tmp/detect.json)" >> $GITHUB_OUTPUT
           echo "labels=$(jq -c .labels /tmp/detect.json)" >> $GITHUB_OUTPUT

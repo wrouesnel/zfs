@@ -327,7 +327,10 @@ kernel.  Another `Verify` job builds the PR head and runs the same tests;
 all of them must pass without kernel errors.  Tests run one at a time
 with `zfs-tests.sh -t`, and the VM is restarted after a crash or hang.
 The `Verdict` job collects the results.  PRs without a test commit finish
-after `Detect`.
+after `Detect`, and so do PRs to a release or staging branch
+(`zfs-X.Y-release`, `zfs-X.Y.Z-staging`): their commits are backports
+already checked on master, and a ZTS-only fix among them would otherwise
+be paired with whatever unrelated commit follows it.
 
 The repository variables `FAILFIRST_OS` and `FAILFIRST_UPSTREAM` change
 the test OS and the repository whose `master` is the base for pushes.

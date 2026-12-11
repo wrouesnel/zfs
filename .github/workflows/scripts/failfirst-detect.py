@@ -7,7 +7,13 @@ A PR in this format adds a test that demonstrates a bug in one commit, then
 fixes the bug in a later commit.  The test commit only touches files under
 tests/, and so should build and fail on its own; the PR head should pass.
 
-Usage: failfirst-detect.py BASE HEAD
+Usage: failfirst-detect.py BASE HEAD [BASE_BRANCH]
+
+If BASE_BRANCH, the branch a pull request targets, is a release or staging
+branch (zfs-X.Y-release, zfs-X.Y.Z-staging), no pairs are looked for: such
+a PR collects backports of many unrelated commits, whose tests were checked
+when they went into master, and a test-only commit there (a ZTS fix) is
+followed by unrelated code changes rather than by its own fix.
 
 A test commit is a non-merge commit in BASE..HEAD that:
 - changes only files under tests/,
@@ -51,6 +57,9 @@ MAX_TEST_COMMITS = 4
 MINUTES_PER_TEST = 30
 MINUTES_EXTRA = 15
 MAX_MINUTES = 240
+
+# Pull requests to these branches are not checked; see the usage text.
+RELEASE_BRANCH_RE = re.compile(r'^zfs-[0-9.]+-(release|staging)$')
 
 # Paths are passed to shell scripts, so only plain names are accepted.
 TEST_SCRIPT_RE = re.compile(r'^tests/zfs-tests/(tests/[A-Za-z0-9_./-]+\.ksh)$')
@@ -109,10 +118,22 @@ def exists_at(sha, test):
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     base, head = sys.argv[1], git('rev-parse', sys.argv[2]).strip()
+    base_branch = sys.argv[3] if len(sys.argv) == 4 else ''
+
+    if RELEASE_BRANCH_RE.match(base_branch):
+        print(json.dumps({
+            'found': False,
+            'labels': [],
+            'jobs': {},
+            'summary': f'Not checked: {base_branch} is a release or '
+                       'staging branch, whose commits are backports '
+                       'already checked on master.',
+        }))
+        return
 
     commits = git('rev-list', '--reverse', '--no-merges',
                   f'{base}..{head}').split()
