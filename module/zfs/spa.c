@@ -2428,6 +2428,16 @@ spa_unload(spa_t *spa)
 		spa->spa_meta_objset = NULL;
 	}
 
+	/*
+	 * The feature refcounts were read from the MOS, which is closed now.
+	 * Treat every feature as disabled again, as for a new spa_t, until a
+	 * load reads them from the MOS.  Otherwise a pool that is unloaded,
+	 * and then fails to load, says a feature is enabled, and code that
+	 * checks only that goes on to read the MOS.
+	 */
+	for (int i = 0; i < SPA_FEATURES; i++)
+		spa->spa_feat_refcount_cache[i] = SPA_FEATURE_DISABLED;
+
 	ddt_unload(spa);
 	brt_unload(spa);
 	spa_unload_log_sm_metadata(spa);
