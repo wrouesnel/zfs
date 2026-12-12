@@ -602,10 +602,6 @@ decrypt_mount(pam_handle_t *pamh, zfs_key_config_t *config, const char *ds_name,
 		pam_syslog(pamh, LOG_ERR, "dataset %s not found", ds_name);
 		return (-1);
 	}
-	if (!noop && zfs_prop_get_int(ds, ZFS_PROP_MOUNTED)) {
-		zfs_close(ds);
-		return (0);
-	}
 	pw_password_t *key = prepare_passphrase(pamh, ds, passphrase, NULL);
 	if (key == NULL) {
 		zfs_close(ds);
@@ -1098,6 +1094,23 @@ open_session_callback(pam_handle_t *pamh, zfs_key_config_t *config,
     const char *dataset, void *data)
 {
 	const char *passphrase = data;
+
+	/*
+	 * Leave a home that is already mounted, by an earlier session or
+	 * by the administrator, as it is.  This is checked here and not in
+	 * decrypt_mount(), which is also the password check of
+	 * pam_sm_authenticate() and pam_sm_chauthtok().
+	 */
+	zfs_handle_t *ds = zfs_open(g_zfs, dataset, ZFS_TYPE_FILESYSTEM);
+	if (ds == NULL) {
+		pam_syslog(pamh, LOG_ERR, "dataset %s not found", dataset);
+		return (-1);
+	}
+	boolean_t mounted = zfs_prop_get_int(ds, ZFS_PROP_MOUNTED);
+	zfs_close(ds);
+	if (mounted)
+		return (0);
+
 	return (decrypt_mount(pamh, config, dataset, passphrase, B_FALSE));
 }
 
