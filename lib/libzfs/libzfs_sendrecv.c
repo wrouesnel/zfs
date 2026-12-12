@@ -3943,6 +3943,18 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 	}
 
 	/*
+	 * In a replication stream each clone's stream is matched to its
+	 * destination through its origin, so with -C a clone's snapshots
+	 * could be received into its origin instead of into the clone.
+	 */
+	if (recursive && flags->allow_clone_as_incremental) {
+		zfs_error_aux(hdl,
+		    "-C cannot be used with a replication stream");
+		error = zfs_error(hdl, EZFS_BADSTREAM, errbuf);
+		goto out;
+	}
+
+	/*
 	 * Read in the end record and verify checksum.
 	 */
 	if (0 != (error = recv_read(hdl, fd, &drre, sizeof (drre),
