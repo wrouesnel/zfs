@@ -179,6 +179,12 @@ tags = ['functional', 'features', 'large_dnode']
 tests = ['getfsuuid_001_pos', 'getfsuuid_002_pos', 'getfsuuid_003_pos']
 tags = ['functional', 'getfsuuid']
 
+[tests/functional/initramfs:Linux]
+tests = ['initramfs_additional_datasets']
+pre =
+post =
+tags = ['functional', 'initramfs']
+
 [tests/functional/io:Linux]
 tests = ['libaio', 'io_uring']
 tags = ['functional', 'io']

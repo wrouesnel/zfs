@@ -216,6 +216,8 @@ maybe = {
     'fallocate/fallocate_punch-hole': ['SKIP', fspacectl_reason],
     'history/history_005_neg': ['FAIL', 6680],
     'history/history_010_pos': ['SKIP', exec_reason],
+    'initramfs/initramfs_additional_datasets':
+        ['SKIP', 'initramfs-tools might be not available'],
     'io/mmap': ['SKIP', fio_reason],
     'pam/setup': ['SKIP', "pamtester might be not available"],
     'projectquota/setup': ['SKIP', exec_reason],
