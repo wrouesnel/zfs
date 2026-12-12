@@ -300,10 +300,10 @@ get_usage(zfs_help_t idx)
 	case HELP_PROMOTE:
 		return ("\tpromote <clone-filesystem>\n");
 	case HELP_RECEIVE:
-		return ("\treceive [-vMnsFhu] "
+		return ("\treceive [-vCMnsFhu] "
 		    "[-o <property>=<value>] ... [-x <property>] ...\n"
 		    "\t    <filesystem|volume|snapshot>\n"
-		    "\treceive [-vMnsFhu] [-o <property>=<value>] ... "
+		    "\treceive [-vCMnsFhu] [-o <property>=<value>] ... "
 		    "[-x <property>] ... \n"
 		    "\t    [-d | -e] <filesystem>\n"
 		    "\treceive -A <filesystem|volume>\n");
