@@ -937,6 +937,10 @@ typedef struct recvflags {
 	/* use this recv to check (and heal if needed) an existing snapshot */
 	boolean_t heal;
 
+	/*
+	 * receive an incremental stream from a clone's origin (DRR_FLAG_CLONE)
+	 * into an existing dataset that holds the origin snapshot
+	 */
 	boolean_t allow_clone_as_incremental;
 } recvflags_t;
 
