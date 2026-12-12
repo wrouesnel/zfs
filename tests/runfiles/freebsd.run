@@ -39,7 +39,8 @@ tags = ['functional', 'cli_root', 'zfs_unmount']
 
 [tests/functional/pam:FreeBSD]
 tests = ['pam_basic', 'pam_change_unmounted', 'pam_mount_recursively',
-    'pam_nounmount', 'pam_recursive', 'pam_short_password']
+    'pam_nounmount', 'pam_recursive', 'pam_short_password',
+    'pam_unlock_later_session']
 tags = ['functional', 'pam']
 
 [tests/functional/renameat2:FreeBSD]
