@@ -61,7 +61,9 @@ ZPOOL_IMPORT_ALL_VISIBLE='no'
 #ZFS_POOL_EXCEPTIONS="test2"
 
 # Additional important (operating system) file systems to mount beside
-# the root file system.
+# the root file system, in this order (initramfs-tools only).  Pools other
+# than the root pool are imported for them; if one can't be imported, the
+# boot stops at the emergency shell, as for the root pool.
 #ZFS_INITRD_ADDITIONAL_DATASETS="rpool/usr rpool/var rpool/var/spool"
 
 # Should the datasets be mounted verbosely?
