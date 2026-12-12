@@ -1101,6 +1101,24 @@ open_session_callback(pam_handle_t *pamh, zfs_key_config_t *config,
 	return (decrypt_mount(pamh, config, dataset, passphrase, B_FALSE));
 }
 
+/* Callback for session open - count the datasets not yet mounted */
+static int
+unmounted_callback(pam_handle_t *pamh, zfs_key_config_t *config,
+    const char *dataset, void *data)
+{
+	(void) config;
+	int *unmounted = data;
+	zfs_handle_t *ds = zfs_open(g_zfs, dataset, ZFS_TYPE_FILESYSTEM);
+	if (ds == NULL) {
+		pam_syslog(pamh, LOG_ERR, "dataset %s not found", dataset);
+		return (-1);
+	}
+	if (!zfs_is_mounted(ds, NULL))
+		(*unmounted)++;
+	zfs_close(ds);
+	return (0);
+}
+
 /* Callback for session close - unmount and unload */
 static int
 close_session_callback(pam_handle_t *pamh, zfs_key_config_t *config,
@@ -1133,15 +1151,33 @@ pam_sm_open_session(pam_handle_t *pamh, int flags,
 
 	(void) zfs_key_config_modify_session_counter(pamh, &config, 1);
 
-	const pw_password_t *token = pw_get(pamh,
-	    PAM_AUTHTOK, PASSWORD_VAR_NAME);
-	if (token == NULL) {
-		zfs_key_config_free(&config);
-		return (PAM_SESSION_ERR);
-	}
 	if (pam_zfs_init(pamh) != 0) {
 		zfs_key_config_free(&config);
 		return (PAM_SERVICE_ERR);
+	}
+
+	/*
+	 * Don't ask for a password that can't be used: when every home
+	 * dataset is already mounted, by an earlier session or by the
+	 * administrator, there is nothing to unlock.
+	 */
+	int unmounted = 0;
+	if (foreach_dataset(pamh, &config, unmounted_callback,
+	    &unmounted) > 0 && unmounted == 0) {
+		pam_zfs_free();
+		zfs_key_config_free(&config);
+		if (pw_clear(pamh, PASSWORD_VAR_NAME) == -1) {
+			return (PAM_SERVICE_ERR);
+		}
+		return (PAM_SUCCESS);
+	}
+
+	const pw_password_t *token = pw_get(pamh,
+	    PAM_AUTHTOK, PASSWORD_VAR_NAME);
+	if (token == NULL) {
+		pam_zfs_free();
+		zfs_key_config_free(&config);
+		return (PAM_SESSION_ERR);
 	}
 
 	int ret = foreach_dataset(pamh, &config, open_session_callback,
