@@ -37,6 +37,7 @@
 /mmap_fadvise_readahead_writer
 /mmap_fadvise_readahead_zero_partial
 /mmap_ftruncate
+/mmap_punch_fdatasync
 /mmap_libaio
 /mmap_read_truncate
 /mmap_stale_check
