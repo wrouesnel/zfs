@@ -372,3 +372,20 @@ zfs_file_unlink(const char *fnamep)
 	rc = kern_funlinkat(curthread, AT_FDCWD, fnamep, FD_NONE, seg, 0, 0);
 	return (SET_ERROR(rc));
 }
+
+int
+zfs_file_rename(const char *from, const char *to)
+{
+	int rc;
+
+	/* kern_renameat() has a flags argument since 16.0 and 15.1. */
+#if __FreeBSD_version >= 1600013 || \
+	(__FreeBSD_version >= 1500507 && __FreeBSD_version < 1600000)
+	rc = kern_renameat(curthread, AT_FDCWD, from, AT_FDCWD, to,
+	    UIO_SYSSPACE, 0);
+#else
+	rc = kern_renameat(curthread, AT_FDCWD, from, AT_FDCWD, to,
+	    UIO_SYSSPACE);
+#endif
+	return (SET_ERROR(rc));
+}

@@ -50,6 +50,7 @@ int zfs_file_fsync(zfs_file_t *fp, int flags);
 int zfs_file_deallocate(zfs_file_t *fp, loff_t offset, loff_t len);
 loff_t zfs_file_off(zfs_file_t *fp);
 int zfs_file_unlink(const char *);
+int zfs_file_rename(const char *, const char *);
 
 zfs_file_t *zfs_file_get(int fd);
 void zfs_file_put(zfs_file_t *fp);

@@ -362,7 +362,21 @@ zfs_file_private(zfs_file_t *zfp)
 int
 zfs_file_unlink(const char *path)
 {
-	return (EOPNOTSUPP);
+	return (spl_vfs_unlink(path, kcred));
+}
+
+/*
+ * rename file, replacing the target if it exists
+ *
+ * from - fully qualified file path
+ * to - fully qualified file path, in the same directory as from
+ *
+ * Returns 0 on success errno on failure.
+ */
+int
+zfs_file_rename(const char *from, const char *to)
+{
+	return (spl_vfs_rename(from, to, kcred));
 }
 
 /*

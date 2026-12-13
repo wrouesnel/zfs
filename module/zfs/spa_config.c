@@ -106,26 +106,29 @@ spa_config_write(spa_config_dirent_t *dp, nvlist_t *nvl)
 	 * Pack the configuration into a buffer.
 	 */
 	buf = fnvlist_pack(nvl, &buflen);
-	temp = kmem_zalloc(MAXPATHLEN, KM_SLEEP);
+	temp = kmem_asprintf("%s.tmp", dp->scd_path);
 
 	/*
-	 * Write the configuration to disk.  Due to the complexity involved
-	 * in performing a rename and remove from within the kernel the file
-	 * is instead truncated and overwritten in place.  This way we always
-	 * have a consistent view of the data or a zero length file.
+	 * Write the configuration to a temporary file in the same
+	 * directory, sync it, then rename it over the cachefile, so that
+	 * the cachefile always holds either the old or the new
+	 * configuration.  If any step fails the temporary file is removed
+	 * and the old cachefile is left as it was.
 	 */
-	err = zfs_file_open(dp->scd_path, oflags, 0644, kcred, &fp);
+	err = zfs_file_open(temp, oflags, 0644, kcred, &fp);
 	if (err == 0) {
 		err = zfs_file_write(fp, buf, buflen, NULL);
 		if (err == 0)
 			err = zfs_file_fsync(fp, O_SYNC);
 
 		zfs_file_close(fp);
-		if (err)
-			(void) spa_config_remove(dp);
+		if (err == 0)
+			err = zfs_file_rename(temp, dp->scd_path);
+		if (err != 0)
+			(void) zfs_file_unlink(temp);
 	}
 	fnvlist_pack_free(buf, buflen);
-	kmem_free(temp, MAXPATHLEN);
+	kmem_strfree(temp);
 	return (err);
 }
 

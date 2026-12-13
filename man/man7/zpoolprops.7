@@ -493,9 +493,15 @@ uses the default location.
 Multiple pools can share the same cache file.
 Because the kernel destroys and recreates this file when pools are added and
 removed, care should be taken when attempting to access this file.
+The kernel writes a new copy to
+.Ar path Ns Pa .tmp
+in the same directory and renames it over
+.Ar path ,
+so the file always holds a complete configuration, and a failed update
+leaves the previous file in place.
 When the last pool using a
 .Sy cachefile
-is exported or destroyed, the file will be empty.
+is exported or destroyed, the file is removed.
 .It Sy comment Ns = Ns Ar text
 A text string consisting of printable ASCII characters that will be stored
 such that it is available even if the pool becomes faulted.

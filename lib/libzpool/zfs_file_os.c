@@ -406,6 +406,23 @@ zfs_file_unlink(const char *path)
 }
 
 /*
+ * rename file, replacing the target if it exists
+ *
+ * from - fully qualified file path
+ * to - fully qualified file path
+ *
+ * Returns 0 on success errno on failure.
+ */
+int
+zfs_file_rename(const char *from, const char *to)
+{
+	if (rename(from, to) == -1)
+		return (errno);
+
+	return (0);
+}
+
+/*
  * Get reference to file pointer
  *
  * fd - input file descriptor
