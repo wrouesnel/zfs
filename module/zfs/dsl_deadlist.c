@@ -137,9 +137,16 @@ dsl_deadlist_cache_compare(const void *arg1, const void *arg2)
  * Blocks added to a lost entry are leaked with it: they can't go to
  * another entry, whose range would then no longer match their birth.  No
  * readable entry is given up for a lost one, though: a lost entry that
- * would merge into a readable one keeps an entry of its own
- * (dsl_deadlist_remove_key(), dle_lost_at()), so that only blocks born in
- * its own range are leaked, not the readable entry's.
+ * would merge into a readable one, or a readable one that would merge
+ * into a lost one, keeps an entry of its own (dsl_deadlist_remove_key(),
+ * dle_lost_at()), so that only blocks born in the lost entry's own range
+ * are leaked, not the readable entry's.  When the dataset has no key left
+ * for one (dle_lost_at()), the space is leaked at once.
+ *
+ * The loss is also written back: the first time there is a tx after it is
+ * seen, the entry's ZAP value is set to 0, which is never a bpobj
+ * (dle_save_lost()).  Otherwise the freed number could be allocated again
+ * as another dataset's bpobj, and the entry would then name that bpobj.
  */
 static void
 dsl_deadlist_bpobj_lost(objset_t *os, uint64_t dlobj, uint64_t mintxg,
@@ -204,17 +211,24 @@ dle_add_lost(dsl_deadlist_entry_t *dle, int64_t used, int64_t comp,
 
 /*
  * A lost entry of dl at mintxg, or if a readable entry has that key, at the
- * next key that is free or already lost, to take a lost entry's space when
- * deadlists are merged.  A new one names object 0, which is never a bpobj.
- * A key that no snapshot has only splits the range of the entry before
- * it, as a bookmark's key does: deadlist ranges are only ever asked for
- * between snapshots' keys.
+ * next key below maxtxg that is free or already lost, to take a lost
+ * entry's space when deadlists are merged.  A new one names object 0, which
+ * is never a bpobj.  A key that no snapshot has only splits the range of
+ * the entry before it, as a bookmark's key does: deadlist ranges are only
+ * ever asked for between snapshots' keys.
+ *
+ * maxtxg is the dataset's ds_prev_snap_txg, which every key of its
+ * deadlist is below: its next snapshot adds that key
+ * (dsl_dataset_snapshot_sync_impl()), and later bookmarks' keys are above
+ * it.  Returns NULL if no key below maxtxg is free or lost; the caller
+ * then leaks the space.
  */
 static dsl_deadlist_entry_t *
-dle_lost_at(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
+dle_lost_at(dsl_deadlist_t *dl, uint64_t mintxg, uint64_t maxtxg,
+    dmu_tx_t *tx)
 {
 	ASSERT(MUTEX_HELD(&dl->dl_lock));
-	for (uint64_t k = mintxg; k < UINT64_MAX; k++) {
+	for (uint64_t k = mintxg; k < maxtxg; k++) {
 		dsl_deadlist_entry_t dle_tofind;
 		dsl_deadlist_entry_t *dle;
 		avl_index_t where;
@@ -238,9 +252,34 @@ dle_lost_at(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 		    (u_longlong_t)dl->dl_object, (u_longlong_t)k);
 		return (dle);
 	}
-	panic("deadlist %llu: no key for a lost entry",
-	    (u_longlong_t)dl->dl_object);
 	return (NULL);
+}
+
+/*
+ * Write the loss of entries that still name their lost object (see
+ * dsl_deadlist_load_tree()) to the ZAP: they name object 0 from then on.
+ */
+static void
+dle_save_lost(dsl_deadlist_t *dl, dmu_tx_t *tx)
+{
+	ASSERT(MUTEX_HELD(&dl->dl_lock));
+	if (!dl->dl_havetree || !dl->dl_lost_unsaved)
+		return;
+	ASSERT(dmu_tx_is_syncing(tx));
+	for (dsl_deadlist_entry_t *dle = avl_first(&dl->dl_tree);
+	    dle != NULL; dle = AVL_NEXT(&dl->dl_tree, dle)) {
+		if (!dle->dle_lost_unsaved)
+			continue;
+		ASSERT(dle->dle_missing);
+		VERIFY0(zap_update_int_key(dl->dl_os, dl->dl_object,
+		    dle->dle_mintxg, 0, tx));
+		dle->dle_lost_unsaved = B_FALSE;
+		zfs_dbgmsg("pool %s: deadlist %llu: lost entry %llu now "
+		    "names object 0", spa_name(dmu_objset_spa(dl->dl_os)),
+		    (u_longlong_t)dl->dl_object,
+		    (u_longlong_t)dle->dle_mintxg);
+	}
+	dl->dl_lost_unsaved = B_FALSE;
 }
 
 static void
@@ -316,6 +355,15 @@ dsl_deadlist_load_tree(dsl_deadlist_t *dl)
 		    dle->dle_mintxg, obj, error, B_TRUE);
 		bpobj_open_lost(&dle->dle_bpobj, dl->dl_os);
 		dle->dle_missing = B_TRUE;
+		/*
+		 * Only a missing object or a non-bpobj is known to be lost
+		 * for good; with zfs_recover set, other errors (e.g. EIO)
+		 * get here too, and the entry is left naming its object.
+		 */
+		if (obj != 0 && (error == ENOENT || error == EINVAL)) {
+			dle->dle_lost_unsaved = B_TRUE;
+			dl->dl_lost_unsaved = B_TRUE;
+		}
 		if (first_lost == NULL)
 			first_lost = dle;
 	}
@@ -449,6 +497,7 @@ dsl_deadlist_discard_tree(dsl_deadlist_t *dl)
 	avl_destroy(&dl->dl_tree);
 
 	dl->dl_havetree = B_FALSE;
+	dl->dl_lost_unsaved = B_FALSE;
 	mutex_exit(&dl->dl_lock);
 }
 
@@ -689,6 +738,7 @@ dsl_deadlist_insert(dsl_deadlist_t *dl, const blkptr_t *bp, boolean_t bp_freed,
 
 	mutex_enter(&dl->dl_lock);
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 
@@ -750,6 +800,7 @@ dsl_deadlist_add_key(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 
 	mutex_enter(&dl->dl_lock);
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	/* A lost entry kept at this key (see dle_lost_at()) serves. */
 	dsl_deadlist_entry_t *old = avl_find(&dl->dl_tree, dle, NULL);
@@ -781,6 +832,7 @@ dsl_deadlist_remove_key(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 		return;
 	mutex_enter(&dl->dl_lock);
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	dle_tofind.dle_mintxg = mintxg;
 	dle = avl_find(&dl->dl_tree, &dle_tofind, NULL);
@@ -788,15 +840,19 @@ dsl_deadlist_remove_key(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 	dle_prev = AVL_PREV(&dl->dl_tree, dle);
 	ASSERT3P(dle_prev, !=, NULL);
 
-	if (dle->dle_missing) {
+	if (dle->dle_missing || dle_prev->dle_missing) {
 		/*
 		 * A lost entry keeps its key and its space, rather than
-		 * giving up the previous entry's bpobj to take them.  The
-		 * key then only splits the previous entry's range.
+		 * giving up the previous entry's bpobj to take them, and a
+		 * readable entry after a lost one keeps its key and its
+		 * bpobj, rather than having its blocks leaked with the lost
+		 * one.  The key then only splits the previous entry's range.
 		 */
-		zfs_dbgmsg("pool %s: deadlist %llu: lost entry %llu kept",
+		zfs_dbgmsg("pool %s: deadlist %llu: %s entry %llu kept",
 		    spa_name(dmu_objset_spa(dl->dl_os)),
-		    (u_longlong_t)dl->dl_object, (u_longlong_t)mintxg);
+		    (u_longlong_t)dl->dl_object,
+		    dle->dle_missing ? "lost" : "readable",
+		    (u_longlong_t)mintxg);
 		mutex_exit(&dl->dl_lock);
 		return;
 	}
@@ -828,6 +884,7 @@ dsl_deadlist_remove_entry(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 
 	mutex_enter(&dl->dl_lock);
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	dle_tofind.dle_mintxg = mintxg;
 	dle = avl_find(&dl->dl_tree, &dle_tofind, NULL);
@@ -866,6 +923,7 @@ dsl_deadlist_clear_entry(dsl_deadlist_entry_t *dle, dsl_deadlist_t *dl,
 	objset_t *os = dl->dl_os;
 
 	mutex_enter(&dl->dl_lock);
+	dle_save_lost(dl, tx);
 	VERIFY0(zap_remove_int(os, dl->dl_object, dle->dle_mintxg, tx));
 	dle_space(dle, &used, &comp, &uncomp);
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
@@ -966,6 +1024,7 @@ dsl_deadlist_clone(dsl_deadlist_t *dl, uint64_t maxtxg,
 
 	mutex_enter(&dl->dl_lock);
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	for (dle = avl_first(&dl->dl_tree); dle;
 	    dle = AVL_NEXT(&dl->dl_tree, dle)) {
@@ -1069,6 +1128,7 @@ dsl_deadlist_insert_bpobj(dsl_deadlist_t *dl, uint64_t obj, uint64_t birth,
 	bpobj_close(&bpo);
 
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 	dl->dl_phys->dl_used += used;
@@ -1088,14 +1148,18 @@ dsl_deadlist_insert_bpobj(dsl_deadlist_t *dl, uint64_t obj, uint64_t birth,
 
 /*
  * Merging a deadlist (srcobj, its header srcp) with a lost entry (birth,
- * obj): a lost entry of dl at birth (dle_lost_at()) takes the space that
- * srcobj's readable bpobjs don't account for.  The merged ones (used,
- * comp, uncomp, already counted) are gone from srcobj; the rest are read.
+ * obj): a lost entry of dl at birth, or above it and below maxtxg
+ * (dle_lost_at()), takes the space that srcobj's readable bpobjs don't
+ * account for.  The merged ones (used, comp, uncomp, already counted) are
+ * gone from srcobj; the rest are read.  If dl has no key for it, the space
+ * isn't added to dl but to *lost_*p (if not NULL), for the caller to leak.
  */
 static void
 dsl_deadlist_insert_lost(dsl_deadlist_t *dl, uint64_t srcobj,
     const dsl_deadlist_phys_t *srcp, uint64_t birth, uint64_t obj,
-    uint64_t used, uint64_t comp, uint64_t uncomp, dmu_tx_t *tx)
+    uint64_t used, uint64_t comp, uint64_t uncomp, uint64_t maxtxg,
+    uint64_t *lost_usedp, uint64_t *lost_compp, uint64_t *lost_uncompp,
+    uint64_t *lost_mintxgp, dmu_tx_t *tx)
 {
 	dsl_deadlist_phys_t dlp = *srcp;
 	dsl_deadlist_entry_t *dle;
@@ -1123,13 +1187,28 @@ dsl_deadlist_insert_lost(dsl_deadlist_t *dl, uint64_t srcobj,
 	dsl_deadlist_unlisted(&dlp, &used, &comp, &uncomp);
 
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
+
+	dle = dle_lost_at(dl, birth, maxtxg, tx);
+	if (dle == NULL) {
+		zfs_dbgmsg("pool %s: deadlist %llu: no key for a lost entry "
+		    "from %llu below %llu, leaking its space (%llu bytes)",
+		    spa_name(dmu_objset_spa(dl->dl_os)),
+		    (u_longlong_t)dl->dl_object, (u_longlong_t)birth,
+		    (u_longlong_t)maxtxg, (u_longlong_t)used);
+		if (lost_usedp != NULL) {
+			*lost_usedp += used;
+			*lost_compp += comp;
+			*lost_uncompp += uncomp;
+			*lost_mintxgp = birth;
+		}
+		return;
+	}
 
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 	dl->dl_phys->dl_used += used;
 	dl->dl_phys->dl_comp += comp;
 	dl->dl_phys->dl_uncomp += uncomp;
-
-	dle = dle_lost_at(dl, birth, tx);
 	dle_add_lost(dle, used, comp, uncomp);
 }
 
@@ -1168,9 +1247,17 @@ dsl_deadlist_insert_cb(void *arg, const blkptr_t *bp, boolean_t bp_freed,
 /*
  * Merge the deadlist pointed to by 'obj' into dl.  obj will be left as
  * an empty deadlist.
+ *
+ * maxtxg is the ds_prev_snap_txg of dl's dataset, which all of dl's keys
+ * stay below.  If obj has a lost entry (see dsl_deadlist_load_tree()) and
+ * dl has no key below maxtxg to keep its space in (dle_lost_at()), that
+ * space isn't merged: it is added to *lost_*p (if not NULL), with the
+ * lost entry's key in *lost_mintxgp, for the caller to leak.
  */
 void
-dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, dmu_tx_t *tx)
+dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, uint64_t maxtxg,
+    uint64_t *lost_usedp, uint64_t *lost_compp, uint64_t *lost_uncompp,
+    uint64_t *lost_mintxgp, dmu_tx_t *tx)
 {
 	zap_cursor_t zc, pzc;
 	zap_attribute_t *za, *pza;
@@ -1220,7 +1307,9 @@ dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, dmu_tx_t *tx)
 			/* The first lost entry takes all the lost space. */
 			if (!lost) {
 				dsl_deadlist_insert_lost(dl, obj, dlp, birth,
-				    bpobj, used, comp, uncomp, tx);
+				    bpobj, used, comp, uncomp, maxtxg,
+				    lost_usedp, lost_compp, lost_uncompp,
+				    lost_mintxgp, tx);
 				lost = B_TRUE;
 			}
 		}
@@ -1265,6 +1354,7 @@ dsl_deadlist_move_bpobj(dsl_deadlist_t *dl, bpobj_t *bpo, uint64_t mintxg,
 	mutex_enter(&dl->dl_lock);
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 	dsl_deadlist_load_tree(dl);
+	dle_save_lost(dl, tx);
 
 	dle_tofind.dle_mintxg = mintxg;
 	dle = avl_find(&dl->dl_tree, &dle_tofind, &where);

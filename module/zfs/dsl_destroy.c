@@ -299,7 +299,9 @@ dsl_destroy_snapshot_handle_remaps(dsl_dataset_t *ds, dsl_dataset_t *ds_next,
 		mutex_exit(&ds_next->ds_remap_deadlist_lock);
 
 		dsl_deadlist_merge(&ds_next->ds_remap_deadlist,
-		    remap_deadlist_object, tx);
+		    remap_deadlist_object,
+		    dsl_dataset_phys(ds)->ds_prev_snap_txg, NULL, NULL, NULL,
+		    NULL, tx);
 		dsl_dataset_destroy_remap_deadlist(ds, tx);
 	}
 }
@@ -437,9 +439,36 @@ dsl_destroy_snapshot_sync_impl(dsl_dataset_t *ds, boolean_t defer, dmu_tx_t *tx)
 			    luncomp, tx);
 		}
 
-		/* Merge our deadlist into next's and free it. */
+		/*
+		 * Merge our deadlist into next's and free it.  Next's
+		 * ds_prev_snap_txg is now ours, which its keys stay below.
+		 */
+		uint64_t mused = 0, mcomp = 0, muncomp = 0, mmintxg = 0;
 		dsl_deadlist_merge(&ds_next->ds_deadlist,
-		    dsl_dataset_phys(ds)->ds_deadlist_obj, tx);
+		    dsl_dataset_phys(ds)->ds_deadlist_obj,
+		    dsl_dataset_phys(ds)->ds_prev_snap_txg,
+		    &mused, &mcomp, &muncomp, &mmintxg, tx);
+		if (mused != 0 || mcomp != 0 || muncomp != 0) {
+			/*
+			 * A lost entry's space that next's deadlist had no
+			 * key for: it was snapshot space, and is leaked now,
+			 * as it would have been when that entry was freed.
+			 * It was unique to prev if born after prev's prev.
+			 */
+			dsl_dir_diduse_space(ds->ds_dir, DD_USED_SNAP,
+			    -mused, -mcomp, -muncomp, tx);
+			dsl_dir_diduse_space(dp->dp_free_dir, DD_USED_HEAD,
+			    mused, mcomp, muncomp, tx);
+			dsl_pool_leak_space(dp, dp->dp_free_dir, mused, mcomp,
+			    muncomp, tx);
+			if (ds_prev != NULL && !after_branch_point &&
+			    mmintxg >=
+			    dsl_dataset_phys(ds_prev)->ds_prev_snap_txg) {
+				uint64_t *unique =
+				    &dsl_dataset_phys(ds_prev)->ds_unique_bytes;
+				*unique -= MIN(*unique, mused);
+			}
+		}
 
 		/*
 		 * We are done with the deadlist tree (generated/used

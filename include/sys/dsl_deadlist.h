@@ -43,6 +43,8 @@ typedef struct dsl_deadlist {
 	avl_tree_t dl_cache; /* contains dsl_deadlist_cache_entry_t */
 	boolean_t dl_havetree;
 	boolean_t dl_havecache;
+	/* Some lost entries still name their old object (dle_lost_unsaved) */
+	boolean_t dl_lost_unsaved;
 	struct dmu_buf *dl_dbuf;
 	dsl_deadlist_phys_t *dl_phys;
 	kmutex_t dl_lock;
@@ -70,8 +72,12 @@ typedef struct dsl_deadlist_entry {
 	 * missing, or isn't a bpobj.  dle_bpobj is then an empty bpobj with
 	 * no object behind it (bpobj_open_lost()), and dle_lost_* is the
 	 * space the deadlist counts for blocks no bpobj lists.
+	 * dle_lost_unsaved: the ZAP entry still names the lost object, and
+	 * is set to 0 at the next tx (dle_save_lost()), so that the number
+	 * can't later name another dataset's bpobj.
 	 */
 	boolean_t dle_missing;
+	boolean_t dle_lost_unsaved;
 	uint64_t dle_lost_used;
 	uint64_t dle_lost_comp;
 	uint64_t dle_lost_uncomp;
@@ -112,7 +118,9 @@ void dsl_deadlist_space(dsl_deadlist_t *dl,
 void dsl_deadlist_space_range(dsl_deadlist_t *dl,
     uint64_t mintxg, uint64_t maxtxg,
     uint64_t *usedp, uint64_t *compp, uint64_t *uncompp);
-void dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, dmu_tx_t *tx);
+void dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, uint64_t maxtxg,
+    uint64_t *lost_usedp, uint64_t *lost_compp, uint64_t *lost_uncompp,
+    uint64_t *lost_mintxgp, dmu_tx_t *tx);
 void dsl_deadlist_move_bpobj(dsl_deadlist_t *dl, bpobj_t *bpo, uint64_t mintxg,
     uint64_t *lost_usedp, uint64_t *lost_compp, uint64_t *lost_uncompp,
     dmu_tx_t *tx);
