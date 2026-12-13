@@ -16,8 +16,10 @@ set -eu
 OS="$1"
 
 # TODO: move the sources under openzfs
+# XFSTESTS_REF is a commit, so a run can be repeated and an exclude list
+# change goes with the xfstests change it needs. A branch name works too.
 XFSTESTS_REPO="${XFSTESTS_REPO:-https://github.com/implr/xfstests}"
-XFSTESTS_BRANCH="${XFSTESTS_BRANCH:-zfs}"
+XFSTESTS_REF="${XFSTESTS_REF:-4044d2d6b1e591a3157259ea51cd1891c7ebe4bd}"
 
 echo "##[group]Install xfstests dependencies"
 case "$OS" in
@@ -62,10 +64,12 @@ sudo sed -i '/pam_zfs_key/d' \
   /etc/pam.d/common-password /etc/pam.d/common-account 2>/dev/null || true
 echo "##[endgroup]"
 
-echo "##[group]Clone + build xfstests ($XFSTESTS_BRANCH)"
+echo "##[group]Clone + build xfstests ($XFSTESTS_REF)"
 rm -rf "$HOME/xfstests"
-git clone --depth 1 -b "$XFSTESTS_BRANCH" "$XFSTESTS_REPO" "$HOME/xfstests"
+git init -q "$HOME/xfstests"
 cd "$HOME/xfstests"
+git fetch -q --depth 1 "$XFSTESTS_REPO" "$XFSTESTS_REF"
+git checkout -q --detach FETCH_HEAD
 make -j"$(nproc)"
 echo "xfstests baked at $HOME/xfstests ($(git rev-parse --short HEAD))"
 echo "##[endgroup]"

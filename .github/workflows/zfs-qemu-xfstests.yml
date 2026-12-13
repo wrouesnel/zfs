@@ -13,6 +13,16 @@ on:
         required: false
         default: "-g quick"
         description: "Arguments for xfstests' ./check (e.g. '-g quick', '-g auto', 'generic/467')"
+      xfstests_repo:
+        type: string
+        required: false
+        default: "https://github.com/implr/xfstests"
+        description: "xfstests repository with ZFS support"
+      xfstests_ref:
+        type: string
+        required: false
+        default: "4044d2d6b1e591a3157259ea51cd1891c7ebe4bd"
+        description: "xfstests commit (or branch) to build"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
@@ -50,7 +60,12 @@ jobs:
 
     - name: Bake xfstests into image
       timeout-minutes: 30
-      run: ssh zfs@vm0 '$HOME/zfs/.github/workflows/scripts/qemu-xfstests-bake-vm.sh' ${{ inputs.os }}
+      run: |
+        ssh zfs@vm0 "XFSTESTS_REPO='$XFSTESTS_REPO' XFSTESTS_REF='$XFSTESTS_REF'" \
+          '$HOME/zfs/.github/workflows/scripts/qemu-xfstests-bake-vm.sh' ${{ inputs.os }}
+      env:
+        XFSTESTS_REPO: ${{ inputs.xfstests_repo }}
+        XFSTESTS_REF: ${{ inputs.xfstests_ref }}
 
     - name: Setup testing machines
       timeout-minutes: 5
