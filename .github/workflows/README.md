@@ -33,6 +33,7 @@ subgraph Other workflows
   zloop.yml
   labels.yml
   zfs-precheck.yml
+  zfs-qemu-xfstests.yml
 end
 ```
 
@@ -306,6 +307,15 @@ Available via `specific_os` or `ZTS_OS_OVERRIDE`:
   test image for the `freebsd16-0c` QEMU job, which restores it from the
   cache.  The job downloads a newer image only when the cached one is out
   of date, for at most 20 minutes, and otherwise boots the cached one
+- `zfs-qemu-xfstests.yml`: manually dispatched, runs xfstests on one
+  Linux guest (input `os`, default `ubuntu24`) with `./check` arguments
+  from `xfstests_options` (default `-g quick`; `-g auto` takes about two
+  hours, a test name runs just that test).  It builds a pinned commit
+  (`xfstests_ref`) of an xfstests fork with ZFS support
+  (`xfstests_repo`).  Group runs skip the tests in
+  `scripts/xfstests-exclude.txt`, which says why each one is there.
+  The artifact holds `results/` (each failure's `.out.bad`, `.full` and
+  `.dmesg`) and the console log; the job summary counts the outcomes
 
 ### Failing test, then fix (`zfs-precheck.yml`)
 
