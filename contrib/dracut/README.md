@@ -55,7 +55,7 @@ For complete documentation, see `dracut.zfs(7)`.
    This also works when the root file system isn't on ZFS: the `zfs` module is loaded in the initrd for it.
    The pools are imported with the default cache file, so the next update of the cache file writes them back to it.
 
-8. `rd.zfs.import.required=pool[,pool...]`: like `rd.zfs.import=`, but each pool is waited for, up to `rd.timeout=` seconds (30 if unset or 0), and if it can't be imported, the boot goes to the emergency shell before the root file system is mounted.
+8. `rd.zfs.import.required=pool[,pool...]`: like `rd.zfs.import=`, but each pool is waited for, up to `rd.timeout=` seconds (30 if unset or 0), and if it can't be imported, the boot stops at the emergency shell in the initrd (before the root dataset is mounted, if the root is on ZFS).
 
    To keep these in the initrd rather than on the kernel command line, add them to `kernel_cmdline` in a `dracut.conf.d` file, e.g. `kernel_cmdline+=" rd.zfs.import=bpool "`, and regenerate the initrd.
    These are the dracut equivalents of `ZFS_INITRD_POOL_IMPORT` and `ZFS_INITRD_POOL_IMPORT_REQUIRED` in `/etc/default/zfs` for initramfs-tools; dracut doesn't read that file.

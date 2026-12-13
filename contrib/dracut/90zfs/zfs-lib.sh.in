@@ -124,11 +124,14 @@ zfs_import_extra_pools() {
     for _pool in ${_required}; do
         if ! zfs_pool_available "${_pool}"; then
             warn "ZFS: Waiting up to ${_timeout} seconds for pool ${_pool}..."
-            _i=0
-            while [ "${_i}" -lt "${_timeout}" ]; do
+            # By the clock: each check scans the devices, which takes time
+            # too (there's no date(1) in the initrd).
+            read -r _now _ < /proc/uptime
+            _end=$((${_now%%.*} + _timeout))
+            while [ "${_now%%.*}" -lt "${_end}" ]; do
                 sleep 1
-                _i=$((_i + 1))
                 zfs_pool_available "${_pool}" && break
+                read -r _now _ < /proc/uptime
             done
         fi
         if ! zfs_import_pool "${_pool}"; then

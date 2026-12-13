@@ -5,8 +5,7 @@ After=zfs-import-cache.service
 After=zfs-import-scan.service
 Before=zfs-env-bootfs.service
 Before=zfs-import.target
-OnFailure=emergency.target
-OnFailureJobMode=replace-irreversibly
+Before=initrd-root-fs.target
 
 [Service]
 Type=oneshot
@@ -18,3 +17,4 @@ ExecStart=/bin/sh -c '. /lib/dracut-zfs-lib.sh; zfs_import_extra_pools'
 
 [Install]
 WantedBy=zfs-import.target
+RequiredBy=initrd-root-fs.target
