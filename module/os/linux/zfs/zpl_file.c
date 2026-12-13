@@ -168,10 +168,36 @@ static int
 zpl_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 {
 	struct inode *inode = filp->f_mapping->host;
+	struct address_space *mapping = inode->i_mapping;
 	znode_t *zp = ITOZ(inode);
+	zfsvfs_t *zfsvfs = ITOZSB(inode);
 	cred_t *cr = CRED();
+	boolean_t mapped, wait_wb;
 	int error;
 	fstrans_cookie_t cookie;
+
+	if ((error = zpl_enter(zfsvfs, FTAG)) != 0)
+		return (error);
+	wait_wb = (zfsvfs->z_os->os_sync != ZFS_SYNC_DISABLED);
+	zpl_exit(zfsvfs, FTAG);
+
+	mapped = filemap_range_has_page(mapping, start, end);
+	wait_wb = wait_wb && mapped;
+
+	/*
+	 * An async (WB_SYNC_NONE) writeback, from the flusher or from
+	 * sync_file_range(), clears a page's dirty bit and sets writeback
+	 * before zfs_putpage() assigns its tx, and it creates the page's itx
+	 * only after that, which may take a long time. The pre-pass below
+	 * only visits dirty pages, and zil_commit() can only commit itxs that
+	 * exist, so such a page would be left out. Wait for writeback already
+	 * under way in the range to end. A page whose async writeback ended
+	 * is either logged, and zil_commit() finds its itx, or was dirtied
+	 * again because the writeback failed, and the pre-pass writes it.
+	 * With sync=disabled nothing is committed, and nothing need wait.
+	 */
+	if (wait_wb)
+		(void) filemap_fdatawait_range(mapping, start, end);
 
 	/*
 	 * Force dirty pages in the range out to the DMU and the log, ready
@@ -183,7 +209,7 @@ zpl_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 	 * we do need for_sync so that the pages remain in writeback until
 	 * they're on disk, and so that we get an error if the DMU write fails.
 	 */
-	if (filemap_range_has_page(inode->i_mapping, start, end)) {
+	if (mapped) {
 		int for_sync = 1;
 		struct writeback_control wbc = {
 			.sync_mode = WB_SYNC_NONE,
@@ -209,9 +235,30 @@ zpl_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 	crhold(cr);
 	cookie = spl_fstrans_mark();
 	error = -zfs_fsync(zp, datasync, cr);
+
+	/*
+	 * The pages the pre-pass wrote end writeback once zil_commit() has
+	 * written them. A page still under writeback was taken by an async
+	 * writeback after the wait above, and before the pre-pass reached it.
+	 * Wait for it to be logged, and commit again.
+	 */
+	if (error == 0 && wait_wb &&
+	    mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK)) {
+		(void) filemap_fdatawait_range(mapping, start, end);
+		error = -zfs_fsync(zp, datasync, cr);
+	}
 	spl_fstrans_unmark(cookie);
 	crfree(cr);
 	ASSERT3S(error, <=, 0);
+
+	/*
+	 * Report a failed async writeback since this file was opened or last
+	 * synced (zfs_putpage() records it on the mapping). Its page was
+	 * dirtied again, but it may have been taken by another failing async
+	 * writeback before the pre-pass could write it.
+	 */
+	if (error == 0)
+		error = file_check_and_advance_wb_err(filp);
 
 	return (error);
 }
