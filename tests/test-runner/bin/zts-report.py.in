@@ -218,6 +218,8 @@ maybe = {
     'history/history_010_pos': ['SKIP', exec_reason],
     'initramfs/initramfs_additional_datasets':
         ['SKIP', 'initramfs-tools might be not available'],
+    'initramfs/initramfs_dracut_pool_import':
+        ['SKIP', 'dracut might be not available'],
     'initramfs/initramfs_pool_import':
         ['SKIP', 'initramfs-tools might be not available'],
     'io/mmap': ['SKIP', fio_reason],

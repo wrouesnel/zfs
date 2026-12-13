@@ -1895,6 +1895,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/inheritance/cleanup.ksh \
 	functional/inheritance/inherit_001_pos.ksh \
 	functional/initramfs/initramfs_additional_datasets.ksh \
+	functional/initramfs/initramfs_dracut_pool_import.ksh \
 	functional/initramfs/initramfs_pool_import.ksh \
 	functional/inuse/inuse_001_pos.ksh \
 	functional/inuse/inuse_003_pos.ksh \
