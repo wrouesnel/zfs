@@ -59,17 +59,19 @@ log_onexit cleanup
 log_assert "'zfs send -v' of a filesystem or volume estimates and sends it"
 
 #
-# Run 'zfs send ARGS', saving stdout to $out (or the stream to $stream when
-# OUTSTREAM is set) and stderr to $err.  Fail unless it succeeds without
-# printing an error.
+# Run 'zfs send ARGS', saving stdout to the file OUTPUT ($out for a dry run,
+# $stream for a real send) and stderr to $err.  Fail unless it succeeds
+# without printing an error.
+#
+# The output file is an argument, not a variable assigned in front of the
+# call ("OUTSTREAM=1 send_ok ..."): that form makes ksh 93u+m/1.0.0-beta.2
+# (Ubuntu 22.04) misread $rc and then abort with a double free.
 #
 function send_ok
 {
-	if [[ -n "$OUTSTREAM" ]]; then
-		zfs send "$@" >$stream 2>$err
-	else
-		zfs send "$@" >$out 2>$err
-	fi
+	typeset output=$1
+	shift
+	zfs send "$@" >$output 2>$err
 	typeset -i rc=$?
 	log_note "zfs send $*: rc=$rc stderr: $(cat $err)"
 	(( rc == 0 )) || log_fail "zfs send $* failed: $(cat $err)"
@@ -90,13 +92,13 @@ function check_verbose_sends
 	typeset -i size snapsize
 
 	# Dry runs: the estimate goes to stdout.
-	send_ok $opts -nv $ds
+	send_ok $out $opts -nv $ds
 	grep -q "^full send of $ds estimated size is " $out ||
 	    log_fail "-nv $ds: no estimate: $(cat $out)"
 	grep -q "^total estimated size is " $out ||
 	    log_fail "-nv $ds: no total: $(cat $out)"
 
-	send_ok $opts -nvP $ds
+	send_ok $out $opts -nvP $ds
 	grep -qE "^full	$ds	[0-9]+\$" $out ||
 	    log_fail "-nvP $ds: no parsable estimate: $(cat $out)"
 	size=$(awk '$1 == "size" { print $2 }' $out)
@@ -104,19 +106,19 @@ function check_verbose_sends
 
 	# The estimate of a dataset is that of a snapshot of it, unchanged.
 	log_must zfs snapshot $ds@sendv
-	send_ok $opts -nvP $ds@sendv
+	send_ok $out $opts -nvP $ds@sendv
 	snapsize=$(awk '$1 == "size" { print $2 }' $out)
 	log_must zfs destroy $ds@sendv
 	(( size == snapsize )) ||
 	    log_fail "$ds estimate $size != snapshot estimate $snapsize"
 
 	# Real sends: the estimate goes to stderr, the stream to stdout.
-	OUTSTREAM=1 send_ok $opts -Pv $ds
+	send_ok $stream $opts -Pv $ds
 	grep -qE "^full	$ds	$size\$" $err ||
 	    log_fail "-Pv $ds: no parsable estimate on stderr: $(cat $err)"
 	[[ -s $stream ]] || log_fail "-Pv $ds: empty stream"
 
-	OUTSTREAM=1 send_ok $opts -v $ds
+	send_ok $stream $opts -v $ds
 	grep -q "^full send of $ds estimated size is " $err ||
 	    log_fail "-v $ds: no estimate on stderr: $(cat $err)"
 	log_must eval "zfs receive $recv < $stream"
@@ -209,6 +211,6 @@ send_fails "busy" -nv $fs
 send_fails "busy" -v $fs
 send_fails "busy" -Pv $fs
 log_must zfs unmount $fs
-OUTSTREAM=1 send_ok -Pv $fs
+send_ok $stream -Pv $fs
 
 log_pass "'zfs send -v' of a filesystem or volume estimates and sends it"
