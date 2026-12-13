@@ -272,6 +272,9 @@ After the cache file or scan import, imports the pools named by
 .Sy rd.zfs.import=
 and
 .Sy rd.zfs.import.required= ;
+loads
+.Xr zfs 4
+first if it isn't loaded (with a root not on ZFS, nothing else does), and
 starts
 .Pa emergency.target
 if a required pool can't be imported.

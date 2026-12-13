@@ -100,14 +100,28 @@ zfs_import_pool() {
 #   could not be imported.
 zfs_import_extra_pools() {
     _ret=0
-    for _pool in $(getargs rd.zfs.import= | tr ',' ' '); do
+    _import="$(getargs rd.zfs.import= | tr ',' ' ')"
+    _required="$(getargs rd.zfs.import.required= | tr ',' ' ')"
+    [ -n "${_import}${_required}" ] || return 0
+
+    # Unless the root is on ZFS, nothing else loads the module in the initrd.
+    if [ ! -d /sys/module/zfs ]; then
+        if ! modprobe zfs; then
+            warn "ZFS: Could not load the zfs module to import pools."
+            [ -z "${_required}" ]
+            return
+        fi
+        udevadm settle
+    fi
+
+    for _pool in ${_import}; do
         zfs_import_pool "${_pool}" ||
             warn "ZFS: Pool ${_pool} was not imported, continuing without it."
     done
 
     _timeout="$(getarg rd.timeout=)"
     [ "${_timeout:-0}" -gt 0 ] 2>/dev/null || _timeout=30
-    for _pool in $(getargs rd.zfs.import.required= | tr ',' ' '); do
+    for _pool in ${_required}; do
         if ! zfs_pool_available "${_pool}"; then
             warn "ZFS: Waiting up to ${_timeout} seconds for pool ${_pool}..."
             _i=0

@@ -52,6 +52,7 @@ For complete documentation, see `dracut.zfs(7)`.
 7. `rd.zfs.import=pool[,pool...]`: after the pools in `/etc/zfs/zpool.cache` (or found by scanning) are imported, also import these pools with `zpool import -N`, if they are there, e.g. a separate boot pool that has dropped out of the cache file.
    A pool that isn't there is a warning, and the boot goes on.
    May be given more than once.
+   This also works when the root file system isn't on ZFS: the `zfs` module is loaded in the initrd for it.
    The pools are imported with the default cache file, so the next update of the cache file writes them back to it.
 
 8. `rd.zfs.import.required=pool[,pool...]`: like `rd.zfs.import=`, but each pool is waited for, up to `rd.timeout=` seconds (30 if unset or 0), and if it can't be imported, the boot goes to the emergency shell before the root file system is mounted.
