@@ -347,6 +347,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/inheritance/state022.cfg \
 	functional/inheritance/state023.cfg \
 	functional/inheritance/state024.cfg \
+	functional/initramfs/initramfs.kshlib \
 	functional/inuse/inuse.cfg \
 	functional/io/io.cfg \
 	functional/l2arc/l2arc.cfg \
@@ -1894,6 +1895,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/inheritance/cleanup.ksh \
 	functional/inheritance/inherit_001_pos.ksh \
 	functional/initramfs/initramfs_additional_datasets.ksh \
+	functional/initramfs/initramfs_pool_import.ksh \
 	functional/inuse/inuse_001_pos.ksh \
 	functional/inuse/inuse_003_pos.ksh \
 	functional/inuse/inuse_004_pos.ksh \

@@ -180,7 +180,7 @@ tests = ['getfsuuid_001_pos', 'getfsuuid_002_pos', 'getfsuuid_003_pos']
 tags = ['functional', 'getfsuuid']
 
 [tests/functional/initramfs:Linux]
-tests = ['initramfs_additional_datasets']
+tests = ['initramfs_additional_datasets', 'initramfs_pool_import']
 pre =
 post =
 tags = ['functional', 'initramfs']
