@@ -389,3 +389,28 @@ zfs_file_rename(const char *from, const char *to)
 #endif
 	return (SET_ERROR(rc));
 }
+
+int
+zfs_file_readlink(const char *path, char *buf, size_t len)
+{
+	struct thread *td = curthread;
+	register_t saved;
+	size_t n;
+	int rc;
+
+	if (len < 2)
+		return (SET_ERROR(ENAMETOOLONG));
+
+	/* kern_readlinkat() returns the length in td_retval[0]. */
+	saved = td->td_retval[0];
+	rc = kern_readlinkat(td, AT_FDCWD, path, UIO_SYSSPACE, buf,
+	    UIO_SYSSPACE, len - 1);
+	n = td->td_retval[0];
+	td->td_retval[0] = saved;
+	if (rc != 0)
+		return (SET_ERROR(rc));
+	if (n >= len - 1)
+		return (SET_ERROR(ENAMETOOLONG));
+	buf[n] = '\0';
+	return (0);
+}

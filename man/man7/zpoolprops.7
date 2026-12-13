@@ -499,9 +499,14 @@ in the same directory and renames it over
 .Ar path ,
 so the file always holds a complete configuration, and a failed update
 leaves the previous file in place.
+If
+.Ar path
+is a symbolic link, the link is kept and the file it points to is replaced
+the same way, with the temporary file in that file's directory.
 When the last pool using a
 .Sy cachefile
-is exported or destroyed, the file is removed.
+is exported or destroyed, the file is removed
+.Pq the file a symbolic link points to, not the link .
 .It Sy comment Ns = Ns Ar text
 A text string consisting of printable ASCII characters that will be stored
 such that it is available even if the pool becomes faulted.

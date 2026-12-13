@@ -56,28 +56,84 @@ static uint64_t spa_config_generation = 1;
  */
 char *spa_config_path = (char *)ZPOOL_CACHE;
 
+#define	SPA_CONFIG_MAXSYMLINKS	32
+
+/*
+ * Follow the cachefile path through any symbolic links to the file that
+ * holds the configuration, so that updates replace the link's target
+ * and keep the link.  *realp (free with kmem_strfree()) is the path
+ * itself when it is not a link or does not exist yet, and the target of
+ * a dangling link.  A link loop returns ELOOP.
+ */
+static int
+spa_config_resolve(const char *path, char **realp)
+{
+	char *cur = kmem_strdup(path);
+	char *link = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+	char *next;
+	const char *slash;
+	int error;
+	int i;
+
+	for (i = 0; ; i++) {
+		error = zfs_file_readlink(cur, link, MAXPATHLEN);
+		if (error == EINVAL || error == ENOENT) {
+			/* Not a link, or nothing there yet. */
+			error = 0;
+			break;
+		}
+		if (error == 0 && i == SPA_CONFIG_MAXSYMLINKS)
+			error = SET_ERROR(ELOOP);
+		if (error != 0)
+			break;
+
+		slash = strrchr(cur, '/');
+		if (link[0] == '/' || slash == NULL)
+			next = kmem_strdup(link);
+		else
+			next = kmem_asprintf("%.*s/%s", (int)(slash - cur), cur,
+			    link);
+		kmem_strfree(cur);
+		cur = next;
+	}
+
+	kmem_free(link, MAXPATHLEN);
+	if (error != 0) {
+		kmem_strfree(cur);
+		return (error);
+	}
+	*realp = cur;
+	return (0);
+}
+
 static int
 spa_config_remove(spa_config_dirent_t *dp)
 {
-	int error = 0;
+	char *path;
+	int error;
+
+	error = spa_config_resolve(dp->scd_path, &path);
+	if (error != 0)
+		return (error);
 
 	/*
 	 * Remove the cache file.  If zfs_file_unlink() in not supported by the
 	 * platform fallback to truncating the file which is functionally
 	 * equivalent.
 	 */
-	error = zfs_file_unlink(dp->scd_path);
+	error = zfs_file_unlink(path);
 	if (error == EOPNOTSUPP) {
 		int flags = O_RDWR | O_TRUNC;
 		zfs_file_t *fp;
 
-		error = zfs_file_open(dp->scd_path, flags, 0644, kcred, &fp);
+		error = zfs_file_open(path, flags, 0644, kcred, &fp);
 		if (error == 0) {
 			(void) zfs_file_fsync(fp, O_SYNC);
 			(void) zfs_file_close(fp);
 		}
 	}
 
+	kmem_strfree(path);
 	return (error);
 }
 
@@ -87,6 +143,7 @@ spa_config_write(spa_config_dirent_t *dp, nvlist_t *nvl)
 	size_t buflen;
 	char *buf;
 	int oflags = O_RDWR | O_TRUNC | O_CREAT | O_LARGEFILE;
+	char *path;
 	char *temp;
 	int err;
 	zfs_file_t *fp;
@@ -102,15 +159,20 @@ spa_config_write(spa_config_dirent_t *dp, nvlist_t *nvl)
 		return (err);
 	}
 
+	err = spa_config_resolve(dp->scd_path, &path);
+	if (err != 0)
+		return (err);
+
 	/*
 	 * Pack the configuration into a buffer.
 	 */
 	buf = fnvlist_pack(nvl, &buflen);
-	temp = kmem_asprintf("%s.tmp", dp->scd_path);
+	temp = kmem_asprintf("%s.tmp", path);
 
 	/*
-	 * Write the configuration to a temporary file in the same
-	 * directory, sync it, then rename it over the cachefile, so that
+	 * Write the configuration to a temporary file in the directory of
+	 * the cachefile (of its target, if it is a symbolic link), sync it,
+	 * then rename it over the cachefile, so that
 	 * the cachefile always holds either the old or the new
 	 * configuration.  If any step fails the temporary file is removed
 	 * and the old cachefile is left as it was.
@@ -123,12 +185,13 @@ spa_config_write(spa_config_dirent_t *dp, nvlist_t *nvl)
 
 		zfs_file_close(fp);
 		if (err == 0)
-			err = zfs_file_rename(temp, dp->scd_path);
+			err = zfs_file_rename(temp, path);
 		if (err != 0)
 			(void) zfs_file_unlink(temp);
 	}
 	fnvlist_pack_free(buf, buflen);
 	kmem_strfree(temp);
+	kmem_strfree(path);
 	return (err);
 }
 

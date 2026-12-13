@@ -423,6 +423,31 @@ zfs_file_rename(const char *from, const char *to)
 }
 
 /*
+ * read a symbolic link
+ *
+ * path - fully qualified path of the link
+ * buf - buffer for the link's contents, NUL terminated
+ * len - size of buf
+ *
+ * Returns 0 on success, EINVAL if path is not a symbolic link, or another
+ * errno on failure.
+ */
+int
+zfs_file_readlink(const char *path, char *buf, size_t len)
+{
+	ssize_t n;
+
+	n = readlink(path, buf, len);
+	if (n == -1)
+		return (errno);
+	if ((size_t)n >= len)
+		return (ENAMETOOLONG);
+	buf[n] = '\0';
+
+	return (0);
+}
+
+/*
  * Get reference to file pointer
  *
  * fd - input file descriptor

@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <linux/falloc.h>
 #include <linux/fs.h>
+#include <linux/namei.h>
 #include <linux/uaccess.h>
 #ifdef HAVE_FDTABLE_HEADER
 #include <linux/fdtable.h>
@@ -377,6 +378,46 @@ int
 zfs_file_rename(const char *from, const char *to)
 {
 	return (spl_vfs_rename(from, to, kcred));
+}
+
+/*
+ * read a symbolic link
+ *
+ * path - fully qualified path of the link
+ * buf - buffer for the link's contents, NUL terminated
+ * len - size of buf
+ *
+ * Returns 0 on success, EINVAL if path is not a symbolic link, or another
+ * errno on failure.
+ */
+int
+zfs_file_readlink(const char *path, char *buf, size_t len)
+{
+	DEFINE_DELAYED_CALL(done);
+	const cred_t *oldcr;
+	const char *link;
+	struct path p;
+	int error;
+
+	oldcr = override_creds(kcred);
+	error = -kern_path(path, 0, &p);
+	revert_creds(oldcr);
+	if (error != 0)
+		return (error);
+
+	if (!d_is_symlink(p.dentry)) {
+		error = EINVAL;
+	} else {
+		link = vfs_get_link(p.dentry, &done);
+		if (IS_ERR(link))
+			error = -PTR_ERR(link);
+		else if (strscpy(buf, link, len) < 0)
+			error = ENAMETOOLONG;
+		do_delayed_call(&done);
+	}
+
+	path_put(&p);
+	return (error);
 }
 
 /*
