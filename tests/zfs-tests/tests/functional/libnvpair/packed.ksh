@@ -27,13 +27,14 @@
 #       Ensure that nvlists can be packed and unpacked correctly.
 #
 # STRATEGY:
-#       Run all test cases and check against reference outputs
+#       Run all test cases and check against reference outputs, byte
+#       for byte (-x): the packed XDR stream is on-disk format.
 #
 
 verify_runnable "both"
 
 log_assert "Ensure nvlist pack/unpack work"
 
-log_must nvlist_packed -a -r ${STF_SUITE}/tests/functional/libnvpair/refs
+log_must nvlist_packed -a -x -r ${STF_SUITE}/tests/functional/libnvpair/refs
 
 log_pass "Packed nvlists round trip and compare to references"
