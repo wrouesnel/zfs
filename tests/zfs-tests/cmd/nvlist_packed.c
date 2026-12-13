@@ -37,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,6 +128,20 @@ static double		data_double[] = {0.0};
 static const char	*data_string[] = {"a", "quick", "brown", "fox"};
 
 /*
+ * Single values at the edges of the 1- and 2-byte types.  XDR pads these
+ * to 4 bytes, and how the padding is filled (zero or sign extension)
+ * differs between XDR implementations.
+ */
+static uchar_t		data_byte_high[] = {0xff};
+static int8_t		data_int8_neg[] = {-1};
+static int8_t		data_int8_min[] = {INT8_MIN};
+static uint8_t		data_uint8_high[] = {0x80};
+static uint8_t		data_uint8_max[] = {UINT8_MAX};
+static int16_t		data_int16_neg[] = {-1};
+static int16_t		data_int16_min[] = {INT16_MIN};
+static uint16_t		data_uint16_max[] = {UINT16_MAX};
+
+/*
  * Initialized by init_nvlists().
  * The naming allow the use of NVCASE_ARRAY()
  */
@@ -211,6 +226,15 @@ static struct nvcase test_cases[] = {
 		.nvc_nvname = "",
 		.nvc_type = DATA_TYPE_BOOLEAN,
 	},
+
+	NVCASE_SIMPLE(byte_high,	DATA_TYPE_BYTE),
+	NVCASE_SIMPLE(int8_neg,		DATA_TYPE_INT8),
+	NVCASE_SIMPLE(int8_min,		DATA_TYPE_INT8),
+	NVCASE_SIMPLE(uint8_high,	DATA_TYPE_UINT8),
+	NVCASE_SIMPLE(uint8_max,	DATA_TYPE_UINT8),
+	NVCASE_SIMPLE(int16_neg,	DATA_TYPE_INT16),
+	NVCASE_SIMPLE(int16_min,	DATA_TYPE_INT16),
+	NVCASE_SIMPLE(uint16_max,	DATA_TYPE_UINT16),
 };
 
 static void

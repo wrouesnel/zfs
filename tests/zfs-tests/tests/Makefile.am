@@ -360,6 +360,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/byte_array.ref \
 	functional/libnvpair/refs/byte_array_empty.ref \
 	functional/libnvpair/refs/byte_array_single.ref \
+	functional/libnvpair/refs/byte_high.ref \
 	functional/libnvpair/refs/double.ref \
 	functional/libnvpair/refs/empty_name.ref \
 	functional/libnvpair/refs/hrtime.ref \
@@ -367,6 +368,8 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/int16_array.ref \
 	functional/libnvpair/refs/int16_array_empty.ref \
 	functional/libnvpair/refs/int16_array_single.ref \
+	functional/libnvpair/refs/int16_min.ref \
+	functional/libnvpair/refs/int16_neg.ref \
 	functional/libnvpair/refs/int32.ref \
 	functional/libnvpair/refs/int32_array.ref \
 	functional/libnvpair/refs/int32_array_empty.ref \
@@ -379,6 +382,8 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/int8_array.ref \
 	functional/libnvpair/refs/int8_array_empty.ref \
 	functional/libnvpair/refs/int8_array_single.ref \
+	functional/libnvpair/refs/int8_min.ref \
+	functional/libnvpair/refs/int8_neg.ref \
 	functional/libnvpair/refs/nvlist0.ref \
 	functional/libnvpair/refs/nvlist1.ref \
 	functional/libnvpair/refs/nvlist2.ref \
@@ -411,6 +416,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/uint16_array.ref \
 	functional/libnvpair/refs/uint16_array_empty.ref \
 	functional/libnvpair/refs/uint16_array_single.ref \
+	functional/libnvpair/refs/uint16_max.ref \
 	functional/libnvpair/refs/uint32.ref \
 	functional/libnvpair/refs/uint32_array.ref \
 	functional/libnvpair/refs/uint32_array_empty.ref \
@@ -423,6 +429,8 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/uint8_array.ref \
 	functional/libnvpair/refs/uint8_array_empty.ref \
 	functional/libnvpair/refs/uint8_array_single.ref \
+	functional/libnvpair/refs/uint8_high.ref \
+	functional/libnvpair/refs/uint8_max.ref \
 	functional/migration/migration.cfg \
 	functional/migration/migration.kshlib \
 	functional/mmap/mmap.cfg \
@@ -2006,6 +2014,8 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/large_files/setup.ksh \
 	functional/largest_pool/largest_pool_001_pos.ksh \
 	functional/libnvpair/cleanup.ksh \
+	functional/libnvpair/kernel_decode.ksh \
+	functional/libnvpair/kernel_encode.ksh \
 	functional/libnvpair/packed.ksh \
 	functional/libnvpair/setup.ksh \
 	functional/libzfs/cleanup.ksh \
