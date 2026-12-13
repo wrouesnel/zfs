@@ -61,6 +61,24 @@ if [ "${1:-}" == "--vm-setup" ]; then
       test -c /dev/watchdog && sudo wdctl --settimeout 120 >/dev/null
       ;;
   esac
+  case "$OS" in
+    debian*|ubuntu*)
+      # The dracut tests need dracut and the zfs dracut module, but
+      # qemu-4-build-vm.sh doesn't install openzfs-zfs-dracut: it depends
+      # on dracut, which replaces initramfs-tools, and the initramfs-tools
+      # tests need that.  dracut-core has dracut without replacing it, so
+      # install that, and unpack the module from the package (installing
+      # it would leave apt with an unmet dependency), so that both kinds
+      # of test run here.  On failure, the dracut tests skip.
+      if [ ! -d /usr/lib/dracut/modules.d/90zfs ]; then
+        if ! sudo DEBIAN_FRONTEND=noninteractive \
+          apt-get install -yq dracut-core >/dev/null ||
+          ! sudo dpkg-deb -x "$HOME"/openzfs-zfs-dracut_*.deb /; then
+          echo "warning: dracut-core or the zfs dracut module not installed"
+        fi
+      fi
+      ;;
+  esac
   sudo chmod 1777 /var/tmp
   case "$OS" in
     almalinux9|almalinux10|centos-stream*)
