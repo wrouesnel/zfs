@@ -54,7 +54,7 @@ tags = ['functional', 'cache']
 
 [tests/functional/cachefile]
 tests = ['cachefile_001_pos', 'cachefile_002_pos', 'cachefile_003_pos',
-    'cachefile_004_pos', 'cachefile_write_failure']
+    'cachefile_004_pos', 'cachefile_symlink', 'cachefile_write_failure']
 tags = ['functional', 'cachefile']
 
 [tests/functional/casenorm]
