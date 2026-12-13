@@ -1675,10 +1675,21 @@ class ZFSTest(unittest.TestCase):
 
         with self.assertRaises(lzc_exc.NameInvalid):
             lzc.lzc_send_space(snap1, snap2)
-        with self.assertRaises(lzc_exc.NameInvalid):
-            lzc.lzc_send_space(snap2, snap1)
-        with self.assertRaises(lzc_exc.NameInvalid):
-            lzc.lzc_send_space(snap2)
+
+    def test_send_space_filesystem(self):
+        snap1 = ZFSTest.pool.makeName(b"fs1@snap1")
+        snap2 = ZFSTest.pool.makeName(b"fs1@snap2")
+        fs = ZFSTest.pool.makeName(b"fs1")
+
+        lzc.lzc_snapshot([snap1])
+        lzc.lzc_snapshot([snap2])
+
+        # A filesystem can be sent (test_send_filesystem), so it can be
+        # estimated too: the same as a snapshot of it with no changes.
+        self.assertEqual(
+            lzc.lzc_send_space(fs), lzc.lzc_send_space(snap2))
+        self.assertEqual(
+            lzc.lzc_send_space(fs, snap1), lzc.lzc_send_space(snap2, snap1))
 
     def test_send_space_not_snap_2(self):
         snap1 = ZFSTest.pool.makeName(b"fs1@snap1")
