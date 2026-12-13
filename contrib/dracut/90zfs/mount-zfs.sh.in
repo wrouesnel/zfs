@@ -93,9 +93,11 @@ if ! zpool get -Ho value name "${ZFS_POOL}" > /dev/null 2>&1; then
 fi
 
 # Import the pools named by rd.zfs.import= and rd.zfs.import.required=.
+# A required pool that can't be imported stops the boot here: returning an
+# error would only make dracut run this hook again, waiting again each time.
 if ! zfs_import_extra_pools; then
-    rootok=0
-    return 1
+    emergency_shell -n zfs \
+        "ZFS: A pool named by rd.zfs.import.required could not be imported."
 fi
 
 # Load keys if we can or if we need to
