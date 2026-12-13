@@ -49,7 +49,8 @@ function unmount_chroot
 	typeset mnt
 
 	[[ -n $img && -d $img ]] || return 0
-	for mnt in root/srv root/extra root sys proc dev $base.vdevs; do
+	for mnt in root/srv root/extra root sys proc/cmdline proc dev \
+	    $base.vdevs; do
 		if initramfs_tools mountpoint -q $img/${mnt#/}; then
 			log_must initramfs_tools umount $img/${mnt#/}
 		fi
@@ -71,6 +72,7 @@ function initramfs_cleanup
 		rm -rf --one-file-system $base.unpacked
 	fi
 	rm -f $base.img $base.default $base.out $base.cache $base.rcache \
+	    $base.cmdline \
 	    $base.vdevs/root $base.vdevs/data
 	[[ -d $base.vdevs ]] && rmdir $base.vdevs
 }
