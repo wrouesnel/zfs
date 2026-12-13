@@ -1875,6 +1875,40 @@ zfs_trunc(znode_t *zp, uint64_t end)
 }
 
 /*
+ * Is a page of [start, end] in the page cache under writeback?  Only looks
+ * page by page when the file has writeback in progress at all.
+ */
+static boolean_t
+zfs_range_has_writeback(struct inode *ip, loff_t start, loff_t end)
+{
+	struct address_space *mp = ip->i_mapping;
+	loff_t isize = i_size_read(ip);
+	pgoff_t index;
+
+	if (isize == 0 || start >= isize)
+		return (B_FALSE);
+	end = MIN(end, isize - 1);
+	if (!mapping_tagged(mp, PAGECACHE_TAG_WRITEBACK) ||
+	    !filemap_range_has_page(mp, start, end))
+		return (B_FALSE);
+
+	for (index = start >> PAGE_SHIFT; index <= end >> PAGE_SHIFT;
+	    index++) {
+		struct page *pp = find_get_page(mp, index);
+		boolean_t wb;
+
+		if (pp == NULL)
+			continue;
+		wb = PageWriteback(pp);
+		put_page(pp);
+		if (wb)
+			return (B_TRUE);
+		cond_resched();
+	}
+	return (B_FALSE);
+}
+
+/*
  * Free space in a file
  *
  *	IN:	zp	- znode of file to free data in.
@@ -1908,6 +1942,8 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	 * the record is replayed after it.  A change of the size locks the
 	 * whole file.  The size cannot shrink while part of it is locked.
 	 */
+top:
+	lr = NULL;
 	if (len != 0) {
 		lr = zfs_rangelock_enter(&zp->z_rangelock, off, len, RL_WRITER);
 		if (off + len > zp->z_size) {
@@ -1918,6 +1954,23 @@ zfs_freesp(znode_t *zp, uint64_t off, uint64_t len, int flag, boolean_t log)
 	if (lr == NULL) {
 		lr = zfs_rangelock_enter(&zp->z_rangelock, 0, UINT64_MAX,
 		    RL_WRITER);
+	}
+
+	/*
+	 * Punching a hole truncates the pages in it from the page cache with
+	 * the range lock held (zfs_free_range()), and truncation waits for a
+	 * page under writeback.  A syncing writeback ends only once
+	 * zil_commit() has logged it, and that commit may first need this
+	 * range lock to log an earlier write (zfs_get_data()), so waiting for
+	 * it here could deadlock.  Wait for writeback in the range without
+	 * the lock instead, then look again: zfs_putpage() starts writeback
+	 * only under the range lock, so none starts while we hold it.
+	 */
+	if (len != 0 && off < zp->z_size &&
+	    zfs_range_has_writeback(ZTOI(zp), off, off + len - 1)) {
+		zfs_rangelock_exit(lr);
+		(void) filemap_fdatawait_keep_errors(ZTOI(zp)->i_mapping);
+		goto top;
 	}
 
 	if (off > zp->z_size) {
