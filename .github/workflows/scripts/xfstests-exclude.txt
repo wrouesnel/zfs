@@ -91,8 +91,20 @@ generic/228
 # inode (https://github.com/openzfs/zfs/pull/19959).
 generic/449
 
-# pending: set-id bit and file capability handling, see the xfstests
-# fork's notes.
+# bug: ZFS does not clear set-id bits / file capabilities on fallocate, hole
+# punch and reflink as the VFS does for write, and differs in a few chmod,
+# chown and direct write cases:
+#   093 - append doesn't clear fscaps
+#   193 - chown(2) clears sgid bit even when group-exec was not set
+#   355 - direct write doesn't clear suid/sgid in some cases
+#   375 - chmod doesn't clear SGID in some cases
+#   513 - reflink doesn't clear fscaps
+#   673 - reflink doesn't clear suid/sgid
+#   675 - reflink doesn't clear fscaps
+#   683 - fallocate doesn't clear suid/sgid
+#   684 - fpunch doesn't clear suid/sgid
+#   685 - fzero doesn't clear suid/sgid
+#   688 - fallocate doesn't clear fscaps
 generic/093
 generic/193
 generic/355
@@ -104,6 +116,7 @@ generic/683
 generic/684
 generic/685
 generic/688
+
 
 # slow: did not finish in 20 minutes on a loaded runner.
 generic/551
