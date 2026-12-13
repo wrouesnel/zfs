@@ -43,6 +43,39 @@ SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
   fi
   echo
 
+  # Per-test outcomes from ./check's own output: one line per test,
+  # "generic/001 12s", "generic/009 [not run] reason", "generic/015 - output
+  # mismatch ...". A test with no outcome line is the one running when the
+  # step timed out or the VM died.
+  LOG="$RES/xfstests-run.log"
+  if [ -f "$LOG" ]; then
+    awk '
+      /^[a-z]+\/[0-9]+ / {
+        t = $1; $1 = ""; sub(/^ +/, "")
+        if ($0 ~ /^\[not run\]/) o = "notrun"
+        else if ($0 ~ /^\[expunged\]/) o = "excluded"
+        else if ($0 ~ /^([0-9]+s)?( *\.\.\. *)? *[0-9]+s$/) o = "pass"
+        else if ($0 == "") o = "unfinished"
+        else o = "fail"
+        out[t] = o; why[t] = $0
+      }
+      END {
+        for (t in out) n[out[t]]++
+        printf "| pass | fail | not run | excluded | unfinished |\n"
+        printf "|---|---|---|---|---|\n"
+        printf "| %d | %d | %d | %d | %d |\n\n", n["pass"], n["fail"], \
+            n["notrun"], n["excluded"], n["unfinished"]
+        for (t in out)
+          if (out[t] == "fail" || out[t] == "unfinished")
+            printf "- `%s` %s: %s\n", t, out[t], substr(why[t], 1, 120)
+      }' "$LOG" > /tmp/xfstests-outcomes.md || true
+    grep -v '^- ' /tmp/xfstests-outcomes.md
+    grep '^- ' /tmp/xfstests-outcomes.md | sort
+    echo
+    echo "Each failed test's .out.bad, .full and .dmesg are in the results/ directory of the artifact."
+    echo
+  fi
+
   # xfstests prints a "Failures:" / "Passed all N tests" line near the end of
   # results/check.log. Surface the tail.
   if [ -f "$RES/results/check.log" ]; then
