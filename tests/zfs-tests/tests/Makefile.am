@@ -351,23 +351,41 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/io/io.cfg \
 	functional/l2arc/l2arc.cfg \
 	functional/largest_pool/largest_pool.cfg \
-	functional/migration/migration.cfg \
-	functional/migration/migration.kshlib \
-	functional/mmap/mmap.cfg \
-	functional/mmp/mmp.cfg \
-	functional/mmp/mmp.kshlib \
-	functional/mv_files/mv_files.cfg \
-	functional/mv_files/mv_files_common.kshlib \
-	functional/nopwrite/nopwrite.shlib \
-	functional/no_space/enospc.cfg \
+	functional/libnvpair/refs/boolean.ref \
+	functional/libnvpair/refs/boolean_array.ref \
+	functional/libnvpair/refs/boolean_array_empty.ref \
+	functional/libnvpair/refs/boolean_array_single.ref \
 	functional/libnvpair/refs/boolean_flag.ref \
 	functional/libnvpair/refs/byte.ref \
+	functional/libnvpair/refs/byte_array.ref \
+	functional/libnvpair/refs/byte_array_empty.ref \
+	functional/libnvpair/refs/byte_array_single.ref \
+	functional/libnvpair/refs/double.ref \
+	functional/libnvpair/refs/empty_name.ref \
+	functional/libnvpair/refs/hrtime.ref \
 	functional/libnvpair/refs/int16.ref \
-	functional/libnvpair/refs/uint16.ref \
+	functional/libnvpair/refs/int16_array.ref \
+	functional/libnvpair/refs/int16_array_empty.ref \
+	functional/libnvpair/refs/int16_array_single.ref \
 	functional/libnvpair/refs/int32.ref \
-	functional/libnvpair/refs/uint32.ref \
+	functional/libnvpair/refs/int32_array.ref \
+	functional/libnvpair/refs/int32_array_empty.ref \
+	functional/libnvpair/refs/int32_array_single.ref \
 	functional/libnvpair/refs/int64.ref \
-	functional/libnvpair/refs/uint64.ref \
+	functional/libnvpair/refs/int64_array.ref \
+	functional/libnvpair/refs/int64_array_empty.ref \
+	functional/libnvpair/refs/int64_array_single.ref \
+	functional/libnvpair/refs/int8.ref \
+	functional/libnvpair/refs/int8_array.ref \
+	functional/libnvpair/refs/int8_array_empty.ref \
+	functional/libnvpair/refs/int8_array_single.ref \
+	functional/libnvpair/refs/nvlist0.ref \
+	functional/libnvpair/refs/nvlist1.ref \
+	functional/libnvpair/refs/nvlist2.ref \
+	functional/libnvpair/refs/nvlist3.ref \
+	functional/libnvpair/refs/nvlist_array.ref \
+	functional/libnvpair/refs/nvlist_array_empty.ref \
+	functional/libnvpair/refs/nvlist_array_single.ref \
 	functional/libnvpair/refs/string_.ref \
 	functional/libnvpair/refs/string_0.ref \
 	functional/libnvpair/refs/string_01.ref \
@@ -379,7 +397,6 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/string_01234567.ref \
 	functional/libnvpair/refs/string_012345678.ref \
 	functional/libnvpair/refs/string_0123456789.ref \
-	functional/libnvpair/refs/byte_array.ref \
 	functional/libnvpair/refs/string_0123456789a.ref \
 	functional/libnvpair/refs/string_0123456789ab.ref \
 	functional/libnvpair/refs/string_0123456789abc.ref \
@@ -387,51 +404,34 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/libnvpair/refs/string_0123456789abcde.ref \
 	functional/libnvpair/refs/string_0123456789abcdef.ref \
 	functional/libnvpair/refs/string_0123456789abcdefg.ref \
-	functional/libnvpair/refs/byte_array_empty.ref \
-	functional/libnvpair/refs/byte_array_single.ref \
-	functional/libnvpair/refs/int16_array.ref \
-	functional/libnvpair/refs/int16_array_empty.ref \
-	functional/libnvpair/refs/int16_array_single.ref \
-	functional/libnvpair/refs/uint16_array.ref \
-	functional/libnvpair/refs/uint16_array_empty.ref \
-	functional/libnvpair/refs/uint16_array_single.ref \
-	functional/libnvpair/refs/hrtime.ref \
-	functional/libnvpair/refs/int32_array.ref \
-	functional/libnvpair/refs/int32_array_empty.ref \
-	functional/libnvpair/refs/int32_array_single.ref \
-	functional/libnvpair/refs/uint32_array.ref \
-	functional/libnvpair/refs/uint32_array_empty.ref \
-	functional/libnvpair/refs/uint32_array_single.ref \
-	functional/libnvpair/refs/int64_array.ref \
-	functional/libnvpair/refs/int64_array_empty.ref \
-	functional/libnvpair/refs/int64_array_single.ref \
-	functional/libnvpair/refs/uint64_array.ref \
-	functional/libnvpair/refs/uint64_array_empty.ref \
-	functional/libnvpair/refs/uint64_array_single.ref \
 	functional/libnvpair/refs/string_array.ref \
 	functional/libnvpair/refs/string_array_empty.ref \
 	functional/libnvpair/refs/string_array_single.ref \
-	functional/libnvpair/refs/nvlist0.ref \
-	functional/libnvpair/refs/nvlist1.ref \
-	functional/libnvpair/refs/nvlist2.ref \
-	functional/libnvpair/refs/nvlist3.ref \
-	functional/libnvpair/refs/nvlist_array.ref \
-	functional/libnvpair/refs/nvlist_array_empty.ref \
-	functional/libnvpair/refs/nvlist_array_single.ref \
-	functional/libnvpair/refs/boolean.ref \
-	functional/libnvpair/refs/int8.ref \
+	functional/libnvpair/refs/uint16.ref \
+	functional/libnvpair/refs/uint16_array.ref \
+	functional/libnvpair/refs/uint16_array_empty.ref \
+	functional/libnvpair/refs/uint16_array_single.ref \
+	functional/libnvpair/refs/uint32.ref \
+	functional/libnvpair/refs/uint32_array.ref \
+	functional/libnvpair/refs/uint32_array_empty.ref \
+	functional/libnvpair/refs/uint32_array_single.ref \
+	functional/libnvpair/refs/uint64.ref \
+	functional/libnvpair/refs/uint64_array.ref \
+	functional/libnvpair/refs/uint64_array_empty.ref \
+	functional/libnvpair/refs/uint64_array_single.ref \
 	functional/libnvpair/refs/uint8.ref \
-	functional/libnvpair/refs/boolean_array.ref \
-	functional/libnvpair/refs/boolean_array_empty.ref \
-	functional/libnvpair/refs/boolean_array_single.ref \
-	functional/libnvpair/refs/int8_array.ref \
-	functional/libnvpair/refs/int8_array_empty.ref \
-	functional/libnvpair/refs/int8_array_single.ref \
 	functional/libnvpair/refs/uint8_array.ref \
 	functional/libnvpair/refs/uint8_array_empty.ref \
 	functional/libnvpair/refs/uint8_array_single.ref \
-	functional/libnvpair/refs/double.ref \
-	functional/libnvpair/refs/empty_name.ref \
+	functional/migration/migration.cfg \
+	functional/migration/migration.kshlib \
+	functional/mmap/mmap.cfg \
+	functional/mmp/mmp.cfg \
+	functional/mmp/mmp.kshlib \
+	functional/mv_files/mv_files.cfg \
+	functional/mv_files/mv_files_common.kshlib \
+	functional/nopwrite/nopwrite.shlib \
+	functional/no_space/enospc.cfg \
 	functional/online_offline/online_offline.cfg \
 	functional/pool_checkpoint/pool_checkpoint.kshlib \
 	functional/projectquota/projectquota.cfg \
@@ -2005,6 +2005,9 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/large_files/large_files_002_pos.ksh \
 	functional/large_files/setup.ksh \
 	functional/largest_pool/largest_pool_001_pos.ksh \
+	functional/libnvpair/cleanup.ksh \
+	functional/libnvpair/packed.ksh \
+	functional/libnvpair/setup.ksh \
 	functional/libzfs/cleanup.ksh \
 	functional/libzfs/libzfs_input.ksh \
 	functional/libzfs/libzfs_mnttab_cache.ksh \
@@ -2110,9 +2113,6 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/no_space/enospc_ganging.ksh \
 	functional/no_space/enospc_rm.ksh \
 	functional/no_space/setup.ksh \
-	functional/libnvpair/cleanup.ksh \
-	functional/libnvpair/packed.ksh \
-	functional/libnvpair/setup.ksh \
 	functional/online_offline/cleanup.ksh \
 	functional/online_offline/online_offline_001_pos.ksh \
 	functional/online_offline/online_offline_002_neg.ksh \
