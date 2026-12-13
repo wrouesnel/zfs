@@ -92,6 +92,12 @@ if ! zpool get -Ho value name "${ZFS_POOL}" > /dev/null 2>&1; then
     fi
 fi
 
+# Import the pools named by rd.zfs.import= and rd.zfs.import.required=.
+if ! zfs_import_extra_pools; then
+    rootok=0
+    return 1
+fi
+
 # Load keys if we can or if we need to
 # TODO: for_relevant_root_children like in zfs-load-key.sh.in
 if [ "$(zpool get -Ho value feature@encryption "${ZFS_POOL}")" = 'active' ]; then

@@ -64,6 +64,68 @@ for_relevant_root_children() {
         )
 }
 
+# zfs_pool_available POOL
+#   True if POOL (a name or guid) is imported, or can be imported by device
+#   scan or from the cache file.
+zfs_pool_available() {
+    {
+        zpool get -Ho value name,guid 2>/dev/null
+        zpool import 2>/dev/null | sed -n 's/^ *\(pool\|id\): //p'
+        [ -s @sysconfdir@/zfs/zpool.cache ] &&
+            zpool import -c @sysconfdir@/zfs/zpool.cache 2>/dev/null |
+            sed -n 's/^ *\(pool\|id\): //p'
+    } | grep -Fxq "${1}"
+}
+
+# zfs_import_pool POOL
+#   Imports POOL (a name or guid) without mounting anything, unless it is
+#   imported already: by device scan, then from the cache file.  Pools keep
+#   the default cache file, so they are written back to it.
+zfs_import_pool() {
+    zpool get -Ho value name,guid 2>/dev/null | grep -Fxq "${1}" && return 0
+    info "ZFS: Importing pool ${1}..."
+    # shellcheck disable=SC2086,SC2248
+    zpool import -N ${ZPOOL_IMPORT_OPTS} "${1}" && return 0
+    [ -s @sysconfdir@/zfs/zpool.cache ] || return 1
+    # shellcheck disable=SC2086,SC2248
+    zpool import -c @sysconfdir@/zfs/zpool.cache -N ${ZPOOL_IMPORT_OPTS} \
+        "${1}"
+}
+
+# zfs_import_extra_pools
+#   Imports the pools named by rd.zfs.import= if they are there (warning if
+#   not), and those named by rd.zfs.import.required=, each waited for up to
+#   rd.timeout= seconds (30 if unset or 0).  Both may be given more than
+#   once and take comma-separated lists.  Returns 1 if a required pool
+#   could not be imported.
+zfs_import_extra_pools() {
+    _ret=0
+    for _pool in $(getargs rd.zfs.import= | tr ',' ' '); do
+        zfs_import_pool "${_pool}" ||
+            warn "ZFS: Pool ${_pool} was not imported, continuing without it."
+    done
+
+    _timeout="$(getarg rd.timeout=)"
+    [ "${_timeout:-0}" -gt 0 ] 2>/dev/null || _timeout=30
+    for _pool in $(getargs rd.zfs.import.required= | tr ',' ' '); do
+        if ! zfs_pool_available "${_pool}"; then
+            warn "ZFS: Waiting up to ${_timeout} seconds for pool ${_pool}..."
+            _i=0
+            while [ "${_i}" -lt "${_timeout}" ]; do
+                sleep 1
+                _i=$((_i + 1))
+                zfs_pool_available "${_pool}" && break
+            done
+        fi
+        if ! zfs_import_pool "${_pool}"; then
+            warn "ZFS: Required pool ${_pool} (rd.zfs.import.required)" \
+                "could not be imported after ${_timeout} seconds."
+            _ret=1
+        fi
+    done
+    return "${_ret}"
+}
+
 # Parse root=, rootfstype=, return them decoded and normalised to zfs:AUTO for auto, plain dset for explicit
 #
 # True if ZFS-on-root, false if we shouldn't

@@ -1,6 +1,6 @@
 .\" SPDX-License-Identifier: 0BSD
 .\"
-.Dd July 13, 2024
+.Dd December 13, 2026
 .Dt DRACUT.ZFS 7
 .Os
 .
@@ -176,7 +176,52 @@ to all
 invocations; primarily useful in conjunction with
 .Sy spl_hostid= ,
 or if no host ID was inherited.
+.
+.It Sy rd.zfs.import= Ns Ar pool Ns Oo , Ns Ar pool Oc Ns …
+After the pools in
+.Pa /etc/zfs/zpool.cache
+.Pq or found by scanning
+are imported, also import each
+.Ar pool
+.Pq a name or GUID
+with
+.Nm zpool Cm import Fl N ,
+if it is there: for example a separate boot pool which has dropped out of the
+cache file.
+A pool that can't be imported is a warning, and the boot goes on.
+May be given more than once.
+The pools keep the default
+.Sy cachefile ,
+so the next update of the cache file writes them back to it.
+.
+.It Sy rd.zfs.import.required= Ns Ar pool Ns Oo , Ns Ar pool Oc Ns …
+Like
+.Sy rd.zfs.import= ,
+but each
+.Ar pool
+is waited for, up to
+.Sy rd.timeout=
+seconds
+.Pq 30 if unset or 0 ,
+and if it can't be imported, the boot goes to the emergency shell before the
+boot dataset is mounted.
 .El
+.Pp
+.Sy rd.zfs.import=
+and
+.Sy rd.zfs.import.required=
+can be kept in the initrd by adding them to
+.Sy kernel_cmdline
+in a
+.Xr dracut.conf 5
+drop-in.
+They correspond to
+.Sy ZFS_INITRD_POOL_IMPORT
+and
+.Sy ZFS_INITRD_POOL_IMPORT_REQUIRED
+in
+.Pa /etc/default/zfs
+for initramfs-tools, which dracut doesn't read.
 .
 .Sh FILES
 .Bl -tag -width 0
@@ -221,6 +266,15 @@ doesn't exist,
 If it still doesn't, it's waited for for up to
 .Sy 10 Ns s .
 .El
+.
+.It Pa zfs-import-extra.service Pq Nm systemd No service
+After the cache file or scan import, imports the pools named by
+.Sy rd.zfs.import=
+and
+.Sy rd.zfs.import.required= ;
+starts
+.Pa emergency.target
+if a required pool can't be imported.
 .
 .It Pa zfs-env-bootfs.service Pq Nm systemd No service
 After pool import, sets

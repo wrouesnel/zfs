@@ -1,0 +1,21 @@
+[Unit]
+Description=Import the pools named by rd.zfs.import and rd.zfs.import.required
+DefaultDependencies=no
+After=zfs-import-cache.service
+After=zfs-import-scan.service
+Before=zfs-env-bootfs.service
+Before=zfs-import.target
+ConditionPathIsDirectory=/sys/module/zfs
+OnFailure=emergency.target
+OnFailureJobMode=replace-irreversibly
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/bin/sh -c '. /lib/dracut-zfs-lib.sh; zfs_import_extra_pools'
+
+[Install]
+WantedBy=zfs-import.target

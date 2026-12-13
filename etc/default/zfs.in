@@ -65,14 +65,15 @@ ZPOOL_IMPORT_ALL_VISIBLE='no'
 # mounted.  A pool that isn't there is skipped with a warning and the boot
 # goes on.  The pools don't need to be in the cache file: they are
 # imported with the default cache file and so are written back to it the
-# next time it is updated.  This is a space separated list.
+# next time it is updated.  This is a space separated list.  With dracut,
+# use rd.zfs.import= instead, see dracut.zfs(7).
 #ZFS_INITRD_POOL_IMPORT="bpool"
 
 # Pools the boot needs (initramfs-tools only).  Like ZFS_INITRD_POOL_IMPORT,
 # but each pool is waited for, up to rootdelay= seconds from the kernel
 # command line (30 by default), and if it can't be imported the boot stops
 # at the emergency shell, as for the root pool.
-# This is a space separated list.
+# This is a space separated list.  With dracut, use rd.zfs.import.required=.
 #ZFS_INITRD_POOL_IMPORT_REQUIRED="bpool"
 
 # Additional important (operating system) file systems to mount beside

@@ -48,3 +48,13 @@ For complete documentation, see `dracut.zfs(7)`.
 
 6. `zfs_force`, `zfs.force`, `zfsforce`: add `-f` to all `zpool import` invocations.
    May be useful. Use with caution.
+
+7. `rd.zfs.import=pool[,pool...]`: after the pools in `/etc/zfs/zpool.cache` (or found by scanning) are imported, also import these pools with `zpool import -N`, if they are there, e.g. a separate boot pool that has dropped out of the cache file.
+   A pool that isn't there is a warning, and the boot goes on.
+   May be given more than once.
+   The pools are imported with the default cache file, so the next update of the cache file writes them back to it.
+
+8. `rd.zfs.import.required=pool[,pool...]`: like `rd.zfs.import=`, but each pool is waited for, up to `rd.timeout=` seconds (30 if unset or 0), and if it can't be imported, the boot goes to the emergency shell before the root file system is mounted.
+
+   To keep these in the initrd rather than on the kernel command line, add them to `kernel_cmdline` in a `dracut.conf.d` file, e.g. `kernel_cmdline+=" rd.zfs.import=bpool "`, and regenerate the initrd.
+   These are the dracut equivalents of `ZFS_INITRD_POOL_IMPORT` and `ZFS_INITRD_POOL_IMPORT_REQUIRED` in `/etc/default/zfs` for initramfs-tools; dracut doesn't read that file.
