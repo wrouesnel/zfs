@@ -50,6 +50,26 @@ additional configuration necessary.  For example, if the root filesystem is
 `rpool/ROOT/rootfs`, `rpool/root/rootfs/var`, `rpool/root/rootfs/usr`, etc.
 will be mounted (if they exist).
 
+### Other pools
+
+Only the root pool is imported unless `/etc/default/zfs` names other pools.
+They are imported after the root pool, with `zpool import -N` (nothing on
+them is mounted, except as below), in the same way as the root pool:
+
+* `ZFS_INITRD_POOL_IMPORT`: pools to import if they are there, such as a
+  separate boot pool.  A pool that isn't there is skipped with a warning.
+* `ZFS_INITRD_POOL_IMPORT_REQUIRED`: pools the boot needs.  Each one is
+  waited for, up to `rootdelay=` seconds from the kernel command line (30
+  by default); if it still can't be imported, the boot stops at the
+  emergency shell.
+* `ZFS_INITRD_ADDITIONAL_DATASETS`: datasets to mount after the root
+  filesystem and the filesystems below it, in this order.  Their pools are
+  required, as above.
+
+Each is a space separated list.  The pools don't need to be in
+`/etc/zfs/zpool.cache`: they are imported with the default cache file, so
+the next update of the cache file writes them back to it.
+
 ### Snapshots
 
 The `<dataset>` can be a snapshot.  In this case, the snapshot will be cloned

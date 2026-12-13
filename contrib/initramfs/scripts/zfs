@@ -198,10 +198,12 @@ get_pools()
 	echo "${_available_pools}"
 }
 
-# Import given pool $1
+# Import given pool $1.  If it can't be imported, drop to the emergency
+# shell, or with $2 = 'warn', print a warning and return 1.
 import_pool()
 {
 	_import_pool="${1}"
+	_import_mode="${2}"
 
 	# Verify that the pool isn't already imported
 	# Make as sure as we can to not require '-f' to import.
@@ -261,6 +263,14 @@ import_pool()
 		then
 			[ "${quiet}" != "y" ] && zfs_log_failure_msg "${ZFS_ERROR}"
 
+			if [ "${_import_mode}" = "warn" ]
+			then
+				echo "Warning: pool '${_import_pool}' was not" \
+				    "imported, continuing without it."
+				echo "Message: ${ZFS_STDERR}"
+				return 1
+			fi
+
 			disable_plymouth
 			echo ""
 			echo "Command: ${ZFS_CMD} '${_import_pool}'"
@@ -277,6 +287,74 @@ import_pool()
 
 	POOL_IMPORTED=1
 	return 0
+}
+
+# Is pool $1 (a name or guid) imported, or can it be imported?
+pool_available()
+{
+	_pool_available="${1}"
+
+	{
+		"${ZPOOL}" get -H -o value name,guid 2>/dev/null
+		find_pools "${ZPOOL}" import | tr ';' '\n'
+		[ -f "${ZPOOL_CACHE}" ] && \
+		    find_pools "${ZPOOL}" import -c "${ZPOOL_CACHE}" | tr ';' '\n'
+	} | grep -Fxq "${_pool_available}"
+}
+
+# Import the pools, besides the root pool, that /etc/default/zfs names:
+# those in ZFS_INITRD_POOL_IMPORT if they are there, and those in
+# ZFS_INITRD_POOL_IMPORT_REQUIRED and the pools of the datasets in
+# ZFS_INITRD_ADDITIONAL_DATASETS, which are waited for up to ROOTDELAY
+# seconds (rootdelay= on the kernel command line, 30 by default) before
+# the boot stops at the emergency shell.  Nothing on them is mounted here.
+# They are imported with the default cache file, so they are written back
+# to it, even if they had dropped out of it.
+import_extra_pools()
+{
+	for _pool in ${ZFS_INITRD_POOL_IMPORT}
+	do
+		import_pool "${_pool}" warn
+	done
+
+	_required="${ZFS_INITRD_POOL_IMPORT_REQUIRED}"
+	for _fs in ${ZFS_INITRD_ADDITIONAL_DATASETS}
+	do
+		_required="${_required} ${_fs%%/*}"
+	done
+
+	_delay="${ROOTDELAY:-30}"
+	for _pool in ${_required}
+	do
+		if ! pool_available "${_pool}"
+		then
+			[ "${quiet}" != "y" ] && zfs_log_begin_msg \
+			    "Waiting up to ${_delay} seconds for pool '${_pool}'"
+			_end="$(($(/bin/date -u +%s) + _delay))"
+			_missing=1
+			while [ "${_missing}" -ne 0 ] && \
+			    [ "$(/bin/date -u +%s)" -lt "${_end}" ]
+			do
+				sleep 1
+				pool_available "${_pool}" && _missing=0
+			done
+			[ "${quiet}" != "y" ] && zfs_log_end_msg "${_missing}"
+
+			if [ "${_missing}" -ne 0 ]
+			then
+				_from="ZFS_INITRD_POOL_IMPORT_REQUIRED"
+				case " ${ZFS_INITRD_POOL_IMPORT_REQUIRED} " in
+				*" ${_pool} "*) ;;
+				*) _from="ZFS_INITRD_ADDITIONAL_DATASETS" ;;
+				esac
+				echo "Required pool '${_pool}' (${_from})" \
+				    "not found after ${_delay} seconds."
+			fi
+		fi
+
+		# Drops to the emergency shell if it can't be imported.
+		import_pool "${_pool}"
+	done
 }
 
 # Load ZFS modules
@@ -971,6 +1049,10 @@ mountroot()
 		ZFS_RPOOL="${pool}"
 	fi
 
+	# ----------------------------------------------------------------
+	# I M P O R T   O T H E R   P O O L S
+
+	import_extra_pools
 
 	# ----------------------------------------------------------------
 	# P R E P A R E   R O O T   F I L E S Y S T E M
@@ -1036,8 +1118,10 @@ mountroot()
 	# filesystem, *and* that are part of the operating system.
 	# I.e., /home isn't part of the OS, it will be mounted automatically
 	# later in the boot process.
-	# A dataset may be on another pool than the root pool: import its
-	# pool first (import_pool() returns at once if it is imported).
+	# A dataset may be on another pool than the root pool: its pool was
+	# imported by import_extra_pools() (import_pool() returns at once for
+	# an imported pool; this only matters if it was exported at the
+	# emergency shell).
 	for fs in ${ZFS_INITRD_ADDITIONAL_DATASETS}
 	do
 		import_pool "${fs%%/*}"
