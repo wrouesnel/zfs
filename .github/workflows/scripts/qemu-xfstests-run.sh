@@ -66,12 +66,17 @@ export SCRATCH_ZPOOL_NAME=scratchpool
 export SCRATCH_DEV_POOL="${DEV}2 ${DEV}3 ${DEV}4"
 EOF
 
-# Apply the ZFS exclude list only for group runs; when a caller names tests
+# Apply the exclude list only for group runs; when a caller names tests
 # explicitly they want exactly those (e.g. debugging an excluded failure).
+# The list in the ZFS tree (classified, with links) takes precedence over
+# the one in the xfstests fork.
+EXCLUDE_LIST="$HOME/zfs/.github/workflows/scripts/xfstests-exclude.txt"
+[ -f "$EXCLUDE_LIST" ] || EXCLUDE_LIST="exclude.zfs.txt"
 EXCLUDE=""
 case "$OPTS" in
-  *-g*) EXCLUDE="-E exclude.zfs.txt" ;;
+  *-g*) EXCLUDE="-E $EXCLUDE_LIST" ;;
 esac
+echo "exclude list: $EXCLUDE_LIST"
 
 sudo dmesg -c > /var/tmp/dmesg-prerun.txt || true
 

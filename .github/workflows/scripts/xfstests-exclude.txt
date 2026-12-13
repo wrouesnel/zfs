@@ -1,0 +1,109 @@
+# xfstests exclude list for zfs-qemu-xfstests.yml (passed to ./check -E for
+# group runs). It lives in the ZFS tree so that a fix can drop its test from
+# here in the same change, and so the list is reviewed with the code.
+#
+# Classification, from runs of master 47e36ce1d5 with xfstests 4044d2d6b1e5
+# (Ubuntu 24.04, 6.8.0-142; pool and dataset options as in
+# qemu-xfstests-run.sh, recordsize=64K):
+#   harness  the ZFS port of xfstests can't run the test as written
+#   design   ZFS behaves differently on purpose; the test assumes otherwise
+#   bug      a ZFS bug, linked to its issue or PR
+#   slow     passes, but too slow for this job's time limit
+#
+# A test that is listed but passes, or fails for a different reason, should
+# be re-classified. Run one by naming it: xfstests_options "generic/NNN".
+
+# harness: dm-error / dm-linear / dmhugedisk stacks under the scratch pool.
+# The port has no ZFS helper for them yet ("failed to create dm linear
+# device", or dmerror helpers undefined in src/dmerror).
+generic/250
+generic/252
+generic/265
+generic/266
+generic/267
+generic/268
+generic/271
+generic/272
+generic/276
+generic/278
+generic/279
+generic/281
+generic/282
+generic/283
+generic/329
+generic/331
+generic/338
+generic/441
+generic/475
+generic/484
+generic/620
+generic/648
+generic/753
+
+# harness: tests that mount $SCRATCH_DEV directly, or mkfs a device of their
+# own (a pool is mounted by dataset name, and the scratch pool name is taken).
+generic/361
+generic/409
+generic/410
+generic/411
+generic/589
+
+# harness: no FIEMAP on ZFS; filefrag's "FIBMAP/FIEMAP unsupported" lands
+# in the output.
+generic/516
+
+# harness: generic/645 fails the same way on ext4 and tmpfs on this kernel;
+# it needs kernel commit dacfd001eaf2.
+generic/645
+
+# design: fallocate(2) does not preallocate on ZFS (copy on write); writes
+# into the "preallocated" range of a nearly full pool can still fail.
+generic/103
+generic/274
+
+# design: freed space returns asynchronously and pool overhead leaves little
+# slack in a small pool; these expect ext4/xfs-style accounting.
+generic/275
+generic/387
+generic/511
+
+# design: no unwritten extents, st_blocks after truncate, cgroup writeback,
+# dedupe of a partial block (ZFS shares whole blocks).
+generic/517
+generic/563
+generic/701
+
+# design (probably): syncfs(2) commits the intent log but doesn't sync the
+# txg, and space freed by rm shows in statfs once its txg syncs. generic/015
+# saw no free space right after rm + syncfs in 2 of 7 runs; generic/747
+# found its directory empty while statfs still said 95% used.
+generic/015
+generic/747
+
+# design: generic/173 expects SIGBUS from an mmap store into a full file
+# system. ZFS accepts the store (allocation happens at writeback).
+generic/173
+
+# bug: fallocate(2) doesn't check RLIMIT_FSIZE.
+generic/228
+
+# bug: a setfacl that fails with ENOSPC leaves the new mode on the cached
+# inode (https://github.com/openzfs/zfs/pull/19959).
+generic/449
+
+# pending: set-id bit and file capability handling, see the xfstests
+# fork's notes.
+generic/093
+generic/193
+generic/355
+generic/375
+generic/513
+generic/673
+generic/675
+generic/683
+generic/684
+generic/685
+generic/688
+
+# slow: did not finish in 20 minutes on a loaded runner.
+generic/551
