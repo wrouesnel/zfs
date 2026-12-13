@@ -269,6 +269,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/cli_root/zpool_upgrade/zpool_upgrade.kshlib \
 	functional/cli_root/zpool_wait/zpool_wait.kshlib \
 	functional/cli_root/zhack/library.kshlib \
+	functional/cli_root/zhack/zhack_scrub.kshlib \
 	functional/cli_user/misc/misc.cfg \
 	functional/cli_user/zfs_list/zfs_list.cfg \
 	functional/cli_user/zfs_list/zfs_list.kshlib \
@@ -1172,6 +1173,10 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/cli_root/zhack/zhack_mos_scan_reclaim.ksh \
 	functional/cli_root/zhack/zhack_metaslab_leak.ksh \
 	functional/cli_root/zhack/zhack_scrub_001_pos.ksh \
+	functional/cli_root/zhack/zhack_scrub_002_pos.ksh \
+	functional/cli_root/zhack/zhack_scrub_003_pos.ksh \
+	functional/cli_root/zhack/zhack_scrub_004_neg.ksh \
+	functional/cli_root/zhack/zhack_scrub_005_pos.ksh \
 	functional/cli_root/zpool_add/add_nested_replacing_spare.ksh \
 	functional/cli_root/zpool_add/add-o_ashift.ksh \
 	functional/cli_root/zpool_add/add_prop_ashift.ksh \
