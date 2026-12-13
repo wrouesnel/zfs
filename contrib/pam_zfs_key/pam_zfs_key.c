@@ -1111,7 +1111,43 @@ open_session_callback(pam_handle_t *pamh, zfs_key_config_t *config,
 	if (mounted)
 		return (0);
 
-	return (decrypt_mount(pamh, config, dataset, passphrase, B_FALSE));
+	if (decrypt_mount(pamh, config, dataset, passphrase, B_FALSE) == 0)
+		return (0);
+
+	/*
+	 * Another session of the same user may be mounting the home at
+	 * the same time, so that our zfs_mount() failed (mount(2) returns
+	 * EBUSY while the other mount is still being set up).  That is a
+	 * success, but only for the right password: if the key is loaded,
+	 * check the password the way pam_sm_authenticate() does, then
+	 * give the other session's mount a moment to appear.
+	 */
+	if (is_key_loaded(pamh, dataset) != 1 ||
+	    decrypt_mount(pamh, config, dataset, passphrase, B_TRUE) != 0)
+		return (-1);
+	ds = zfs_open(g_zfs, dataset, ZFS_TYPE_FILESYSTEM);
+	if (ds == NULL) {
+		pam_syslog(pamh, LOG_ERR, "dataset %s not found", dataset);
+		return (-1);
+	}
+	for (int tries = 0; tries < 20; tries++) {
+		if ((mounted = zfs_is_mounted(ds, NULL)))
+			break;
+		(void) usleep(50 * 1000);
+	}
+	int ret = 0;
+	if (mounted && config->mount_recursively) {
+		mount_umount_dataset_data_t mdata;
+		mdata.pamh = pamh;
+		mdata.target = config;
+		ret = zfs_iter_filesystems_v2(ds, 0, mount_dataset, &mdata);
+	}
+	zfs_close(ds);
+	if (!mounted || ret != 0)
+		return (-1);
+	pam_syslog(pamh, LOG_INFO, "%s was mounted by another session",
+	    dataset);
+	return (0);
 }
 
 /* Callback for session open - count the datasets not yet mounted */
