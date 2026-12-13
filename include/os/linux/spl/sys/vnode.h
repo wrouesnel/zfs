@@ -109,4 +109,9 @@ typedef struct vattr {
 	uint32_t	va_blksize;	/* block size */
 	struct dentry	*va_dentry;	/* dentry to wire */
 } vattr_t;
+
+struct cred;
+extern int spl_vfs_rename(const char *from, const char *to, struct cred *cr);
+extern int spl_vfs_unlink(const char *path, struct cred *cr);
+
 #endif /* SPL_VNODE_H */

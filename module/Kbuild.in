@@ -102,6 +102,7 @@ SPL_OBJS := \
 	spl-trace.o \
 	spl-tsd.o \
 	spl-vmem.o \
+	spl-vnode.o \
 	spl-xdr.o \
 	spl-zlib.o \
 	spl-zone.o
