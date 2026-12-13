@@ -43,3 +43,25 @@ function rmconfig {
 function references {
     log_must [ "$(<"${runstatedir}/$(id -u ${username})")" = "$1" ]
 }
+
+# pam_try OP USER INPUT: run pamtester OP for USER, with INPUT (lines
+# separated by newlines) on the PAM conversation, or nothing at all when
+# INPUT is "<none>", as for an ssh key login.  Returns pamtester's status.
+function pam_try
+{
+    typeset op="$1" user="$2" input="$3"
+    if [ "$input" = "<none>" ]; then
+        pamtester ${pamservice} "$user" $op < /dev/null
+    else
+        printf '%s\n' "$input" | pamtester ${pamservice} "$user" $op
+    fi
+}
+
+# pam_state DATASET USER: "<keystatus> <mounted> <session counter>".
+function pam_state
+{
+    typeset counter="${runstatedir}/$(id -u "$2")"
+    typeset refs=none
+    [ -f "$counter" ] && refs="$(<"$counter")"
+    echo "$(get_prop keystatus "$1") $(get_prop mounted "$1") $refs"
+}
