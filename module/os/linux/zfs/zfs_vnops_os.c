@@ -4027,14 +4027,20 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	err = dmu_tx_assign(tx, DMU_TX_WAIT);
 	if (err != 0) {
 		dmu_tx_abort(tx);
+
+		/*
+		 * Don't return error for an async writeback; we've re-dirtied
+		 * the page so it will be tried again some other time. Record
+		 * the error on the mapping, so that the next fsync() of the
+		 * file reports it: a sync that raced with this writeback may
+		 * not see the page dirty again.
+		 */
+		if (!for_sync)
+			mapping_set_error(page_mapping(pp), -err);
 		zfs_page_writeback_done(pp, err);
 		zfs_rangelock_exit(lr);
 		zfs_exit(zfsvfs, FTAG);
 
-		/*
-		 * Don't return error for an async writeback; we've re-dirtied
-		 * the page so it will be tried again some other time.
-		 */
 		return (for_sync ? err : 0);
 	}
 
