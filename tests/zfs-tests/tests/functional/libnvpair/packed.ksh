@@ -29,12 +29,29 @@
 # STRATEGY:
 #       Run all test cases and check against reference outputs, byte
 #       for byte (-x): the packed XDR stream is on-disk format.
+#       The references are kept in refs.tar.gz (one file instead of one
+#       per case in the dist list); regenerate them with
+#       nvlist_packed -a -R -r refs and re-create the archive.
 #
 
 verify_runnable "both"
 
 log_assert "Ensure nvlist pack/unpack work"
 
-log_must nvlist_packed -a -x -r ${STF_SUITE}/tests/functional/libnvpair/refs
+typeset refdir=$TEST_BASE_DIR/nvlist_packed
+
+function cleanup
+{
+	rm -f $refdir/refs/*.ref
+	[[ -d $refdir/refs ]] && rmdir $refdir/refs
+	[[ -d $refdir ]] && rmdir $refdir
+}
+
+log_onexit cleanup
+
+log_must mkdir -p $refdir
+log_must tar -C $refdir -xzf \
+    $STF_SUITE/tests/functional/libnvpair/refs.tar.gz
+log_must nvlist_packed -a -x -r $refdir/refs
 
 log_pass "Packed nvlists round trip and compare to references"
