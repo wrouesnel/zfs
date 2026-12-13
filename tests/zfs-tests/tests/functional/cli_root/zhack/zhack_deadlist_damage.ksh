@@ -53,7 +53,23 @@
 #	   txg, which holds blocks born after @s1, and destroy d@s1: the
 #	   lost entry keeps its key rather than merging into the previous
 #	   one.  Check that across an export and import, then destroy d.
-#	7. Once the frees are done, check that the pool counts leaked space,
+#	7. e: take @s1 and @s2 in consecutive txgs, then @s3, and damage
+#	   e@s3's entry at @s1's txg.  Destroy e@s3: e's deadlist has no
+#	   key between @s1's txg and its new prev_snap_txg (@s2's) for the
+#	   lost entry, so its space is leaked at once, and no key is taken
+#	   that the next snapshot adds.  Snapshot e, check that the leaked
+#	   space grew by at least the lost entry's blocks, and destroy e.
+#	8. f: damage the head's entry and keep the freed object number in
+#	   it, as damage would.  Free a block into the deadlist (the first
+#	   tx that loads it): the entry must then name object 0, also after
+#	   an export and import, so that the freed number can't name
+#	   another dataset's bpobj once it is reused.  Destroy f.
+#	9. g: with snapshots @s1, @s2 and @s3, damage the head's entry at
+#	   @s1's txg, and destroy g@s2: the head's entry at @s2's txg,
+#	   which is readable, keeps its key and its bpobj rather than
+#	   having its blocks leaked with the lost entry before it.  Check
+#	   that across an export and import, then destroy g.
+#	10. Once the frees are done, check that the pool counts leaked space,
 #	   that zdb -bcc finds exactly that much leaked and nothing else
 #	   wrong, that the feature is in the state it was created with, and
 #	   that the pool is healthy and exports and imports.
@@ -99,6 +115,26 @@ function zdb_entry # dataset mintxg
 	zdb -U $CACHE -dddd $1 | awk -v t=$2 '
 	    /Deadlist:/ { d = 1 }
 	    d && $1 == "mintxg" && $2 == t { print $NF; exit }'
+}
+
+#
+# Print the object number that deadlist object $1's ZAP names for entry $2.
+#
+function zdb_zap_value # dlobj mintxg
+{
+	typeset key=$(printf "%x" $2)
+	zdb -U $CACHE -dddd $POOL $1 | \
+	    awk -v k=$key '$1 == k && $2 == "=" { print $3; exit }'
+}
+
+#
+# Print the keys of dataset $1's deadlist, as zdb shows them.
+#
+function zdb_keys # dataset
+{
+	zdb -U $CACHE -dddd $1 | awk '
+	    /Deadlist:/ { d = 1 }
+	    d && $1 == "mintxg" { print $2 }'
 }
 
 #
@@ -180,6 +216,57 @@ function run_case # enabled|disabled
 	log_must rm /$POOL/d/file2
 	log_must sync_pool $POOL
 	typeset d_s1=$(get_prop createtxg $POOL/d@s1)
+
+	# e: @s1 and @s2 in consecutive txgs.  @s2's own txg has blocks
+	# (file2), which die before @s3, so that e@s3's entry at @s1's txg
+	# has a bpobj of its own.
+	log_must zfs create $POOL/e
+	log_must dd if=/dev/urandom of=/$POOL/e/file1 bs=128k count=8
+	log_must sync_pool $POOL
+	typeset e_s1 e_s2 i
+	for i in 1 2 3 4 5; do
+		log_must zfs snapshot $POOL/e@s1
+		log_must dd if=/dev/urandom of=/$POOL/e/file2 bs=128k count=8
+		log_must zfs snapshot $POOL/e@s2
+		e_s1=$(get_prop createtxg $POOL/e@s1)
+		e_s2=$(get_prop createtxg $POOL/e@s2)
+		((e_s2 == e_s1 + 1)) && break
+		log_note "e@s1 at txg $e_s1, e@s2 at txg $e_s2, retrying"
+		log_must zfs destroy $POOL/e@s2
+		log_must zfs destroy $POOL/e@s1
+		log_must rm /$POOL/e/file2
+		log_must sync_pool $POOL
+	done
+	((e_s2 == e_s1 + 1)) || \
+	    log_fail "e@s1 and e@s2 not in consecutive txgs ($e_s1, $e_s2)"
+	log_must rm /$POOL/e/file2
+	log_must sync_pool $POOL
+	log_must zfs snapshot $POOL/e@s3
+
+	# f: like a, damaged in place below.
+	log_must zfs create $POOL/f
+	log_must dd if=/dev/urandom of=/$POOL/f/file1 bs=128k count=8
+	log_must dd if=/dev/urandom of=/$POOL/f/file2 bs=128k count=8
+	log_must sync_pool $POOL
+	log_must zfs snapshot $POOL/f@s1
+	log_must rm /$POOL/f/file1
+	log_must sync_pool $POOL
+
+	# g: the head's entries at @s1's and @s2's txgs both hold blocks.
+	log_must zfs create $POOL/g
+	log_must dd if=/dev/urandom of=/$POOL/g/file1 bs=128k count=8
+	log_must sync_pool $POOL
+	log_must zfs snapshot $POOL/g@s1
+	log_must dd if=/dev/urandom of=/$POOL/g/file2 bs=128k count=8
+	log_must sync_pool $POOL
+	log_must zfs snapshot $POOL/g@s2
+	log_must dd if=/dev/urandom of=/$POOL/g/file3 bs=128k count=8
+	log_must sync_pool $POOL
+	log_must zfs snapshot $POOL/g@s3
+	log_must rm /$POOL/g/file2 /$POOL/g/file3
+	log_must sync_pool $POOL
+	typeset g_s1=$(get_prop createtxg $POOL/g@s1)
+	typeset g_s2=$(get_prop createtxg $POOL/g@s2)
 	check_feature $feature
 
 	log_must zpool export $POOL
@@ -201,6 +288,22 @@ function run_case # enabled|disabled
 	out=$(zhack -d $DIR deadlist damage -t $d_s1 -o $lost $POOL/d)
 	(($? == 0)) || log_fail "zhack deadlist damage -t $d_s1 $POOL/d failed"
 	log_note "d: $out"
+	out=$(zhack -d $DIR deadlist damage -t $e_s1 -o $lost $POOL/e@s3)
+	(($? == 0)) || log_fail "zhack deadlist damage -t $e_s1 $POOL/e@s3 failed"
+	log_note "e@s3: $out"
+	# f keeps the freed number, which the pool may allocate again.
+	out=$(zhack -d $DIR deadlist damage $POOL/f)
+	(($? == 0)) || log_fail "zhack deadlist damage $POOL/f failed"
+	log_note "f: $out"
+	set -A w $out
+	[[ ${w[0]} == freed && ${w[1]} == bpobj ]] || \
+	    log_fail "unexpected zhack output: $out"
+	obj[f]=${w[2]}
+	dl[f]=${w[5]}
+	mintxg[f]=${w[7]}
+	out=$(zhack -d $DIR deadlist damage -t $g_s1 -o $lost $POOL/g)
+	(($? == 0)) || log_fail "zhack deadlist damage -t $g_s1 $POOL/g failed"
+	log_note "g: $out"
 	log_must zpool import -o cachefile=$CACHE -d $DIR $POOL
 
 	# a: the head's deadlist is cloned for a new snapshot.
@@ -292,6 +395,73 @@ function run_case # enabled|disabled
 	log_must zfs destroy -r $POOL/d
 	log_must sync_pool $POOL
 	log_mustnot datasetexists $POOL/d
+
+	# e: e@s3's lost entry has no key below e's new prev_snap_txg
+	# (@s2's), since the head has one at @s1's: its space is leaked.
+	log_must zpool wait -t free $POOL
+	log_must sync_pool $POOL
+	typeset leaked0=$(get_pool_prop leaked $POOL)
+	log_must zfs destroy $POOL/e@s3
+	log_must sync_pool $POOL
+	typeset k
+	for k in $(zdb_keys $POOL/e); do
+		((k < e_s2)) || log_fail \
+		    "zdb: e's deadlist has key $k, not below e@s2's txg $e_s2"
+	done
+	# The snapshot adds the key at @s2's txg.
+	log_must zfs snapshot $POOL/e@s4
+	log_must sync_pool $POOL
+	typeset leaked1=$(get_pool_prop leaked $POOL)
+	log_note "leaked before destroying e@s3: $leaked0, after: $leaked1"
+	((leaked1 - leaked0 >= 1048576)) || log_fail \
+	    "e@s3's lost blocks weren't leaked ($leaked0 -> $leaked1)"
+	n=$(zdb_missing $POOL/e@s4)
+	((n == 0)) || log_fail "zdb: e@s4's deadlist has $n lost entries"
+	log_must zfs destroy -r $POOL/e
+	log_must sync_pool $POOL
+	log_mustnot datasetexists $POOL/e
+
+	# f: the first tx that loads the deadlist writes the loss.
+	log_must rm /$POOL/f/file2
+	log_must sync_pool $POOL
+	check_report ${dl[f]} ${mintxg[f]} ${obj[f]}
+	v=$(zdb_zap_value ${dl[f]} ${mintxg[f]})
+	[[ $v == 0 ]] || log_fail "zdb: f's lost entry ${mintxg[f]} names" \
+	    "object '$v', not 0 (it was bpobj ${obj[f]})"
+	log_must zpool export $POOL
+	log_must zpool import -o cachefile=$CACHE -d $DIR $POOL
+	v=$(zdb_zap_value ${dl[f]} ${mintxg[f]})
+	[[ $v == 0 ]] || log_fail "zdb after import: f's lost entry" \
+	    "${mintxg[f]} names object '$v', not 0"
+	entry=$(zdb_entry $POOL/f ${mintxg[f]})
+	[[ $entry == missing ]] || log_fail \
+	    "zdb: f's entry ${mintxg[f]} is '$entry', expected missing"
+	log_must zfs destroy -r $POOL/f
+	log_must sync_pool $POOL
+	log_mustnot datasetexists $POOL/f
+
+	# g: g@s2's key is collapsed in the head's deadlist, into the lost
+	# entry at g@s1's; the readable entry keeps its key and bpobj.
+	entry=$(zdb_entry $POOL/g $g_s2)
+	[[ $entry == +([0-9]) ]] || \
+	    log_fail "zdb: g's entry $g_s2 is '$entry', expected a bpobj"
+	typeset g_obj=$entry
+	log_must zfs destroy $POOL/g@s2
+	log_must sync_pool $POOL
+	entry=$(zdb_entry $POOL/g $g_s2)
+	[[ $entry == $g_obj ]] || log_fail \
+	    "zdb: g's entry $g_s2 is '$entry', expected bpobj $g_obj"
+	log_must zpool export $POOL
+	log_must zpool import -o cachefile=$CACHE -d $DIR $POOL
+	entry=$(zdb_entry $POOL/g $g_s2)
+	[[ $entry == $g_obj ]] || log_fail "zdb after import: g's entry" \
+	    "$g_s2 is '$entry', expected bpobj $g_obj"
+	entry=$(zdb_entry $POOL/g $g_s1)
+	[[ $entry == missing ]] || \
+	    log_fail "zdb: g's entry $g_s1 is '$entry', expected missing"
+	log_must zfs destroy -r $POOL/g
+	log_must sync_pool $POOL
+	log_mustnot datasetexists $POOL/g
 
 	# The lost entries' space can't be freed: it is counted as leaked.
 	log_must zpool wait -t free $POOL
