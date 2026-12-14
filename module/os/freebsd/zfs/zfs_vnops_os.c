@@ -7004,7 +7004,7 @@ zfs_vptocnp(struct vop_vptocnp_args *ap)
 
 #if __FreeBSD_version >= 1400032
 static int
-zfs_deallocate(struct vop_deallocate_args *ap)
+zfs_deallocate_locked(struct vop_deallocate_args *ap)
 {
 	znode_t *zp = VTOZ(ap->a_vp);
 	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
@@ -7058,6 +7058,37 @@ zfs_deallocate(struct vop_deallocate_args *ap)
 	}
 
 	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
+/*
+ * Freeing a range drops its pages from the vnode's VM object, under the
+ * range lock, and waits for any page that is busy.  A putpages holding a
+ * page busy waits for the range lock (zfs_putpages()), so the two can
+ * deadlock.  VOP_PUTPAGES always runs with the vnode locked, so, as for
+ * truncation (VOP_SETATTR) and other filesystems' VOP_DEALLOCATE, hold the
+ * vnode lock exclusively while freeing: with MNTK_SHARED_WRITES,
+ * vn_deallocate() locks it shared.
+ */
+static int
+zfs_deallocate(struct vop_deallocate_args *ap)
+{
+	vnode_t *vp = ap->a_vp;
+	int lkstate = VOP_ISLOCKED(vp);
+	int error;
+
+	if (lkstate != LK_EXCLUSIVE) {
+		vn_lock(vp, LK_UPGRADE | LK_RETRY);
+		if (VN_IS_DOOMED(vp)) {
+			vn_lock(vp, LK_DOWNGRADE | LK_RETRY);
+			return (SET_ERROR(EBADF));
+		}
+	}
+
+	error = zfs_deallocate_locked(ap);
+
+	if (lkstate != LK_EXCLUSIVE)
+		vn_lock(vp, LK_DOWNGRADE | LK_RETRY);
 	return (error);
 }
 #endif
