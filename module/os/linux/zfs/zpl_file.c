@@ -237,13 +237,16 @@ zpl_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 	error = -zfs_fsync(zp, datasync, cr);
 
 	/*
-	 * The pages the pre-pass wrote end writeback once zil_commit() has
-	 * written them. A page still under writeback was taken by an async
-	 * writeback after the wait above, and before the pre-pass reached it.
-	 * Wait for it to be logged, and commit again.
+	 * An async writeback may have taken a page after the wait above, and
+	 * before the pre-pass reached it. zil_commit() can't have committed
+	 * that page if it was logged after zil_commit() gathered its itxs,
+	 * and by now its writeback may have ended, so nothing here shows
+	 * whether that happened. Wait for writeback in the range again (the
+	 * pre-pass's own pages ended theirs when the commit above wrote
+	 * them), so that each such page is logged, and commit again. With
+	 * no new itxs, the second commit writes nothing.
 	 */
-	if (error == 0 && wait_wb &&
-	    mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK)) {
+	if (error == 0 && wait_wb) {
 		(void) filemap_fdatawait_range(mapping, start, end);
 		error = -zfs_fsync(zp, datasync, cr);
 	}
