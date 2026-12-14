@@ -1,6 +1,8 @@
 name: zfs-qemu-xfstests
 
 on:
+  push:
+    branches: [carry-18845-run]
   workflow_dispatch:
     inputs:
       os:
@@ -30,7 +32,7 @@ concurrency:
 
 jobs:
   xfstests:
-    name: xfstests-${{ inputs.os }}
+    name: xfstests-${{ inputs.os || 'ubuntu24' }}
     runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v6
@@ -44,28 +46,28 @@ jobs:
     - name: Start build machine
       timeout-minutes: 10
       run: |
-        .github/workflows/scripts/qemu-2-start.sh ${{ inputs.os }}
+        .github/workflows/scripts/qemu-2-start.sh ${{ inputs.os || 'ubuntu24' }}
         # force single vm for now
         sed -i 's/^VMs=.*/VMs="1"/' /var/tmp/env.txt
 
     - name: Install dependencies
       timeout-minutes: 60
-      run: .github/workflows/scripts/qemu-3-deps.sh --poweroff ${{ inputs.os }}
+      run: .github/workflows/scripts/qemu-3-deps.sh --poweroff ${{ inputs.os || 'ubuntu24' }}
 
     # NOTE: no --poweroff here, unlike zfs-qemu.yml — we keep vm0 up so the
     # bake step can install xfstests before the image is snapshotted.
     - name: Build modules
       timeout-minutes: 30
-      run: .github/workflows/scripts/qemu-4-build.sh --enable-debug ${{ inputs.os }}
+      run: .github/workflows/scripts/qemu-4-build.sh --enable-debug ${{ inputs.os || 'ubuntu24' }}
 
     - name: Bake xfstests into image
       timeout-minutes: 30
       run: |
         ssh zfs@vm0 "XFSTESTS_REPO='$XFSTESTS_REPO' XFSTESTS_REF='$XFSTESTS_REF'" \
-          '$HOME/zfs/.github/workflows/scripts/qemu-xfstests-bake-vm.sh' ${{ inputs.os }}
+          '$HOME/zfs/.github/workflows/scripts/qemu-xfstests-bake-vm.sh' ${{ inputs.os || 'ubuntu24' }}
       env:
-        XFSTESTS_REPO: ${{ inputs.xfstests_repo }}
-        XFSTESTS_REF: ${{ inputs.xfstests_ref }}
+        XFSTESTS_REPO: ${{ inputs.xfstests_repo || 'https://github.com/implr/xfstests' }}
+        XFSTESTS_REF: ${{ inputs.xfstests_ref || '4044d2d6b1e591a3157259ea51cd1891c7ebe4bd' }}
 
     - name: Setup testing machines
       timeout-minutes: 5
@@ -75,7 +77,7 @@ jobs:
       timeout-minutes: 270
       run: .github/workflows/scripts/qemu-xfstests-run.sh
       env:
-        XFSTESTS_OPTIONS: ${{ inputs.xfstests_options }}
+        XFSTESTS_OPTIONS: ${{ inputs.xfstests_options || '-g auto' }}
 
     - name: Prepare artifacts
       if: always()
@@ -86,7 +88,7 @@ jobs:
       id: artifact-upload
       if: always()
       with:
-        name: xfstests-${{ inputs.os }}
-        path: /tmp/xfstests-${{ inputs.os }}.tar.bz2
+        name: xfstests-${{ inputs.os || 'ubuntu24' }}
+        path: /tmp/xfstests-${{ inputs.os || 'ubuntu24' }}.tar.bz2
         archive: false
         if-no-files-found: ignore
