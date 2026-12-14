@@ -1529,6 +1529,13 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 				 */
 				ASSERT3U(dbp->db_size, ==, zp->z_blksz);
 				lr->lr_blkptr = dr->dt.dl.dr_overridden_by;
+				/*
+				 * Have the lwb flush the vdevs that hold the
+				 * block, as dmu_sync() does for the other
+				 * indirect writes; nothing else flushes them
+				 * before the commit returns.
+				 */
+				zil_lwb_add_block(lwb, &lr->lr_blkptr);
 				zfs_get_done(zgd, 0);
 				return (0);
 			}
