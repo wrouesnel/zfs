@@ -3987,9 +3987,31 @@ vdev_checkpoint_sm_object(vdev_t *vd, uint64_t *sm_obj)
 	return (error);
 }
 
+/*
+ * Close a leaf that can no longer be used, unless it has requested a delayed
+ * close.  See vdev_set_state().
+ */
+static void
+vdev_close_if_dead(vdev_t *vd)
+{
+	if (!vd->vdev_delayed_close && vdev_is_dead(vd) &&
+	    vd->vdev_ops->vdev_op_leaf)
+		vd->vdev_ops->vdev_op_close(vd);
+}
+
+static void
+vdev_close_dead_leaves(vdev_t *vd)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_close_dead_leaves(vd->vdev_child[c]);
+
+	vdev_close_if_dead(vd);
+}
+
 int
 vdev_load(vdev_t *vd)
 {
+	spa_t *spa = vd->vdev_spa;
 	int children = vd->vdev_children;
 	int error = 0;
 	taskq_t *tq = NULL;
@@ -4002,6 +4024,7 @@ vdev_load(vdev_t *vd)
 	if (vd->vdev_ops == &vdev_root_ops && vd->vdev_children > 0) {
 		tq = taskq_create("vdev_load", children, minclsyspri,
 		    children, children, TASKQ_PREPOPULATE);
+		spa->spa_vdev_load_parallel = B_TRUE;
 	}
 
 	/*
@@ -4021,6 +4044,9 @@ vdev_load(vdev_t *vd)
 	if (tq != NULL) {
 		taskq_wait(tq);
 		taskq_destroy(tq);
+		spa->spa_vdev_load_parallel = B_FALSE;
+		/* Close the leaves whose close vdev_set_state() deferred. */
+		vdev_close_dead_leaves(vd);
 	}
 
 	for (int c = 0; c < vd->vdev_children; c++) {
@@ -5883,11 +5909,12 @@ vdev_set_state(vdev_t *vd, boolean_t isopen, vdev_state_t state, vdev_aux_t aux)
 	 * We don't call vdev_close() itself, because that implies some extra
 	 * checks (offline, etc) that we don't want here.  This is limited to
 	 * leaf devices, because otherwise closing the device will affect other
-	 * children.
+	 * children.  While the top-level vdevs are loading in parallel, the
+	 * close is left to vdev_load(), since another thread may have I/O to
+	 * this device in flight.
 	 */
-	if (!vd->vdev_delayed_close && vdev_is_dead(vd) &&
-	    vd->vdev_ops->vdev_op_leaf)
-		vd->vdev_ops->vdev_op_close(vd);
+	if (!spa->spa_vdev_load_parallel)
+		vdev_close_if_dead(vd);
 
 	if (vd->vdev_removed &&
 	    state == VDEV_STATE_CANT_OPEN &&
