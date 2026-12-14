@@ -15,11 +15,13 @@
  * asynchronous writeback of a page in their range has not logged the page.
  * Based on the reproducer by @shreeve in openzfs/zfs#20195.
  *
- * usage: mmap_fsync_inflight FILE prep
+ * usage: mmap_fsync_inflight FILE prep [BYTES]
  *        mmap_fsync_inflight FILE run fdatasync|fsync|msync [wait]
+ *        mmap_fsync_inflight FILE late fdatasync|fsync|msync
  *        mmap_fsync_inflight FILE check C
  *
- * prep writes page 0 of FILE with 'A' and fsyncs it.
+ * prep writes the first BYTES (default one page) of FILE with 'A' and
+ * fsyncs it.
  *
  * run stores 'B' over page 0 through a MAP_SHARED mapping.  A filler thread
  * writes FILE.fill with write(2) until one write has been blocked for
@@ -37,6 +39,21 @@
  * Prints "SYNC_RET <ret> errno <errno>" and GAP or NO_GAP.  Exits 1 if the
  * sync call returned 0 while page 0 was still under writeback, 3 if it
  * returned an error, 2 on a setup error and 0 otherwise.
+ *
+ * late is for a writeback that starts after the sync call has begun.  It
+ * stores 'B' over page 0 and over page N, the first page of the second
+ * record ($FSGAP_REC bytes, default 128K), runs $FSGAP_ARM, and starts the
+ * filler as run does.  The caller sets the tunables so that each tx is
+ * delayed by the most, one after another (dmu_tx_delay()), once a little
+ * data is dirty.  It starts an async writeback of page N, whose tx waits
+ * for its turn, and once page N is under writeback the sync call runs.
+ * $FSGAP_LATE_MS (default 20) ms later, while the sync call is still
+ * waiting for page N, an async writeback of page 0 starts.  Its tx gets
+ * its turn after page N's, so page 0 is logged after page N's writeback
+ * has ended and the sync call has moved on.  When the sync call returns,
+ * $FSGAP_HOOK runs.  Prints "SYNC_RET <ret> errno <errno>".  Exits 2 if
+ * page 0's writeback did not start while page N was still under writeback
+ * (a setup miss), 3 if the sync call returned an error and 0 otherwise.
  *
  * check exits 0 if page 0 of FILE is all C, 1 if not.
  */
@@ -147,36 +164,28 @@ filler(void *arg)
 static void *
 pusher(void *arg)
 {
-	(void) arg;
-	printf("%9.3f ms  pusher: sync_file_range(page 0, WRITE)\n", ms());
+	off_t off = (off_t)(uintptr_t)arg;
+
+	printf("%9.3f ms  pusher: sync_file_range(page %lld, WRITE)\n", ms(),
+	    (long long)(off / PG));
 	fflush(stdout);
-	if (sync_file_range(fd, 0, PG, SYNC_FILE_RANGE_WRITE) != 0)
+	if (sync_file_range(fd, off, PG, SYNC_FILE_RANGE_WRITE) != 0)
 		perror("sync_file_range");
-	printf("%9.3f ms  pusher: sync_file_range returned\n", ms());
+	printf("%9.3f ms  pusher: sync_file_range(page %lld) returned\n",
+	    ms(), (long long)(off / PG));
 	fflush(stdout);
 	return (NULL);
 }
 
+/* Dirty data until a write(2) waits in dmu_tx_assign(). */
 static int
-do_sync(const char *sync)
-{
-	if (strcmp(sync, "fsync") == 0)
-		return (fsync(fd));
-	if (strcmp(sync, "msync") == 0)
-		return (msync(map, PG, MS_SYNC));
-	return (fdatasync(fd));
-}
-
-static int
-run(const char *file, const char *sync, int dowait)
+start_filler(const char *file)
 {
 	char fill[4096];
-	pthread_t ft, pt;
+	pthread_t ft;
 	uint64_t block_ms = 50;
-	uint64_t f, limit, s, t, w;
-	const char *hook;
+	uint64_t limit, w;
 	char *e;
-	int r, r1, err, gap;
 
 	if ((e = getenv("FSGAP_BLOCK_MS")) != NULL)
 		block_ms = strtoull(e, NULL, 10);
@@ -188,20 +197,6 @@ run(const char *file, const char *sync, int dowait)
 		perror("open fill");
 		return (2);
 	}
-	map = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-	if (map == MAP_FAILED) {
-		perror("mmap");
-		return (2);
-	}
-	memset(map, 'B', PG);
-	if ((f = pflags(map)) == NOFLAGS) {
-		fprintf(stderr, "cannot read page flags\n");
-		return (2);
-	}
-	printf("%9.3f ms  stored 'B' over page 0 (dirty=%d writeback=%d)\n",
-	    ms(), dirty(f), wb(f));
-
-	/* Dirty data until a write(2) waits in dmu_tx_assign(). */
 	pthread_create(&ft, NULL, filler, NULL);
 	limit = now() + 120ULL * 1000000000ULL;
 	for (;;) {
@@ -216,9 +211,173 @@ run(const char *file, const char *sync, int dowait)
 	}
 	printf("%9.3f ms  filler: a write(2) has been blocked %llu ms\n",
 	    ms(), (unsigned long long)block_ms);
+	return (0);
+}
+
+static size_t map_len = PG;
+
+static int
+do_sync(const char *sync)
+{
+	if (strcmp(sync, "fsync") == 0)
+		return (fsync(fd));
+	if (strcmp(sync, "msync") == 0)
+		return (msync(map, map_len, MS_SYNC));
+	return (fdatasync(fd));
+}
+
+/*
+ * Wait up to secs seconds for the page at addr to be clean and under
+ * writeback.
+ */
+static int
+wait_taken(char *addr, int secs)
+{
+	uint64_t f, limit = now() + (uint64_t)secs * 1000000000ULL;
+
+	for (;;) {
+		f = pflags(addr);
+		if (wb(f) && !dirty(f))
+			return (1);
+		if (now() > limit)
+			return (0);
+	}
+}
+
+static off_t late_rec = 128 * 1024;
+static uint64_t late_ms = 20;
+static volatile int late_ok;
+
+/*
+ * Start an async writeback of page 0 while the sync call waits for page N,
+ * and check that page 0 is taken while page N is still under writeback.
+ */
+static void *
+late(void *arg)
+{
+	(void) arg;
+	pthread_t pt;
+	uint64_t fn;
+
+	usleep(late_ms * 1000);
+	pthread_create(&pt, NULL, pusher, (void *)(uintptr_t)0);
+	if (!wait_taken(map, 20)) {
+		printf("%9.3f ms  page 0 never went under write-back\n", ms());
+		fflush(stdout);
+		return (NULL);
+	}
+	fn = pflags(map + late_rec);
+	late_ok = wb(fn);
+	printf("%9.3f ms  page 0 clean and under write-back; page %lld "
+	    "writeback=%d\n", ms(), (long long)(late_rec / PG), wb(fn));
+	fflush(stdout);
+	return (NULL);
+}
+
+static int
+run_late(const char *file, const char *sync)
+{
+	pthread_t pt, lt;
+	uint64_t f, s, t;
+	const char *hook;
+	char *e;
+	int r, err;
+
+	if ((e = getenv("FSGAP_REC")) != NULL)
+		late_rec = strtoull(e, NULL, 10);
+	if ((e = getenv("FSGAP_LATE_MS")) != NULL)
+		late_ms = strtoull(e, NULL, 10);
+	map_len = late_rec + PG;
+	map = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		perror("mmap");
+		return (2);
+	}
+	memset(map + late_rec, 'B', PG);
+	memset(map, 'B', PG);
+	if (pflags(map) == NOFLAGS) {
+		fprintf(stderr, "cannot read page flags\n");
+		return (2);
+	}
+	printf("%9.3f ms  stored 'B' over pages 0 and %lld\n", ms(),
+	    (long long)(late_rec / PG));
+	if ((hook = getenv("FSGAP_ARM")) != NULL && system(hook) != 0) {
+		fprintf(stderr, "arm hook failed\n");
+		return (2);
+	}
+	fflush(stdout);
+	if (start_filler(file) != 0)
+		return (2);
+
+	pthread_create(&pt, NULL, pusher, (void *)(uintptr_t)late_rec);
+	if (!wait_taken(map + late_rec, 20)) {
+		printf("page %lld never went under write-back\n",
+		    (long long)(late_rec / PG));
+		return (2);
+	}
+	f = pflags(map);
+	printf("%9.3f ms  page %lld clean and under write-back; page 0 "
+	    "dirty=%d writeback=%d\n", ms(), (long long)(late_rec / PG),
+	    dirty(f), wb(f));
+	if (!dirty(f) || wb(f)) {
+		printf("page 0 is not plain dirty\n");
+		return (2);
+	}
+	pthread_create(&lt, NULL, late, NULL);
+	printf("%9.3f ms  %s()\n", ms(), sync);
+	fflush(stdout);
+
+	s = now();
+	r = do_sync(sync);
+	err = (r == -1) ? errno : 0;
+	t = now();
+	f = pflags(map);
+	printf("%9.3f ms  %s returned %d (errno %d %s) after %.3f ms; "
+	    "page 0 dirty=%d writeback=%d\n", ms(), sync, r, err,
+	    err ? strerror(err) : "", (t - s) / 1e6, dirty(f), wb(f));
+	printf("SYNC_RET %d errno %d\n", r, err);
+	fflush(stdout);
+
+	if ((hook = getenv("FSGAP_HOOK")) != NULL && system(hook) != 0)
+		fprintf(stderr, "hook failed\n");
+	printf("%9.3f ms  after the hook\n", ms());
+	pthread_join(lt, NULL);
+	if (!late_ok) {
+		printf("page 0's write-back did not start while page %lld was "
+		    "under write-back\n", (long long)(late_rec / PG));
+		fflush(stdout);
+		return (2);
+	}
+	fflush(stdout);
+	return (r != 0 ? 3 : 0);
+}
+
+static int
+run(const char *file, const char *sync, int dowait)
+{
+	pthread_t pt;
+	uint64_t f, limit, s, t;
+	const char *hook;
+	int r, r1, err, gap;
+
+	map = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (map == MAP_FAILED) {
+		perror("mmap");
+		return (2);
+	}
+	memset(map, 'B', PG);
+	if ((f = pflags(map)) == NOFLAGS) {
+		fprintf(stderr, "cannot read page flags\n");
+		return (2);
+	}
+	printf("%9.3f ms  stored 'B' over page 0 (dirty=%d writeback=%d)\n",
+	    ms(), dirty(f), wb(f));
+
+	if (start_filler(file) != 0)
+		return (2);
 
 	/* Start an async writeback of page 0 and catch it in progress. */
-	pthread_create(&pt, NULL, pusher, NULL);
+	pthread_create(&pt, NULL, pusher, (void *)(uintptr_t)0);
 	limit = now() + 20ULL * 1000000000ULL;
 	for (;;) {
 		f = pflags(map);
@@ -281,10 +440,11 @@ main(int argc, char **argv)
 	char buf[PG];
 	char c;
 	int i, nc;
+	size_t len, n;
 
 	if (argc < 3) {
 		fprintf(stderr, "usage: mmap_fsync_inflight FILE "
-		    "prep|run SYNC [wait]|check C\n");
+		    "prep [BYTES]|run SYNC [wait]|late SYNC|check C\n");
 		return (2);
 	}
 	t0 = now();
@@ -294,8 +454,15 @@ main(int argc, char **argv)
 	}
 
 	if (strcmp(argv[2], "prep") == 0) {
+		len = argc > 3 ? strtoull(argv[3], NULL, 10) : PG;
 		memset(buf, 'A', PG);
-		if (pwrite(fd, buf, PG, 0) != PG || fsync(fd) != 0) {
+		for (n = 0; n < len; n += PG) {
+			if (pwrite(fd, buf, PG, n) != PG) {
+				perror("prep");
+				return (2);
+			}
+		}
+		if (fsync(fd) != 0) {
 			perror("prep");
 			return (2);
 		}
@@ -317,6 +484,11 @@ main(int argc, char **argv)
 		int rc = run(argv[1], argv[3],
 		    argc > 4 && strcmp(argv[4], "wait") == 0);
 		/* Threads may still be in the kernel: don't wait for them. */
+		fflush(stdout);
+		_exit(rc);
+	}
+	if (strcmp(argv[2], "late") == 0 && argc > 3) {
+		int rc = run_late(argv[1], argv[3]);
 		fflush(stdout);
 		_exit(rc);
 	}
