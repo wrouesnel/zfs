@@ -1979,6 +1979,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/mmap/mmap_sync_001_pos.ksh \
 	functional/mmap/mmap_write_001_pos.ksh \
 	functional/mmap/mmap_ftruncate.ksh \
+	functional/mmap/mmap_punch_fdatasync.ksh \
 	functional/mmap/mmap_read_truncate.ksh \
 	functional/mmap/mmap_cached_rollback.ksh \
 	functional/mmap/mmap_cached_receive.ksh \
