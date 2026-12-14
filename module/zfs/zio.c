@@ -4550,7 +4550,17 @@ piggyback:
 		return (zio);
 	}
 
-	if (is_ganged) {
+	/*
+	 * DVAs added to an entry get the entry's birth (see ddt_phys_extend()),
+	 * and metaslab_free() decides by that birth alone whether freed space
+	 * goes to the checkpoint.  So if the entry was born at or before the
+	 * checkpoint txg (0 if there is none), freeing it would put space
+	 * allocated after the checkpoint in the checkpoint's space map.  Write
+	 * a plain block instead, as for a ganged entry.  This needs no
+	 * allocation, so it is decided here rather than at READY.
+	 */
+	if (is_ganged || (have_dvas > 0 &&
+	    ddt_phys_birth(ddp, v) <= spa_checkpoint_txg(spa))) {
 		if (dde_io != NULL)
 			mutex_exit(&dde_io->dde_io_lock);
 		ddt_exit(ddt);
