@@ -645,8 +645,11 @@ extern void	zil_destroy_sync(zilog_t *zilog, dmu_tx_t *tx);
 extern itx_t	*zil_itx_create(uint64_t txtype, size_t lrsize);
 extern void	zil_itx_destroy(itx_t *itx, int err);
 extern void	zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx);
+extern void	zil_itx_assign_obj(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx,
+    const uint32_t *sync_cnt);
 
 extern void	zil_async_to_sync(zilog_t *zilog, uint64_t oid);
+extern void	zil_sync_open(zilog_t *zilog, uint64_t oid, uint32_t *sync_cnt);
 extern void	zil_remove_async(zilog_t *zilog, uint64_t oid);
 
 extern int	zil_commit_flags(zilog_t *zilog, uint64_t oid,
