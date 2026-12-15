@@ -654,7 +654,6 @@ zfs_log_write(zilog_t *zilog, dmu_tx_t *tx, int txtype,
 		BP_ZERO(&lr->lr_blkptr);
 
 		itx->itx_private = ZTOZSB(zp);
-		itx->itx_sync = (zp->z_sync_cnt != 0);
 		itx->itx_gen = gen;
 
 		if (resid == len) {
@@ -662,7 +661,7 @@ zfs_log_write(zilog_t *zilog, dmu_tx_t *tx, int txtype,
 			itx->itx_callback_data = callback_data;
 		}
 
-		zil_itx_assign(zilog, itx, tx);
+		zil_itx_assign_obj(zilog, itx, tx, &zp->z_sync_cnt);
 
 		off += len;
 		resid -= len;
@@ -691,8 +690,7 @@ zfs_log_truncate(zilog_t *zilog, dmu_tx_t *tx, int txtype,
 	lr->lr_offset = off;
 	lr->lr_length = len;
 
-	itx->itx_sync = (zp->z_sync_cnt != 0);
-	zil_itx_assign(zilog, itx, tx);
+	zil_itx_assign_obj(zilog, itx, tx, &zp->z_sync_cnt);
 }
 
 /*
@@ -753,8 +751,7 @@ zfs_log_setattr(zilog_t *zilog, dmu_tx_t *tx, int txtype,
 	if (fuidp)
 		(void) zfs_log_fuid_domains(fuidp, start);
 
-	itx->itx_sync = (zp->z_sync_cnt != 0);
-	zil_itx_assign(zilog, itx, tx);
+	zil_itx_assign_obj(zilog, itx, tx, &zp->z_sync_cnt);
 }
 
 /*
@@ -785,8 +782,7 @@ zfs_log_setsaxattr(zilog_t *zilog, dmu_tx_t *tx, int txtype,
 		lr->lr_size = 0;
 	}
 
-	itx->itx_sync = (zp->z_sync_cnt != 0);
-	zil_itx_assign(zilog, itx, tx);
+	zil_itx_assign_obj(zilog, itx, tx, &zp->z_sync_cnt);
 }
 
 /*
@@ -851,8 +847,7 @@ zfs_log_acl(zilog_t *zilog, dmu_tx_t *tx, znode_t *zp,
 		}
 	}
 
-	itx->itx_sync = (zp->z_sync_cnt != 0);
-	zil_itx_assign(zilog, itx, tx);
+	zil_itx_assign_obj(zilog, itx, tx, &zp->z_sync_cnt);
 }
 
 /*
@@ -889,9 +884,7 @@ zfs_log_clone_range(zilog_t *zilog, dmu_tx_t *tx, int txtype, znode_t *zp,
 		lr->lr_nbps = partnbps;
 		memcpy(lr->lr_bps, bps, sizeof (bps[0]) * partnbps);
 
-		itx->itx_sync = (zp->z_sync_cnt != 0);
-
-		zil_itx_assign(zilog, itx, tx);
+		zil_itx_assign_obj(zilog, itx, tx, &zp->z_sync_cnt);
 
 		bps += partnbps;
 		ASSERT3U(nbps, >=, partnbps);

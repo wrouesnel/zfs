@@ -138,9 +138,10 @@ static int zil_nocacheflush = 0;
 static uint64_t zil_slog_bulk = 64 * 1024 * 1024;
 
 /*
- * Test only: the next zil_itx_assign() and the next zil_async_to_sync()
- * sleep this many milliseconds before they look at the itxgs.  Each one
- * resets itself to zero when it fires.
+ * Test only: the next zil_itx_assign() sleeps this many milliseconds
+ * before it looks at the itxgs, and the next move of async itxs to the
+ * sync list (zil_async_to_sync(), or zil_sync_open() with its locks held)
+ * sleeps before the move.  Each one resets itself to zero when it fires.
  */
 static uint_t zil_itx_assign_delay_ms = 0;
 static uint_t zil_async_to_sync_delay_ms = 0;
@@ -2819,8 +2820,9 @@ zil_remove_async(zilog_t *zilog, uint64_t oid)
 	list_destroy(&clean_list);
 }
 
-void
-zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
+static void
+zil_itx_assign_impl(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx,
+    const uint32_t *sync_cnt)
 {
 	uint64_t txg;
 	itxg_t *itxg;
@@ -2865,6 +2867,15 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 		    sizeof (itx_async_node_t),
 		    offsetof(itx_async_node_t, ia_node));
 	}
+	/*
+	 * Read the object's synchronous open count under the itxg lock,
+	 * which zil_sync_open() holds while it raises the count from zero
+	 * and moves the object's async itxs to the sync list.  This itx
+	 * then either goes on the async list before that move, and is
+	 * moved with the others, or goes on the sync list after it.
+	 */
+	if (sync_cnt != NULL)
+		itx->itx_sync = (*sync_cnt != 0);
 	if (itx->itx_sync) {
 		list_insert_tail(&itxs->i_sync_list, itx);
 	} else {
@@ -2903,6 +2914,24 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 	/* Release the old itxs now we've dropped the lock */
 	if (clean != NULL)
 		zil_itxg_clean(clean);
+}
+
+void
+zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
+{
+	zil_itx_assign_impl(zilog, itx, tx, NULL);
+}
+
+/*
+ * Assign an itx of a file whose itxs are sync while it has a synchronous
+ * open.  sync_cnt points to its count of those opens, which
+ * zil_sync_open() raises.
+ */
+void
+zil_itx_assign_obj(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx,
+    const uint32_t *sync_cnt)
+{
+	zil_itx_assign_impl(zilog, itx, tx, sync_cnt);
 }
 
 /*
@@ -3087,15 +3116,46 @@ zil_get_commit_list(zilog_t *zilog)
 }
 
 /*
+ * Move one itxg's async itxs for an object, or for every object if foid
+ * is zero, to the tail of its sync list.  The caller holds itxg_lock.
+ * We add to the end rather than the beginning to ensure the create has
+ * happened.
+ */
+static void
+zil_itxg_async_to_sync(itxg_t *itxg, uint64_t foid)
+{
+	itx_async_node_t *ian, ian_search;
+	avl_tree_t *t = &itxg->itxg_itxs->i_async_tree;
+	avl_index_t where;
+
+	ASSERT(MUTEX_HELD(&itxg->itxg_lock));
+
+	if (foid != 0) {
+		ian_search.ia_foid = foid;
+		ian = avl_find(t, &ian_search, &where);
+		if (ian != NULL) {
+			list_move_tail(&itxg->itxg_itxs->i_sync_list,
+			    &ian->ia_list);
+		}
+	} else {
+		void *cookie = NULL;
+
+		while ((ian = avl_destroy_nodes(t, &cookie)) != NULL) {
+			list_move_tail(&itxg->itxg_itxs->i_sync_list,
+			    &ian->ia_list);
+			list_destroy(&ian->ia_list);
+			kmem_free(ian, sizeof (itx_async_node_t));
+		}
+	}
+}
+
+/*
  * Move the async itxs for a specified object to commit into sync lists.
  */
 void
 zil_async_to_sync(zilog_t *zilog, uint64_t foid)
 {
 	uint64_t otxg, txg;
-	itx_async_node_t *ian, ian_search;
-	avl_tree_t *t;
-	avl_index_t where;
 
 	zil_test_delay(&zil_async_to_sync_delay_ms);
 
@@ -3117,32 +3177,47 @@ zil_async_to_sync(zilog_t *zilog, uint64_t foid)
 			continue;
 		}
 
-		/*
-		 * If a foid is specified then find that node and append its
-		 * list. Otherwise walk the tree appending all the lists
-		 * to the sync list. We add to the end rather than the
-		 * beginning to ensure the create has happened.
-		 */
-		t = &itxg->itxg_itxs->i_async_tree;
-		if (foid != 0) {
-			ian_search.ia_foid = foid;
-			ian = avl_find(t, &ian_search, &where);
-			if (ian != NULL) {
-				list_move_tail(&itxg->itxg_itxs->i_sync_list,
-				    &ian->ia_list);
-			}
-		} else {
-			void *cookie = NULL;
-
-			while ((ian = avl_destroy_nodes(t, &cookie)) != NULL) {
-				list_move_tail(&itxg->itxg_itxs->i_sync_list,
-				    &ian->ia_list);
-				list_destroy(&ian->ia_list);
-				kmem_free(ian, sizeof (itx_async_node_t));
-			}
-		}
+		zil_itxg_async_to_sync(itxg, foid);
 		mutex_exit(&itxg->itxg_lock);
 	}
+}
+
+/*
+ * Count a synchronous open of an object.  The first one moves the
+ * object's pending async itxs to the sync list, as its later itxs are
+ * sync and must follow them.  Every itxg lock is held across the count's
+ * change from zero and the move: zil_itx_assign_obj() reads the count
+ * under its itxg's lock, so no itx of the object can be classified by
+ * one side of the change and assigned on the other.  A later open only
+ * raises a nonzero count, which changes no itx's classification.
+ */
+void
+zil_sync_open(zilog_t *zilog, uint64_t foid, uint32_t *sync_cnt)
+{
+	/* Another synchronous open is counted: no change of state. */
+	uint32_t cnt = *sync_cnt;
+	while (cnt != 0) {
+		uint32_t old = atomic_cas_32(sync_cnt, cnt, cnt + 1);
+		if (old == cnt)
+			return;
+		cnt = old;
+	}
+
+	for (int i = 0; i < TXG_SIZE; i++)
+		mutex_enter_nested(&zilog->zl_itxg[i].itxg_lock, i);
+
+	if (atomic_inc_32_nv(sync_cnt) == 1) {
+		zil_test_delay(&zil_async_to_sync_delay_ms);
+		for (int i = 0; i < TXG_SIZE; i++) {
+			itxg_t *itxg = &zilog->zl_itxg[i];
+
+			if (itxg->itxg_itxs != NULL)
+				zil_itxg_async_to_sync(itxg, foid);
+		}
+	}
+
+	for (int i = TXG_SIZE - 1; i >= 0; i--)
+		mutex_exit(&zilog->zl_itxg[i].itxg_lock);
 }
 
 /*
@@ -5296,6 +5371,8 @@ EXPORT_SYMBOL(zil_destroy_sync);
 EXPORT_SYMBOL(zil_itx_create);
 EXPORT_SYMBOL(zil_itx_destroy);
 EXPORT_SYMBOL(zil_itx_assign);
+EXPORT_SYMBOL(zil_itx_assign_obj);
+EXPORT_SYMBOL(zil_sync_open);
 EXPORT_SYMBOL(zil_commit);
 EXPORT_SYMBOL(zil_claim);
 EXPORT_SYMBOL(zil_check_log_chain);

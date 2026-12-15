@@ -510,8 +510,7 @@ zpl_xattr_set_dir(struct inode *ip, const char *name, const void *value,
 	 * itxs.  Log the truncate and the write as sync, as zfs_open()
 	 * does for an O_SYNC open.
 	 */
-	if (atomic_inc_32_nv(&xzp->z_sync_cnt) == 1)
-		zil_async_to_sync(ZTOZSB(xzp)->z_log, xzp->z_id);
+	zil_sync_open(ZTOZSB(xzp)->z_log, xzp->z_id, &xzp->z_sync_cnt);
 
 	error = -zfs_freesp(xzp, 0, 0, xattr_mode, TRUE);
 	if (error == 0)
