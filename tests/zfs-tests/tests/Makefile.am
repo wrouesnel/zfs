@@ -609,6 +609,7 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/block_cloning/block_cloning_resilver_free.ksh \
 	functional/block_cloning/block_cloning_avail_during_sync.ksh \
 	functional/block_cloning/block_cloning_free_while_syncing.ksh \
+	functional/block_cloning/block_cloning_clone_free_paths.ksh \
 	functional/bootfs/bootfs_001_pos.ksh \
 	functional/bootfs/bootfs_002_neg.ksh \
 	functional/bootfs/bootfs_003_pos.ksh \
