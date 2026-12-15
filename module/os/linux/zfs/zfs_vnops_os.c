@@ -208,8 +208,7 @@ zfs_open(struct inode *ip, int mode, int flag, cred_t *cr)
 	 * Skip it for snapshot, as it won't have any transactions.
 	 */
 	if (!zfsvfs->z_issnap && (flag & O_SYNC)) {
-		if (atomic_inc_32_nv(&zp->z_sync_cnt) == 1)
-			zil_async_to_sync(zfsvfs->z_log, zp->z_id);
+		zil_sync_open(zfsvfs->z_log, zp->z_id, &zp->z_sync_cnt);
 	}
 
 	zfs_exit(zfsvfs, FTAG);
