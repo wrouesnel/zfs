@@ -1103,6 +1103,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_rollback/zfs_rollback_003_neg.ksh \
 	functional/cli_root/zfs_rollback/zfs_rollback_004_neg.ksh \
 	functional/cli_root/zfs_rollback/zfs_rollback_held_unlinked.ksh \
+	functional/cli_root/zfs_rollback/zfs_rollback_suspended_fsync.ksh \
 	functional/cli_root/zfs_rollback/zfs_rollback_suspended_lookup.ksh \
 	functional/cli_root/zfs_send/cleanup.ksh \
 	functional/cli_root/zfs_send/setup.ksh \
