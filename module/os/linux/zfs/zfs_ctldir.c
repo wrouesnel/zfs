@@ -1138,15 +1138,27 @@ static void
 zfsctl_snapshot_sb_atime_cb(struct super_block *sb, void *sbap)
 {
 	zfsvfs_t *zfsvfs = sb->s_fs_info;
-	if (zfsvfs == NULL)
+
+	/*
+	 * Only a snapshot can match, so skip everything else before touching
+	 * z_os.  iterate_supers_type() holds s_umount, not the teardown lock,
+	 * and a filesystem suspended for an online rollback or receive has
+	 * its z_os freed before zfs_resume_fs() installs the new one.
+	 */
+	if (zfsvfs == NULL || !zfsvfs->z_issnap)
 		return;
 
+	/*
+	 * Hold the teardown lock while reading z_os, as zfs_enter() would.
+	 * Not zfs_enter() itself: zfs_exit() would bump z_snap_atime.
+	 */
+	ZFS_TEARDOWN_ENTER_READ(zfsvfs, FTAG);
 	zfsctl_snapshot_sb_atime_cb_args_t *sba = sbap;
-	if (dmu_objset_spa(zfsvfs->z_os) != sba->sba_snapentry->se_spa ||
-	    dmu_objset_id(zfsvfs->z_os) != sba->sba_snapentry->se_objsetid)
-		return;
-
-	sba->sba_atime = atomic_load_64(&zfsvfs->z_snap_atime);
+	if (!zfsvfs->z_unmounted &&
+	    dmu_objset_spa(zfsvfs->z_os) == sba->sba_snapentry->se_spa &&
+	    dmu_objset_id(zfsvfs->z_os) == sba->sba_snapentry->se_objsetid)
+		sba->sba_atime = atomic_load_64(&zfsvfs->z_snap_atime);
+	ZFS_TEARDOWN_EXIT_READ(zfsvfs, FTAG);
 }
 
 static int
