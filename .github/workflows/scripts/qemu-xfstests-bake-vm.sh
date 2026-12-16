@@ -28,7 +28,7 @@ case "$OS" in
     # Build toolchain + xfstests build/runtime deps
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
       git build-essential autoconf automake libtool pkg-config gettext \
-      uuid-dev libattr1-dev libacl1-dev libaio-dev libgdbm-dev libssl-dev \
+      uuid-dev libattr1-dev libacl1-dev libaio-dev libgdbm-dev libgdbm-compat-dev libssl-dev \
       xfsprogs e2fsprogs attr acl quota gdisk parted
     # optional extras for a couple tests
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y fio dbench || true
@@ -44,11 +44,17 @@ echo "##[group]Create xfstests service users"
 # xfstests insists on these accounts. Digit-leading name
 # needs --badnames on modern shadow-utils.
 sudo groupadd -f fsgqa
+# fsgqa2 gets its own group: generic/597, 598, 656, 698 and 699 need a
+# group named fsgqa2.
+sudo groupadd -f fsgqa2
 for u in fsgqa fsgqa2 123456-fsgqa; do
+  g=fsgqa
+  [ "$u" = fsgqa2 ] && g=fsgqa2
   if ! id "$u" &>/dev/null; then
-    sudo useradd --badnames -g fsgqa -m "$u" 2>/dev/null \
-      || sudo useradd -g fsgqa -m "$u" 2>/dev/null || true
+    sudo useradd --badnames -g "$g" -m "$u" 2>/dev/null \
+      || sudo useradd -g "$g" -m "$u" 2>/dev/null || true
   fi
+  sudo usermod -g "$g" "$u" 2>/dev/null || true
 done
 
 # xfstests runs as root and drops to fsgqa via `su` (common/rc _user_do/_su).
