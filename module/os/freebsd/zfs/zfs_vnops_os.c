@@ -7120,11 +7120,20 @@ zfs_freebsd_copy_file_range(struct vop_copy_file_range_args *ap)
 
 	vn_start_write(outvp, &mp, V_WAIT);
 	if (__predict_true(mp == outvp->v_mount)) {
+		boolean_t enabled;
+
 		outzfsvfs = (zfsvfs_t *)mp->mnt_data;
-		if (!spa_feature_is_enabled(dmu_objset_spa(outzfsvfs->z_os),
-		    SPA_FEATURE_BLOCK_CLONING)) {
+		/*
+		 * A rollback or receive replaces z_os while the filesystem
+		 * is suspended, so only read it entered.
+		 */
+		if (zfs_enter(outzfsvfs, FTAG) != 0)
 			goto bad_write_fallback;
-		}
+		enabled = spa_feature_is_enabled(
+		    dmu_objset_spa(outzfsvfs->z_os), SPA_FEATURE_BLOCK_CLONING);
+		zfs_exit(outzfsvfs, FTAG);
+		if (!enabled)
+			goto bad_write_fallback;
 	}
 	if (invp == outvp) {
 		if (vn_lock(outvp, LK_EXCLUSIVE) != 0) {
