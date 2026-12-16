@@ -774,8 +774,14 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 static int
 zpl_writepage(struct page *pp, struct writeback_control *wbc)
 {
-	if (ITOZSB(pp->mapping->host)->z_os->os_sync == ZFS_SYNC_ALWAYS)
+	zfsvfs_t *zfsvfs = ITOZSB(pp->mapping->host);
+	int result;
+
+	if ((result = zpl_enter(zfsvfs, FTAG)) != 0)
+		return (result);
+	if (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 		wbc->sync_mode = WB_SYNC_ALL;
+	zpl_exit(zfsvfs, FTAG);
 
 	boolean_t for_sync = (wbc->sync_mode == WB_SYNC_ALL);
 
