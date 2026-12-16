@@ -38,6 +38,10 @@ CFLAGS+= -I${INCDIR}/os/freebsd
 CFLAGS+= -I${INCDIR}/os/freebsd/spl
 CFLAGS+= -I${INCDIR}/os/freebsd/zfs
 CFLAGS+= -I${SRCDIR}/zstd/include
+# zstd's user space sanitizer hooks don't exist in the kernel; turn them off
+# for KASAN/KMSAN builds, as the Linux kernel's copy of zstd does.
+CFLAGS+= -DZSTD_ADDRESS_SANITIZER=0 -DZSTD_MEMORY_SANITIZER=0
+CFLAGS+= -DZSTD_DATAFLOW_SANITIZER=0
 CFLAGS+= -include ${INCDIR}/sys/simd_config.h
 CFLAGS+= -include ${INCDIR}/os/freebsd/spl/sys/ccompile.h
 CFLAGS+= -I${.CURDIR}

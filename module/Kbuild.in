@@ -286,6 +286,14 @@ ZFS_ZSTD_FLAGS += -DZSTD_NO_INTRINSICS
 # Disable tracing for kernel builds
 ZFS_ZSTD_FLAGS += -DZSTD_TRACE=0
 
+# zstd enables its user space sanitizer hooks (__asan_poison_memory_region()
+# and friends) when it sees __SANITIZE_ADDRESS__ or __has_feature(), which
+# KASAN and KMSAN also set.  The kernel doesn't provide those functions; it
+# instruments the code itself.  Turn the hooks off, as the Linux kernel's own
+# copy of zstd does (zstd contrib/linux-kernel/Makefile).
+ZFS_ZSTD_FLAGS += -DZSTD_ADDRESS_SANITIZER=0 -DZSTD_MEMORY_SANITIZER=0
+ZFS_ZSTD_FLAGS += -DZSTD_DATAFLOW_SANITIZER=0
+
 ZSTD_OBJS := \
 	zfs_zstd.o \
 	zstd_sparc.o
