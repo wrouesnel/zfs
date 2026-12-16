@@ -5108,6 +5108,55 @@ static const zfs_ioc_key_t zfs_keys_rollback[] = {
 	{"target",	DATA_TYPE_STRING,	ZK_OPTIONAL},
 };
 
+/*
+ * State for "zinject -n rollback:suspended -A poison": while the rollback is
+ * held there, zfsvfs->z_os still points at the old objset, which has been
+ * freed, and only zfs_resume_fs() sets the new one.  The poison handler
+ * clears z_os for the length of the pause, so that code that reads it before
+ * it takes the teardown lock faults, rather than reading the freed objset.
+ */
+typedef struct zfs_rollback_point {
+	zfsvfs_t	*rp_zfsvfs;
+	objset_t	*rp_os;
+} zfs_rollback_point_t;
+
+static void
+zfs_rollback_point_poison(void *arg)
+{
+	zfs_rollback_point_t *rp = arg;
+
+	rp->rp_os = rp->rp_zfsvfs->z_os;
+	rp->rp_zfsvfs->z_os = NULL;
+}
+
+static void
+zfs_rollback_point_restore(void *arg)
+{
+	zfs_rollback_point_t *rp = arg;
+
+	rp->rp_zfsvfs->z_os = rp->rp_os;
+}
+
+/*
+ * Injection point rollback:suspended, in zfs_ioc_rollback() between
+ * dsl_dataset_rollback() and zfs_resume_fs().
+ */
+static void
+zfs_rollback_point(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
+{
+	zfs_rollback_point_t rp = { .rp_zfsvfs = zfsvfs };
+	zio_inject_point_t zp = {
+		.zp_name = "rollback:suspended",
+		.zp_poison = zfs_rollback_point_poison,
+		.zp_restore = zfs_rollback_point_restore,
+		.zp_poison_arg = &rp,
+	};
+	int error = 0;
+
+	(void) zio_handle_point_injection(dsl_dataset_get_spa(ds), &zp,
+	    &error);
+}
+
 static int
 zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 {
@@ -5139,6 +5188,17 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 
 			error = dsl_dataset_rollback(fsname, target, zfsvfs,
 			    outnvl);
+
+			/*
+			 * Injection point for tests, while the filesystem is
+			 * suspended and its old objset has been freed:
+			 * "zinject -n rollback:suspended" can delay or pause
+			 * the rollback here, and a poison handler also clears
+			 * z_os for the pause (zfs_rollback_point_poison()).
+			 * An error has no effect.
+			 */
+			if (zio_injection_enabled)
+				zfs_rollback_point(zfsvfs, ds);
 			resume_err = zfs_resume_fs(zfsvfs, ds);
 			error = error ? error : resume_err;
 		}
