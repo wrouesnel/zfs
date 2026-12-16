@@ -5139,6 +5139,19 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 
 			error = dsl_dataset_rollback(fsname, target, zfsvfs,
 			    outnvl);
+
+			/*
+			 * Injection point for tests, while the filesystem is
+			 * suspended and its old objset has been freed:
+			 * "zinject -n rollback:suspended" can delay or pause
+			 * the rollback here.  An error has no effect.
+			 */
+			if (zio_injection_enabled) {
+				int ierr = 0;
+				(void) zio_handle_func_injection(
+				    dsl_dataset_get_spa(ds),
+				    "rollback:suspended", &ierr);
+			}
 			resume_err = zfs_resume_fs(zfsvfs, ds);
 			error = error ? error : resume_err;
 		}
