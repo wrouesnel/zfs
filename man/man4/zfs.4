@@ -2792,6 +2792,18 @@ The default value of
 .Sy 100%
 will create a maximum of one thread per CPU.
 .
+.It Sy zil_async_to_sync_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+If nonzero, the next move of a file's asynchronous log records to the
+synchronous list (on its first synchronous open, an
+.Xr fsync 2 ,
+or a rename) sleeps this long first, and the value is reset to zero.
+This option is used by the test suite to trigger race conditions.
+.
+.It Sy zil_itx_assign_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
+If nonzero, the next log record to be assigned to the in-memory log sleeps
+this long first, and the value is reset to zero.
+This option is used by the test suite to trigger race conditions.
+.
 .It Sy zil_maxblocksize Ns = Ns Sy 131072 Ns B Po 128 KiB Pc Pq uint
 This sets the maximum block size used by the ZIL.
 On very fragmented pools, lowering this
