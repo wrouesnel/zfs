@@ -262,7 +262,8 @@ tests = ['simd_supported']
 tags = ['functional', 'simd']
 
 [tests/functional/slog:Linux]
-tests = ['slog_replay_fs_posixacl', 'slog_replay_fs_posixacl_order']
+tests = ['slog_replay_fs_posix_mode', 'slog_replay_fs_posixacl',
+    'slog_replay_fs_posixacl_order']
 tags = ['functional', 'slog']
 
 [tests/functional/snapdir:Linux]
