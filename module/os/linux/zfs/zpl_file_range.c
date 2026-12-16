@@ -60,6 +60,30 @@ zpl_remap_unlock_two(struct inode *src_i, struct inode *dst_i)
 }
 
 /*
+ * Return 0 if block cloning can be tried into ip's filesystem, or a negative
+ * errno.  A rollback or receive replaces z_os while the filesystem is
+ * suspended, so only read it entered.
+ */
+static int
+zpl_bclone_check(struct inode *ip)
+{
+	zfsvfs_t *zfsvfs = ITOZSB(ip);
+	int err;
+
+	if (!zfs_bclone_enabled)
+		return (-EOPNOTSUPP);
+
+	if ((err = zpl_enter(zfsvfs, FTAG)) != 0)
+		return (err);
+	if (!spa_feature_is_enabled(dmu_objset_spa(zfsvfs->z_os),
+	    SPA_FEATURE_BLOCK_CLONING))
+		err = -EOPNOTSUPP;
+	zpl_exit(zfsvfs, FTAG);
+
+	return (err);
+}
+
+/*
  * Clone part of a file via block cloning.
  *
  * Note that we are not required to update file offsets; the kernel will take
@@ -78,12 +102,8 @@ zpl_clone_file_range_impl(struct file *src_file, loff_t src_off,
 	fstrans_cookie_t cookie;
 	int err;
 
-	if (!zfs_bclone_enabled)
-		return (-EOPNOTSUPP);
-
-	if (!spa_feature_is_enabled(
-	    dmu_objset_spa(ITOZSB(dst_i)->z_os), SPA_FEATURE_BLOCK_CLONING))
-		return (-EOPNOTSUPP);
+	if ((err = zpl_bclone_check(dst_i)) != 0)
+		return (err);
 
 	zpl_remap_lock_two(src_i, dst_i);
 
@@ -127,12 +147,8 @@ zpl_dedupe_file_range_impl(struct file *src_file, loff_t src_off,
 	boolean_t same = B_FALSE;
 	int err;
 
-	if (!zfs_bclone_enabled)
-		return (-EOPNOTSUPP);
-
-	if (!spa_feature_is_enabled(
-	    dmu_objset_spa(ITOZSB(dst_i)->z_os), SPA_FEATURE_BLOCK_CLONING))
-		return (-EOPNOTSUPP);
+	if ((err = zpl_bclone_check(dst_i)) != 0)
+		return (err);
 
 	zpl_remap_lock_two(src_i, dst_i);
 
