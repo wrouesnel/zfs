@@ -5975,6 +5975,12 @@ zfs_freebsd_pathconf(struct vop_pathconf_args *ap)
 #ifdef _PC_CLONE_BLKSIZE
 	case _PC_CLONE_BLKSIZE:
 		zfsvfs = (zfsvfs_t *)ap->a_vp->v_mount->mnt_data;
+		/*
+		 * A rollback or receive replaces z_os while the filesystem
+		 * is suspended, so only read it entered.
+		 */
+		if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+			return (error);
 		if (zfs_bclone_enabled &&
 		    spa_feature_is_enabled(dmu_objset_spa(zfsvfs->z_os),
 		    SPA_FEATURE_BLOCK_CLONING))
@@ -5985,6 +5991,7 @@ zfs_freebsd_pathconf(struct vop_pathconf_args *ap)
 			    SPA_OLD_MAXBLOCKSIZE;
 		else
 			*ap->a_retval = 0;
+		zfs_exit(zfsvfs, FTAG);
 		return (0);
 #endif
 #ifdef _PC_CASE_INSENSITIVE
