@@ -107,12 +107,15 @@ zfs_fsync(znode_t *zp, int syncflag, cred_t *cr)
 	int error = 0;
 	zfsvfs_t *zfsvfs = ZTOZSB(zp);
 
-	if (zfsvfs->z_os->os_sync != ZFS_SYNC_DISABLED) {
-		if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
-			return (error);
+	/*
+	 * A rollback or receive replaces z_os while the filesystem is
+	 * suspended, so only read it entered.
+	 */
+	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
+		return (error);
+	if (zfsvfs->z_os->os_sync != ZFS_SYNC_DISABLED)
 		error = zil_commit(zfsvfs->z_log, zp->z_id);
-		zfs_exit(zfsvfs, FTAG);
-	}
+	zfs_exit(zfsvfs, FTAG);
 	return (error);
 }
 
