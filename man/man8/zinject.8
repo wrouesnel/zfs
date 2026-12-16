@@ -253,6 +253,11 @@ thread is told to stop, and the handler stays in place: at
 .Sy raidz_expand:reflow ,
 the pause ends when the pool is exported, and the reflow is paused at the
 same place again once the pool is imported.
+.Sy vdev_removal:copy ,
+before each copy of a device removal, ends its pause when the removal is
+suspended, by
+.Nm zpool Cm remove Fl s
+or by an export.
 .It Fl A Sy pause Fl D Ar msecs
 Pause as above, but let each thread go on after at most
 .Ar msecs
