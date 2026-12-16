@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Helpers for tests that run file operations while a rollback has a mounted
+# filesystem suspended.  'zfs rollback' of a mounted filesystem suspends it,
+# frees its old objset in syncing context, and installs the new one in
+# zfsvfs->z_os when it resumes.  The injection point rollback:suspended
+# holds the rollback in between, so that a test can check that operations
+# don't read z_os before they take the teardown lock.  Such a read is only
+# reported by a kernel with KASAN or KFENCE (or as a VERIFY or general
+# protection fault), so on other kernels these tests exercise the paths.
+#
+
+typeset SUSPENDED_POINT=rollback:suspended
+typeset SUSPENDED_PAT='BUG: KASAN|BUG: KFENCE|use-after-free|general protection fault|BUG: unable to handle|PANIC at|VERIFY'
+typeset SUSPENDED_MARKER="ZTS ${0##*/} $$"
+typeset -i SUSPENDED_ID=0 SUSPENDED_PID=0
+
+# Mark the kernel log, so that suspended_check_kmsg only looks at what
+# follows.
+function suspended_mark_kmsg
+{
+	echo "$SUSPENDED_MARKER" > /dev/kmsg
+}
+
+# Kernel messages since suspended_mark_kmsg.
+function suspended_kmsg
+{
+	dmesg | awk -v m="$SUSPENDED_MARKER" 'f { print } index($0, m) { f = 1 }'
+}
+
+# Fail if the kernel reported a memory error or a failed VERIFY since
+# suspended_mark_kmsg.
+function suspended_check_kmsg
+{
+	typeset report=$(suspended_kmsg | grep -E "$SUSPENDED_PAT")
+
+	if [[ -n "$report" ]]; then
+		suspended_kmsg | head -n 60
+		log_fail "kernel reported an error while the filesystem was" \
+		    "suspended: $(echo "$report" | head -n 1)"
+	fi
+}
+
+# Start 'zfs rollback snapshot' in the background and wait until it is
+# paused at rollback:suspended in pool.
+function suspended_rollback_start # pool snapshot
+{
+	SUSPENDED_ID=$(zinject -q -n $SUSPENDED_POINT -A pause $1)
+	[[ $SUSPENDED_ID == +([0-9]) ]] ||
+	    log_fail "failed to add a pause at $SUSPENDED_POINT"
+	zfs rollback $2 &
+	SUSPENDED_PID=$!
+	wait_inject_point $SUSPENDED_ID 1 60 ||
+	    log_fail "the rollback did not reach $SUSPENDED_POINT"
+}
+
+# Let the paused rollback go on, and check that it succeeds.
+function suspended_rollback_finish
+{
+	typeset -i status
+
+	sleep 2
+	kill -0 $SUSPENDED_PID ||
+	    log_fail "the rollback did not stay paused at $SUSPENDED_POINT"
+	log_must zinject -c $SUSPENDED_ID
+	SUSPENDED_ID=0
+	wait $SUSPENDED_PID
+	status=$?
+	SUSPENDED_PID=0
+	((status == 0)) || log_fail "the rollback failed: $status"
+}
+
+# For cleanup: release a paused rollback and wait for it.
+function suspended_rollback_cleanup
+{
+	((SUSPENDED_ID != 0)) && zinject -c $SUSPENDED_ID
+	((SUSPENDED_PID != 0)) && wait $SUSPENDED_PID
+	SUSPENDED_ID=0
+	SUSPENDED_PID=0
+}
+
+# Wait up to 60 s for file $1 to be written; return 1 if it wasn't.
+function suspended_wait_file # file
+{
+	typeset -i deadline=$((SECONDS + 60))
+
+	while [[ ! -s $1 ]]; do
+		((SECONDS < deadline)) || return 1
+		sleep 0.5
+	done
+	return 0
+}
+
+# In the background, open src and dst, write "ready" to out.ready, wait
+# until the file go exists, then run op (fsync, clone, copy or dedupe) on
+# the descriptors and write "ok" or the error to out.  The descriptors are
+# opened first so that the operation itself doesn't need a lookup or open
+# while the filesystem is suspended.
+function suspended_fd_op # op src dst go out
+{
+	python3 -c '
+import errno, fcntl, os, struct, sys, time
+op, src, dst, go, out = sys.argv[1:6]
+s = os.open(src, os.O_RDWR)
+d = os.open(dst, os.O_RDWR)
+open(out + ".ready", "w").write("ready\n")
+while not os.path.exists(go):
+	time.sleep(0.05)
+n = 131072
+try:
+	if op == "fsync":
+		os.fsync(d)
+	elif op == "clone":
+		fcntl.ioctl(d, 0x40049409, s)			# FICLONE
+	elif op == "copy":
+		os.copy_file_range(s, d, n, 0, 0)
+	elif op == "dedupe":
+		info = struct.pack("qQQiI", d, 0, 0, 0, 0)
+		buf = bytearray(struct.pack("QQHHI", 0, n, 1, 0, 0) + info)
+		fcntl.ioctl(s, 0xc0189436, buf)			# FIDEDUPERANGE
+		st = struct.unpack("qQQiI", bytes(buf[24:]))
+		if st[3] != 0 or st[2] != n:
+			raise OSError(errno.EIO, "dedupe %d bytes, status %d" %
+			    (st[2], st[3]))
+	res = "ok"
+except OSError as e:
+	res = errno.errorcode.get(e.errno, str(e.errno))
+open(out, "w").write(res + "\n")
+' "$@" &
+}

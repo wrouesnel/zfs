@@ -74,7 +74,7 @@ tests = ['zfs_mount_006_pos', 'zfs_mount_008_pos', 'zfs_mount_013_pos',
 tags = ['functional', 'cli_root', 'zfs_mount']
 
 [tests/functional/cli_root/zfs_rollback:Linux]
-tests = ['zfs_rollback_held_unlinked']
+tests = ['zfs_rollback_held_unlinked', 'zfs_rollback_suspended_lookup']
 tags = ['functional', 'cli_root', 'zfs_rollback']
 
 [tests/functional/cli_root/zfs_share:Linux]
