@@ -137,6 +137,24 @@ static int zil_nocacheflush = 0;
  */
 static uint64_t zil_slog_bulk = 64 * 1024 * 1024;
 
+/*
+ * Test only: the next zil_itx_assign() and the next zil_async_to_sync()
+ * sleep this many milliseconds before they look at the itxgs.  Each one
+ * resets itself to zero when it fires.
+ */
+static uint_t zil_itx_assign_delay_ms = 0;
+static uint_t zil_async_to_sync_delay_ms = 0;
+
+static void
+zil_test_delay(uint_t *ms)
+{
+	if (likely(*ms == 0))
+		return;
+	uint_t d = atomic_swap_32(ms, 0);
+	if (d != 0)
+		delay(MSEC_TO_TICK(d));
+}
+
 static kmem_cache_t *zil_lwb_cache;
 static kmem_cache_t *zil_zcw_cache;
 
@@ -2809,6 +2827,8 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 	itxs_t *itxs, *clean = NULL;
 	boolean_t new_itxg = B_FALSE;
 
+	zil_test_delay(&zil_itx_assign_delay_ms);
+
 	/*
 	 * Ensure the data of a renamed file is committed before the rename.
 	 */
@@ -3076,6 +3096,8 @@ zil_async_to_sync(zilog_t *zilog, uint64_t foid)
 	itx_async_node_t *ian, ian_search;
 	avl_tree_t *t;
 	avl_index_t where;
+
+	zil_test_delay(&zil_async_to_sync_delay_ms);
 
 	if (spa_freeze_txg(zilog->zl_spa) != UINT64_MAX) /* ziltest support */
 		otxg = ZILTEST_TXG;
@@ -5312,3 +5334,9 @@ ZFS_MODULE_PARAM(zfs, zfs_, immediate_write_sz, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_zil, zil_, special_is_slog, INT, ZMOD_RW,
 	"Treat special vdevs as SLOG");
+
+ZFS_MODULE_PARAM(zfs_zil, zil_, itx_assign_delay_ms, UINT, ZMOD_RW,
+	"Test only: delay the next zil_itx_assign() (ms, one-shot)");
+
+ZFS_MODULE_PARAM(zfs_zil, zil_, async_to_sync_delay_ms, UINT, ZMOD_RW,
+	"Test only: delay the next zil_async_to_sync() (ms, one-shot)");
