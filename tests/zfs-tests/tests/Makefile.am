@@ -1747,6 +1747,7 @@ ZTS_SCRIPT_FILES = \
 	functional/crtime/setup.ksh \
 	functional/crypto/icp_aes_ccm.ksh \
 	functional/crypto/icp_aes_gcm.ksh \
+	functional/crypto/zio_encrypt_fault.ksh \
 	functional/crypto/zio_encrypt_suspend.ksh \
 	functional/ctime/cleanup.ksh \
 	functional/ctime/ctime_001_pos.ksh \
