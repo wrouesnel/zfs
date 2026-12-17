@@ -286,6 +286,17 @@ zio_inject_pause_expired(int id)
 }
 
 /*
+ * Return B_TRUE if name is pool, or the name of a dataset in pool.
+ */
+static boolean_t
+zio_inject_pool_match(const char *name, const char *pool)
+{
+	size_t len = strcspn(name, "/@#");
+
+	return (strncmp(name, pool, len) == 0 && pool[len] == '\0');
+}
+
+/*
  * The injection point zp has been reached in pool spa.  If a
  * ZINJECT_FUNC_FAULT ("zinject -n") handler for the point matches, perform
  * its action:
@@ -310,6 +321,19 @@ zio_inject_pause_expired(int id)
 int
 zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 {
+	return (zio_handle_point_injection_name(spa_name(spa), zp, error));
+}
+
+/*
+ * As zio_handle_point_injection(), for a point reached without a pool
+ * held, where there may be no spa_t: name is the name of the pool, or of
+ * a dataset in it.  Handlers are matched by pool name and hold no
+ * reference on the pool, so the name is all this needs.
+ */
+int
+zio_handle_point_injection_name(const char *name, zio_inject_point_t *zp,
+    int *error)
+{
 	const char *tag = zp->zp_name;
 	inject_handler_t *handler;
 	uint64_t action = ZINJECT_POINT_ERROR;
@@ -323,7 +347,7 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 	    handler = list_next(&inject_handlers, handler)) {
 		if (handler->zi_record.zi_cmd != ZINJECT_FUNC_FAULT ||
 		    handler->zi_spa_name == NULL ||
-		    strcmp(spa_name(spa), handler->zi_spa_name) != 0 ||
+		    !zio_inject_pool_match(name, handler->zi_spa_name) ||
 		    strcmp(tag, handler->zi_record.zi_func) != 0)
 			continue;
 
