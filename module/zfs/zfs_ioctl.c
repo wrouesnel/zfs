@@ -251,6 +251,7 @@ typedef struct zfs_ioc_vec {
 	zfs_ioc_poolcheck_t	zvec_pool_check;
 	boolean_t		zvec_smush_outnvlist;
 	const char		*zvec_name;
+	const char		*zvec_ioc_name;	/* "ZFS_IOC_..." */
 	const zfs_ioc_key_t	*zvec_nvl_keys;
 	size_t			zvec_nvl_key_count;
 } zfs_ioc_vec_t;
@@ -8034,6 +8035,51 @@ zfs_ioctl_register_dataset_modify(zfs_ioc_t ioc, zfs_ioc_legacy_func_t *func,
 	    DATASET_NAME, B_TRUE, POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY);
 }
 
+/*
+ * Record the name of ioctl ioc's enumerator, such as "ZFS_IOC_SET_PROP",
+ * which names its injection points (see zfs_ioctl_inject()).  The
+ * registration functions are wrapped below, so that zfs_ioctl_init() names
+ * each ioctl it registers without a change to its calls.  The platform's
+ * ioctls, registered by zfs_ioctl_init_os(), have no name and no injection
+ * points.
+ */
+static void
+zfs_ioctl_name(zfs_ioc_t ioc, const char *name)
+{
+	zfs_ioc_vec[ioc - ZFS_IOC_FIRST].zvec_ioc_name = name;
+}
+
+#define	zfs_ioctl_register(name, ioc, ...)	do {			\
+	zfs_ioctl_register(name, ioc, __VA_ARGS__);			\
+	zfs_ioctl_name(ioc, #ioc);					\
+} while (0)
+#define	ZFS_IOCTL_REGISTER_NAMED(reg, ioc, ...)	do {			\
+	reg(ioc, __VA_ARGS__);						\
+	zfs_ioctl_name(ioc, #ioc);					\
+} while (0)
+#define	zfs_ioctl_register_legacy(ioc, ...)				\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_legacy, ioc, __VA_ARGS__)
+#define	zfs_ioctl_register_pool(ioc, ...)				\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_pool, ioc, __VA_ARGS__)
+#define	zfs_ioctl_register_pool_modify(ioc, ...)			\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_pool_modify, ioc,	\
+	    __VA_ARGS__)
+#define	zfs_ioctl_register_pool_meta(ioc, ...)				\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_pool_meta, ioc,	\
+	    __VA_ARGS__)
+#define	zfs_ioctl_register_dataset_nolog(ioc, ...)			\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_dataset_nolog, ioc,	\
+	    __VA_ARGS__)
+#define	zfs_ioctl_register_dataset_read_secpolicy(ioc, ...)		\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_dataset_read_secpolicy, \
+	    ioc, __VA_ARGS__)
+#define	zfs_ioctl_register_dataset_read(ioc, ...)			\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_dataset_read, ioc,	\
+	    __VA_ARGS__)
+#define	zfs_ioctl_register_dataset_modify(ioc, ...)			\
+	ZFS_IOCTL_REGISTER_NAMED(zfs_ioctl_register_dataset_modify,	\
+	    ioc, __VA_ARGS__)
+
 static void
 zfs_ioctl_init(void)
 {
@@ -8382,6 +8428,17 @@ zfs_ioctl_init(void)
 	zfs_ioctl_init_os();
 }
 
+#undef	zfs_ioctl_register
+#undef	ZFS_IOCTL_REGISTER_NAMED
+#undef	zfs_ioctl_register_legacy
+#undef	zfs_ioctl_register_pool
+#undef	zfs_ioctl_register_pool_modify
+#undef	zfs_ioctl_register_pool_meta
+#undef	zfs_ioctl_register_dataset_nolog
+#undef	zfs_ioctl_register_dataset_read_secpolicy
+#undef	zfs_ioctl_register_dataset_read
+#undef	zfs_ioctl_register_dataset_modify
+
 /*
  * Verify that for non-legacy ioctls the input nvlist
  * pairs match against the expected input.
@@ -8629,6 +8686,50 @@ zfsdev_state_destroy(void *priv)
 	zs->zs_minor = -1;
 }
 
+#ifdef ZFS_INJECT_POINTS
+/*
+ * Injection points for tests, in each ioctl that takes a pool or dataset
+ * name: "zinject -n ioctl:<name>" acts after the ioctl's checks and before
+ * its handler, and "ioctl:<name>:return" after the handler has returned.
+ * <name> is the ioctl's enumerator in lower case, without "ZFS_IOC_":
+ * "ioctl:set_prop" for ZFS_IOC_SET_PROP.  The thread holds nothing from
+ * the pool at either point, so a test can pause an operation between its
+ * ioctls, or between an ioctl's checks and its handler, and export or
+ * destroy the pool there.  An error injected at the first point fails the
+ * ioctl with that error, without calling the handler.  One injected on
+ * return has no effect.
+ *
+ * Handlers are matched by the pool part of name, which is logged with a
+ * pause: on entry the name the ioctl was given, on return its pool's.
+ */
+static int
+zfs_ioctl_inject(const zfs_ioc_vec_t *vec, const char *name, boolean_t ret)
+{
+	const char *prefix = "ZFS_IOC_";
+	const char *ioc = vec->zvec_ioc_name;
+	char tag[MAXNAMELEN];
+	size_t n;
+	int error = 0;
+
+	if (ioc == NULL || vec->zvec_namecheck == NO_NAME)
+		return (0);
+
+	ASSERT0(strncmp(ioc, prefix, strlen(prefix)));
+	n = strlcpy(tag, "ioctl:", sizeof (tag));
+	for (ioc += strlen(prefix); *ioc != '\0' && n < sizeof (tag) - 1;
+	    ioc++, n++)
+		tag[n] = (*ioc >= 'A' && *ioc <= 'Z') ? *ioc - 'A' + 'a' : *ioc;
+	tag[n] = '\0';
+	if (ret)
+		(void) strlcat(tag, ":return", sizeof (tag));
+
+	zio_inject_point_t zp = { .zp_name = tag, .zp_object = name };
+	if (zio_handle_point_injection_name(name, &zp, &error) == 0)
+		error = 0;
+	return (error);
+}
+#endif
+
 long
 zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 {
@@ -8765,6 +8866,14 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 	strlcpy(saved_poolname, spa_name, saved_poolname_len);
 	saved_poolname[strcspn(saved_poolname, "/@#")] = '\0';
 
+#ifdef ZFS_INJECT_POINTS
+	if (zio_injection_enabled) {
+		error = zfs_ioctl_inject(vec, spa_name, B_FALSE);
+		if (error != 0)
+			goto out;
+	}
+#endif
+
 	if (vec->zvec_func != NULL) {
 		nvlist_t *outnvl;
 		int puterror = 0;
@@ -8847,6 +8956,11 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 		error = vec->zvec_legacy_func(zc);
 		spl_fstrans_unmark(cookie);
 	}
+
+#ifdef ZFS_INJECT_POINTS
+	if (zio_injection_enabled)
+		(void) zfs_ioctl_inject(vec, saved_poolname, B_TRUE);
+#endif
 
 out:
 	nvlist_free(innvl);
