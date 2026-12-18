@@ -365,16 +365,19 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 		break;
 	case ZINJECT_POINT_PAUSE: {
 		zio_inject_pause_end_t end;
+		const char *on = zp->zp_object != NULL ? " on " : "";
+		const char *obj = zp->zp_object != NULL ? zp->zp_object : "";
 
-		zfs_dbgmsg("zinject: handler %d paused at %s", id, tag);
+		zfs_dbgmsg("zinject: handler %d paused at %s%s%s", id, tag,
+		    on, obj);
 		end = zio_inject_pause(id, zp, delay);
 		zp->zp_stopped = (end == ZIO_INJECT_PAUSE_STOPPED);
 		if (end == ZIO_INJECT_PAUSE_EXPIRED)
 			zio_inject_pause_expired(id);
-		zfs_dbgmsg("zinject: handler %d %s at %s", id,
+		zfs_dbgmsg("zinject: handler %d %s at %s%s%s", id,
 		    end == ZIO_INJECT_PAUSE_STOPPED ? "stopped" :
 		    end == ZIO_INJECT_PAUSE_EXPIRED ? "expired" : "resumed",
-		    tag);
+		    tag, on, obj);
 		break;
 	}
 	}

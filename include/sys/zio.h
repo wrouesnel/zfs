@@ -742,6 +742,11 @@ extern int zio_clear_fault(int id);
 typedef struct zio_inject_point {
 	const char	*zp_name;	/* the point's name */
 	/*
+	 * If not NULL, what the point was reached on, such as a dataset's
+	 * name, which is logged with each pause.
+	 */
+	const char	*zp_object;
+	/*
 	 * If not NULL, a pause at the point ends as soon as zp_stop()
 	 * returns B_TRUE, for instance when the thread is cancelled, and
 	 * zp_stopped is then set.
