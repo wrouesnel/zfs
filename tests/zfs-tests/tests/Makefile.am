@@ -1908,6 +1908,7 @@ ZTS_SCRIPT_FILES = \
 	functional/fault/decrypt_fault.ksh \
 	functional/fault/fault_limits.ksh \
 	functional/fault/scrub_after_resilver.ksh \
+	functional/fault/suspend_on_disk_delete.ksh \
 	functional/fault/suspend_on_probe_errors.ksh \
 	functional/fault/suspend_resume_reexecute.ksh \
 	functional/fault/suspend_resume_single.ksh \
