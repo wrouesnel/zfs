@@ -30,6 +30,7 @@
 #include <sys/dsl_synctask.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
+#include <sys/zio.h>
 #include <sys/fs/zfs.h>
 
 #include "zfs_prop.h"
@@ -1290,6 +1291,25 @@ dsl_prop_get_hasrecvd(const char *dsname)
 	    dsl_prop_get_integer(dsname, ZPROP_HAS_RECVD, &dummy, NULL));
 }
 
+/*
+ * Injection point for tests, on entry to dsl_prop_set_hasrecvd() and
+ * dsl_prop_unset_hasrecvd(): "zinject -n dsl_prop:hasrecvd" can delay or
+ * pause the caller here.  An error has no effect.  The caller holds no
+ * reference on the pool, so there is no spa_t to pass; handlers are
+ * matched by the pool's name, and the pool can be exported while the
+ * caller is paused.  Log the dataset's name, so that a test can tell
+ * which dataset the caller is paused on.
+ */
+static void
+dsl_prop_hasrecvd_inject(const char *dsname)
+{
+	zio_inject_point_t zp = { .zp_name = "dsl_prop:hasrecvd" };
+	int error = 0;
+
+	zfs_dbgmsg("dsl_prop:hasrecvd on %s", dsname);
+	(void) zio_handle_point_injection_name(dsname, &zp, &error);
+}
+
 static int
 dsl_prop_set_hasrecvd_impl(const char *dsname, zprop_source_t source)
 {
@@ -1314,6 +1334,9 @@ int
 dsl_prop_set_hasrecvd(const char *dsname)
 {
 	int error = 0;
+
+	if (zio_injection_enabled)
+		dsl_prop_hasrecvd_inject(dsname);
 	if (!dsl_prop_get_hasrecvd(dsname))
 		error = dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_LOCAL);
 	return (error);
@@ -1322,6 +1345,8 @@ dsl_prop_set_hasrecvd(const char *dsname)
 void
 dsl_prop_unset_hasrecvd(const char *dsname)
 {
+	if (zio_injection_enabled)
+		dsl_prop_hasrecvd_inject(dsname);
 	VERIFY0(dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_NONE));
 }
 
