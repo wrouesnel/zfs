@@ -2801,6 +2801,48 @@ zil_remove_async(zilog_t *zilog, uint64_t oid)
 	list_destroy(&clean_list);
 }
 
+#ifdef ZFS_INJECT_POINTS
+/*
+ * Injection points for tests, along a log record's way to the log:
+ * "zinject -n zil:itx_assign" (a record is about to be queued),
+ * "zil:async_to_sync" (a file's async records are about to move to the
+ * sync list) and "zil:commit" (a commit's records are queued, before the
+ * writer runs) can delay or pause the thread there.  An error has no
+ * effect.  Each logs the objset and object it was reached on: at
+ * zil:itx_assign, the file of a write, truncate, setattr, ACL or clone
+ * record, else the itx's object if any; elsewhere, the file being
+ * committed.  Object 0 means none, or all objects.  At zil:itx_assign
+ * the caller holds an assigned tx, so a pause there holds its txg open.
+ */
+static void
+zil_inject_point(zilog_t *zilog, const char *name, uint64_t foid,
+    int txtype)
+{
+	char obj[80];
+	zio_inject_point_t zp = { .zp_name = name, .zp_object = obj };
+	int error = 0;
+
+	if (txtype < 0) {
+		(void) snprintf(obj, sizeof (obj), "objset %llu object %llu",
+		    (u_longlong_t)dmu_objset_id(zilog->zl_os),
+		    (u_longlong_t)foid);
+	} else {
+		(void) snprintf(obj, sizeof (obj),
+		    "objset %llu object %llu txtype %d",
+		    (u_longlong_t)dmu_objset_id(zilog->zl_os),
+		    (u_longlong_t)foid, txtype);
+	}
+	(void) zio_handle_point_injection(zilog->zl_spa, &zp, &error);
+}
+#define	ZIL_INJECT_POINT(zilog, name, foid, txtype)			\
+	do {								\
+		if (zio_injection_enabled)				\
+			zil_inject_point(zilog, name, foid, txtype);	\
+	} while (0)
+#else
+#define	ZIL_INJECT_POINT(zilog, name, foid, txtype)	((void) 0)
+#endif	/* ZFS_INJECT_POINTS */
+
 void
 zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 {
@@ -2808,11 +2850,18 @@ zil_itx_assign(zilog_t *zilog, itx_t *itx, dmu_tx_t *tx)
 	itxg_t *itxg;
 	itxs_t *itxs, *clean = NULL;
 	boolean_t new_itxg = B_FALSE;
+	int txtype = (int)(itx->itx_lr.lrc_txtype & ~TX_CI);
+
+	if (txtype != TX_COMMIT) {
+		ZIL_INJECT_POINT(zilog, "zil:itx_assign", TX_OOO(txtype) ?
+		    LR_FOID_GET_OBJ(((lr_ooo_t *)&itx->itx_lr)->lr_foid) :
+		    itx->itx_oid, txtype);
+	}
 
 	/*
 	 * Ensure the data of a renamed file is committed before the rename.
 	 */
-	if ((itx->itx_lr.lrc_txtype & ~TX_CI) == TX_RENAME)
+	if (txtype == TX_RENAME)
 		zil_async_to_sync(zilog, itx->itx_oid);
 
 	if (spa_freeze_txg(zilog->zl_spa) != UINT64_MAX)
@@ -3076,6 +3125,8 @@ zil_async_to_sync(zilog_t *zilog, uint64_t foid)
 	itx_async_node_t *ian, ian_search;
 	avl_tree_t *t;
 	avl_index_t where;
+
+	ZIL_INJECT_POINT(zilog, "zil:async_to_sync", foid, -1);
 
 	if (spa_freeze_txg(zilog->zl_spa) != UINT64_MAX) /* ziltest support */
 		otxg = ZILTEST_TXG;
@@ -4201,6 +4252,8 @@ zil_commit_impl(zilog_t *zilog, uint64_t foid)
 	 */
 	zil_commit_waiter_t *zcw = zil_alloc_commit_waiter();
 	zil_commit_itx_assign(zilog, zcw);
+
+	ZIL_INJECT_POINT(zilog, "zil:commit", foid, -1);
 
 	uint64_t wtxg = zil_commit_writer(zilog, zcw);
 	if (wtxg != 0)

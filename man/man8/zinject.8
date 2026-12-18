@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 5, 2026
+.Dd December 18, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -278,6 +278,22 @@ place while it is exported, imported or destroyed, acting on any pool of
 that name until they are cleared with
 .Fl c .
 Tests should clear them in their cleanup.
+.Pp
+Three points follow a record on its way to the ZFS Intent Log:
+.Sy zil:itx_assign ,
+before a record is queued,
+.Sy zil:async_to_sync ,
+before a file's queued records are moved to be committed with the next
+.Xr fsync 2 ,
+and
+.Sy zil:commit ,
+after a commit's records are queued and before they are written.
+Each logs the objset and object it was reached on; object 0 means all
+objects.
+A pause at
+.Sy zil:itx_assign
+holds the transaction group open, so the pool cannot sync, export or
+unmount until the handler is cleared or the pause runs out.
 .
 .It Xo
 .Nm zinject
