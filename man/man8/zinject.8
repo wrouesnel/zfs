@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 5, 2026
+.Dd December 19, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -203,7 +203,7 @@ Force an error into the pool at a raw bookmark
 .It Xo
 .Nm zinject
 .Fl n Ar point
-.Oo Fl e Ar errno Ns | Ns Fl D Ar msecs Ns | Ns Fl A Sy pause Oo Fl D Ar msecs Oc Oc
+.Oo Fl e Ar errno Ns | Ns Fl D Ar msecs Ns | Ns Fl A Sy pause Ns | Ns Sy poison Oo Fl D Ar msecs Oc Oc
 .Op Fl f Ar frequency
 .Ar pool
 .Xc
@@ -264,6 +264,24 @@ further injection: without
 less
 .Sy MATCH
 is the number of pauses that ran out.
+.It Fl A Sy poison Op Fl D Ar msecs
+Pause as with
+.Fl A Sy pause ,
+and for the length of the pause make the state that the point names
+invalid, so that another thread that reads it fails visibly, for instance
+with a NULL pointer dereference, rather than reading the old value.
+This shows reads that miss a lock, or come too early, even where the old
+value is still in memory.
+The point restores the state when the pause ends, however it ends.
+Only points that name such state act on a
+.Sy poison
+handler; elsewhere the handler counts each
+.Sy MATCH
+but takes no action, and its
+.Sy INJECT
+count stays at 0, so
+.Nm Fl w
+does not return.
 .El
 .Pp
 Listing the handlers shows how many times each point was reached
@@ -408,7 +426,7 @@ return an error once
 or delay
 .Pq Fl D
 or pause
-.Pq Fl A Sy pause
+.Pq Fl A Sy pause , Fl A Sy poison
 each thread that reaches it.
 Injection points are built only into debug builds, and into builds
 configured with

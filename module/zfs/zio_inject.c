@@ -71,6 +71,7 @@ typedef struct inject_handler {
 	uint64_t		*zi_lanes;
 	int			zi_next_lane;
 	list_node_t		zi_link;
+	boolean_t		zi_nopoison_logged;
 } inject_handler_t;
 
 /*
@@ -301,6 +302,12 @@ zio_inject_pause_expired(int id)
  *			(zi_timer, if not zero) has passed, and return 0.
  *			A pause that ends by its bound is counted as a
  *			further injection, and the handler stays.
+ * ZINJECT_POINT_POISON	pause as ZINJECT_POINT_PAUSE does, with
+ *			zp->zp_poison() called before the pause and
+ *			zp->zp_restore() after it.  At a point without
+ *			them, the handler is matched but takes no action,
+ *			so a test aimed at the wrong point is not satisfied
+ *			by a plain pause; this is logged once per handler.
  *
  * Otherwise return 0.  Callers test zio_injection_enabled first.
  *
@@ -328,6 +335,15 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 			continue;
 
 		handler->zi_record.zi_match_count++;
+		if (handler->zi_record.zi_type == ZINJECT_POINT_POISON &&
+		    (zp->zp_poison == NULL || zp->zp_restore == NULL)) {
+			if (!handler->zi_nopoison_logged) {
+				zfs_dbgmsg("zinject: handler %d: no poison "
+				    "at %s", handler->zi_id, tag);
+				handler->zi_nopoison_logged = B_TRUE;
+			}
+			continue;
+		}
 		if (!freq_triggered(handler->zi_record.zi_freq))
 			continue;
 
@@ -363,11 +379,18 @@ zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 	case ZINJECT_POINT_DELAY:
 		zfs_sleep_until(gethrtime() + delay);
 		break;
-	case ZINJECT_POINT_PAUSE: {
+	case ZINJECT_POINT_PAUSE:
+	case ZINJECT_POINT_POISON: {
+		boolean_t poison = (action == ZINJECT_POINT_POISON);
 		zio_inject_pause_end_t end;
 
-		zfs_dbgmsg("zinject: handler %d paused at %s", id, tag);
+		if (poison)
+			zp->zp_poison(zp->zp_poison_arg);
+		zfs_dbgmsg("zinject: handler %d %s at %s", id,
+		    poison ? "poisoned and paused" : "paused", tag);
 		end = zio_inject_pause(id, zp, delay);
+		if (poison)
+			zp->zp_restore(zp->zp_poison_arg);
 		zp->zp_stopped = (end == ZIO_INJECT_PAUSE_STOPPED);
 		if (end == ZIO_INJECT_PAUSE_EXPIRED)
 			zio_inject_pause_expired(id);
@@ -1275,7 +1298,7 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 			return (SET_ERROR(ENOTSUP));
 #else
 			if (record->zi_func[0] == '\0' ||
-			    record->zi_type > ZINJECT_POINT_PAUSE)
+			    record->zi_type > ZINJECT_POINT_POISON)
 				return (SET_ERROR(EINVAL));
 			if (record->zi_type == ZINJECT_POINT_DELAY &&
 			    record->zi_timer == 0)
@@ -1296,6 +1319,7 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 		handler = kmem_alloc(sizeof (inject_handler_t), KM_SLEEP);
 		handler->zi_spa = spa;	/* note: can be NULL */
 		handler->zi_record = *record;
+		handler->zi_nopoison_logged = B_FALSE;
 
 		if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO) {
 			handler->zi_lanes = kmem_zalloc(

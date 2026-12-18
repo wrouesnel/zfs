@@ -809,6 +809,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zinject/zinject_point_export.ksh \
 	functional/cli_root/zinject/zinject_point_list.ksh \
 	functional/cli_root/zinject/zinject_point_pause.ksh \
+	functional/cli_root/zinject/zinject_point_poison.ksh \
 	functional/cli_root/zinject/zinject_point_reflow.ksh \
 	functional/cli_root/zinject/zinject_point_stop.ksh \
 	functional/cli_root/zinject/zinject_probe.ksh \

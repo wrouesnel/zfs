@@ -749,6 +749,17 @@ typedef struct zio_inject_point {
 	boolean_t	(*zp_stop)(void *);
 	void		*zp_stop_arg;
 	boolean_t	zp_stopped;
+	/*
+	 * If both are set, a poison handler ("zinject -A poison") pauses the
+	 * thread here as a pause handler does, with zp_poison() called before
+	 * the pause and zp_restore() after it, however it ends.  zp_poison()
+	 * makes state that other threads must not read during the pause
+	 * invalid, so that such a read fails visibly; zp_restore() undoes it.
+	 * Both run on the paused thread, with the locks it holds here.
+	 */
+	void		(*zp_poison)(void *);
+	void		(*zp_restore)(void *);
+	void		*zp_poison_arg;
 } zio_inject_point_t;
 
 #ifdef ZFS_INJECT_POINTS

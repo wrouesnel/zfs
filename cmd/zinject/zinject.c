@@ -100,8 +100,8 @@
  * that would otherwise be difficult to test, or delay or pause the thread
  * that reaches it, to open a race window deterministically.
  *
- *      zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
- *          [-f freq] <pool>
+ *      zinject -n <point> [-e errno | -D msecs |
+ *          -A pause|poison [-D msecs]] [-f freq] <pool>
  *
  * -e	Fail once with errno (default 'io'), then clear the handler, so a
  *	test sees a failure followed by a success.
@@ -111,6 +111,11 @@
  *	cleared with -c.  Use -w to wait until a thread has reached it.
  *	With -D, a pause also ends after msecs milliseconds; the handler
  *	stays, and counts that as a further injection.
+ * -A poison
+ *	Pause as -A pause does, and make the state that the point names
+ *	invalid for the length of the pause, so that a read of it by
+ *	another thread fails visibly.  Only points that supply the state
+ *	(zp_poison) act on such a handler.
  *
  * Point handlers are matched by pool name and hold no reference on the
  * pool, so they stay in place while it is exported, imported or destroyed.
@@ -127,8 +132,8 @@
  * 	zinject -P <import|export> -s <seconds> <pool>
  * 	zinject -I [-s <seconds> | -g <txgs>] <pool>
  * 	zinject -w <state|0> [-W <delay>]
- * 	zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
- *	    [-f freq] <pool>
+ * 	zinject -n <point> [-e errno | -D msecs |
+ *	    -A pause|poison [-D msecs]] [-f freq] <pool>
  * 	zinject -E <delay> [-a] [-m] [-f freq] [-l level] [-r range]
  *	    [-T iotype] [-t type object | -b bookmark pool]
  * 	zinject -b <objset:object:level:blkid> <pool>
@@ -461,7 +466,7 @@ usage(void)
 	    "\t\thexadecimal, and only one block can be specified.\n"
 	    "\n"
 	    "\tzinject -n <point> [-e errno | -D msecs |\n"
-	    "\t\t-A pause [-D msecs]] [-f freq] pool\n"
+	    "\t\t-A pause|poison [-D msecs]] [-f freq] pool\n"
 	    "\n"
 	    "\t\tAct at a named injection point in the code.\n"
 	    "\t\t-e\tReturn an error once (default 'io'), then clear\n"
@@ -471,6 +476,9 @@ usage(void)
 	    "\t\t\tuntil the handler is cleared (-c).  Use -w to wait\n"
 	    "\t\t\tuntil a thread has reached it.  With -D, a pause\n"
 	    "\t\t\talso ends after that many milliseconds.\n"
+	    "\t\t-A poison\tPause, with the state the point names made\n"
+	    "\t\t\tinvalid during the pause.  Points without such\n"
+	    "\t\t\tstate do not act on the handler.\n"
 	    "\n"
 	    "\tzinject [-q] <-t type> [-C dvas] [-e errno] [-l level]\n"
 	    "\t\t[-r range] [-a] [-m] [-u] [-f freq] <object>\n"
@@ -664,12 +672,20 @@ point_action_str(const zinject_record_t *record, boolean_t verbose)
 		    (u_longlong_t)NSEC2MSEC(record->zi_timer));
 		return (buf);
 	case ZINJECT_POINT_PAUSE:
-		if (record->zi_timer == 0)
-			return (verbose ? "pause until cleared" : "pause");
-		(void) snprintf(buf, sizeof (buf), "%s%llums",
-		    verbose ? "pause until cleared or for " : "pause<=",
+	case ZINJECT_POINT_POISON: {
+		const char *what = record->zi_type == ZINJECT_POINT_POISON ?
+		    "poison" : "pause";
+
+		if (record->zi_timer == 0) {
+			(void) snprintf(buf, sizeof (buf), "%s%s", what,
+			    verbose ? " until cleared" : "");
+			return (buf);
+		}
+		(void) snprintf(buf, sizeof (buf), "%s%s%llums", what,
+		    verbose ? " until cleared or for " : "<=",
 		    (u_longlong_t)NSEC2MSEC(record->zi_timer));
 		return (buf);
+	}
 	default:
 		(void) snprintf(buf, sizeof (buf), "error%s%s%s",
 		    verbose ? " " : "=", err_to_str(record->zi_error),
@@ -1114,7 +1130,7 @@ main(int argc, char **argv)
 	char *wait = NULL;
 	hrtime_t wait_timeout = -1;
 	char *delay_arg = NULL;
-	int point_pause = 0;
+	int point_pause = 0;	/* 0, or the -A point action */
 	int error_given = 0;
 
 	if ((g_zfs = libzfs_init()) == NULL) {
@@ -1157,11 +1173,13 @@ main(int argc, char **argv)
 			} else if (strcasecmp(optarg, "fault") == 0) {
 				action = VDEV_STATE_FAULTED;
 			} else if (strcasecmp(optarg, "pause") == 0) {
-				point_pause = 1;
+				point_pause = ZINJECT_POINT_PAUSE;
+			} else if (strcasecmp(optarg, "poison") == 0) {
+				point_pause = ZINJECT_POINT_POISON;
 			} else {
 				(void) fprintf(stderr, "invalid action '%s': "
-				    "must be 'degrade', 'fault' or 'pause'\n",
-				    optarg);
+				    "must be 'degrade', 'fault', 'pause' or "
+				    "'poison'\n", optarg);
 				usage();
 				libzfs_fini(g_zfs);
 				return (1);
@@ -1400,8 +1418,9 @@ main(int argc, char **argv)
 	}
 
 	if (point_pause && record.zi_cmd != ZINJECT_FUNC_FAULT) {
-		(void) fprintf(stderr, "action 'pause' (-A) requires an "
-		    "injection point (-n)\n");
+		(void) fprintf(stderr, "action '%s' (-A) requires an "
+		    "injection point (-n)\n",
+		    point_pause == ZINJECT_POINT_POISON ? "poison" : "pause");
 		usage();
 		libzfs_fini(g_zfs);
 		return (2);
@@ -1685,8 +1704,8 @@ main(int argc, char **argv)
 		    dvas != 0 || ready_delay >= 0 || flags != 0 ||
 		    ((point_pause || delay_arg != NULL) + error_given) > 1) {
 			(void) fprintf(stderr, "injection point (-n) takes "
-			    "one of '-e', '-D' or '-A pause' (with an optional "
-			    "'-D' bound), and '-f'\n");
+			    "one of '-e', '-D' or '-A pause|poison' (with an "
+			    "optional '-D' bound), and '-f'\n");
 			usage();
 			libzfs_fini(g_zfs);
 			return (2);
@@ -1699,7 +1718,7 @@ main(int argc, char **argv)
 			return (2);
 		}
 		if (point_pause) {
-			record.zi_type = ZINJECT_POINT_PAUSE;
+			record.zi_type = point_pause;
 			error = 0;
 		} else if (delay_arg != NULL) {
 			record.zi_type = ZINJECT_POINT_DELAY;
