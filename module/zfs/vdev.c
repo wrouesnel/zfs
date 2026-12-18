@@ -5114,10 +5114,14 @@ vdev_allocatable(vdev_t *vd)
 	 * the proper locks.  Note that we have to get the vdev state
 	 * in a local variable because although it changes atomically,
 	 * we're asking two separate questions about it.
+	 *
+	 * A vdev whose removal is pending fails every I/O (see
+	 * vdev_accessible()) until the async task marks it REMOVED, and that
+	 * task runs only after the txg syncs, so don't allocate from it.
 	 */
 	return (!(state < VDEV_STATE_DEGRADED && state != VDEV_STATE_CLOSED) &&
-	    !vd->vdev_cant_write && vdev_is_concrete(vd) &&
-	    vd->vdev_mg->mg_initialized);
+	    !vd->vdev_cant_write && !vd->vdev_remove_wanted &&
+	    vdev_is_concrete(vd) && vd->vdev_mg->mg_initialized);
 }
 
 boolean_t
