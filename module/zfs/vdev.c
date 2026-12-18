@@ -5028,9 +5028,11 @@ vdev_clear(spa_t *spa, vdev_t *vd)
 	 * If we're in the FAULTED state or have experienced failed I/O, then
 	 * clear the persistent state and attempt to reopen the device.  We
 	 * also mark the vdev config dirty, so that the new faulted state is
-	 * written out to disk.
+	 * written out to disk.  A vdev whose removal is pending is reopened
+	 * too: the device may be back, and until the reopen every I/O to the
+	 * vdev fails (see vdev_accessible()).
 	 */
-	if (vd->vdev_faulted || vd->vdev_degraded ||
+	if (vd->vdev_faulted || vd->vdev_degraded || vd->vdev_remove_wanted ||
 	    !vdev_readable(vd) || !vdev_writeable(vd)) {
 		/*
 		 * When reopening in response to a clear event, it may be due to
