@@ -737,7 +737,8 @@ extern int zio_clear_fault(int id);
 
 /*
  * An injection point that passes more than its name to the handlers
- * ("zinject -n"), for zio_handle_point_injection().
+ * ("zinject -n"), for zio_handle_point_injection().  Most points use
+ * ZINJECT_POINT() or ZINJECT_POINT_STOP() below, which build one.
  */
 typedef struct zio_inject_point {
 	const char	*zp_name;	/* the point's name */
@@ -751,29 +752,58 @@ typedef struct zio_inject_point {
 	boolean_t	zp_stopped;
 } zio_inject_point_t;
 
+/*
+ * Injection points for tests ("zinject -n name"), each one statement, so
+ * that "git grep ZINJECT_POINT" finds every point in the code.
+ *
+ * ZINJECT_POINT(spa, name, fmt, ...) returns the error a handler injected
+ * there, or 0; a delay or a pause happens before it returns.
+ *
+ * ZINJECT_POINT_STOP(spa, name, stop, arg, fmt, ...) is for a point where a
+ * pause must end early once stop(arg) returns B_TRUE, for instance when the
+ * thread is cancelled.  It returns B_TRUE if a pause there was ended that
+ * way.  An error injected there has no effect.
+ *
+ * fmt and what follows say what the point was reached on, such as a vdev,
+ * and are formatted and logged only when a handler for this point and pool
+ * exists.  fmt may be NULL.  While no handler exists at all, none of the
+ * arguments are evaluated.  Without ZFS_INJECT_POINTS (see sys/zfs_debug.h)
+ * no handler can exist, and the points compile away.
+ */
+extern int zio_inject_point(spa_t *spa, const char *name, const char *fmt,
+    ...) __attribute__((format(__printf__, 3, 4)));
+extern boolean_t zio_inject_point_stop(spa_t *spa, const char *name,
+    boolean_t (*stop)(void *), void *arg, const char *fmt, ...)
+    __attribute__((format(__printf__, 5, 6)));
 #ifdef ZFS_INJECT_POINTS
-extern int zio_handle_func_injection(spa_t *spa, const char *tag,
-    int *error);
 extern int zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp,
     int *error);
-#else
-/*
- * Without ZFS_INJECT_POINTS (see sys/zfs_debug.h), no handler can exist for
- * a point, so these do nothing and each point compiles away.
- */
-static inline int
-zio_handle_func_injection(spa_t *spa, const char *tag, int *error)
-{
-	(void) spa, (void) tag, (void) error;
-	return (0);
-}
 
+#define	ZINJECT_POINT(spa, name, ...)					\
+	(unlikely(zio_injection_enabled) ?				\
+	    zio_inject_point((spa), (name), __VA_ARGS__) : 0)
+#define	ZINJECT_POINT_STOP(spa, name, stop, arg, ...)			\
+	(unlikely(zio_injection_enabled) ?				\
+	    zio_inject_point_stop((spa), (name), (stop), (arg),		\
+	    __VA_ARGS__) : B_FALSE)
+#else
 static inline int
 zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
 {
 	(void) spa, (void) zp, (void) error;
 	return (0);
 }
+
+/*
+ * The call sits in sizeof, so it is never made or linked, but the arguments
+ * still count as used.  stop is also named outside it, since clang doesn't
+ * count a static function used only in sizeof.
+ */
+#define	ZINJECT_POINT(spa, name, ...)					\
+	((void) sizeof (zio_inject_point((spa), (name), __VA_ARGS__)), 0)
+#define	ZINJECT_POINT_STOP(spa, name, stop, arg, ...)			\
+	((void) (stop), (void) sizeof (zio_inject_point_stop((spa),	\
+	    (name), (stop), (arg), __VA_ARGS__)), B_FALSE)
 #endif
 extern void zio_handle_panic_injection(spa_t *spa, const char *tag,
     uint64_t type);
