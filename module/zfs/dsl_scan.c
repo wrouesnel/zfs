@@ -3771,8 +3771,9 @@ dsl_scan_async_block_should_pause(dsl_scan_t *scn)
 	uint64_t txg = spa_syncing_txg(dp->dp_spa) & TXG_MASK;
 	if (dp->dp_dirty_pertxg[txg] + dp->dp_sync_reserve_pertxg[txg] >
 	    zfs_dirty_data_max / 2 ||
+	    (scn->scn_async_frees_this_txg != 0 &&
 	    dp->dp_dirty_total + dp->dp_sync_reserve_total >
-	    zfs_dirty_data_max * (300 + zfs_delay_min_dirty_percent) / 400) {
+	    zfs_dirty_data_max * (300 + zfs_delay_min_dirty_percent) / 400)) {
 		return (B_TRUE);
 	}
 
