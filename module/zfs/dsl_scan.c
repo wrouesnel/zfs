@@ -846,6 +846,8 @@ dsl_errorscrub_setup_sync(void *arg, dmu_tx_t *tx)
 	scn->errorscrub_phys.dep_examined = 0;
 	scn->errorscrub_phys.dep_errors = 0;
 	scn->errorscrub_phys.dep_cursor = 0;
+	scn->errorscrub_head_obj = 0;
+	scn->errorscrub_head_cursor = 0;
 	zap_cursor_init_serialized(&scn->errorscrub_cursor,
 	    spa->spa_meta_objset, spa->spa_errlog_last,
 	    scn->errorscrub_phys.dep_cursor);
@@ -1205,6 +1207,7 @@ dsl_errorscrub_done(dsl_scan_t *scn, boolean_t complete, dmu_tx_t *tx)
 	spa_errlog_rotate(spa);
 	scn->errorscrub_phys.dep_end_time = gethrestime_sec();
 	zap_cursor_fini(&scn->errorscrub_cursor);
+	scn->errorscrub_head_obj = 0;
 
 	if (spa->spa_errata == ZPOOL_ERRATA_ZOL_2094_SCRUB)
 		spa->spa_errata = 0;
@@ -4245,9 +4248,11 @@ read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb)
 }
 
 /*
- * We keep track of the scrubbed error blocks in "count". This will be used
- * when deciding whether we exceeded zfs_scrub_error_blocks_per_txg. This
- * function is modelled after check_filesystem().
+ * We keep track of the scrubbed error blocks in "count". The caller uses it
+ * to decide whether we exceeded zfs_scrub_error_blocks_per_txg, between
+ * error log entries: an entry is always scrubbed in the head dataset and all
+ * of its snapshots, so that the caller can resume after it. This function is
+ * modelled after check_filesystem().
  */
 static int
 scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
@@ -4288,12 +4293,6 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 		scn->errorscrub_phys.dep_examined++;
 		scn->errorscrub_phys.dep_to_examine--;
 		(*count)++;
-		if ((*count) == zfs_scrub_error_blocks_per_txg ||
-		    dsl_error_scrub_check_suspend(scn, &zb)) {
-			dsl_dataset_rele(ds, FTAG);
-			return (SET_ERROR(EFAULT));
-		}
-
 		check_snapshot = B_FALSE;
 	} else if (error == 0) {
 		txg_to_consider = latest_txg;
@@ -4368,11 +4367,6 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 			scn->errorscrub_phys.dep_examined++;
 			scn->errorscrub_phys.dep_to_examine--;
 			(*count)++;
-			if ((*count) == zfs_scrub_error_blocks_per_txg ||
-			    dsl_error_scrub_check_suspend(scn, &zb)) {
-				dsl_dataset_rele(ds, FTAG);
-				return (EFAULT);
-			}
 		}
 		snap_obj_txg = dsl_dataset_phys(ds)->ds_prev_snap_txg;
 		snap_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
@@ -4495,9 +4489,19 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		boolean_t config_held = B_FALSE;
 		uint64_t top_affected_fs;
 
-		for (zap_cursor_init(head_ds_cursor, spa->spa_meta_objset,
-		    head_ds_err_obj); zap_cursor_retrieve(head_ds_cursor,
-		    head_ds_attr) == 0; zap_cursor_advance(head_ds_cursor)) {
+		/*
+		 * If the last txg stopped inside this dataset's error log,
+		 * resume where it stopped.
+		 */
+		uint64_t head_ds_pos = 0;
+		if (scn->errorscrub_head_obj == head_ds_err_obj)
+			head_ds_pos = scn->errorscrub_head_cursor;
+		scn->errorscrub_head_obj = 0;
+
+		for (zap_cursor_init_serialized(head_ds_cursor,
+		    spa->spa_meta_objset, head_ds_err_obj, head_ds_pos);
+		    zap_cursor_retrieve(head_ds_cursor, head_ds_attr) == 0;
+		    zap_cursor_advance(head_ds_cursor)) {
 
 			name_to_errphys(head_ds_attr->za_name, &head_ds_block);
 
@@ -4515,10 +4519,20 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 			if (error)
 				break;
 
-			error = scrub_filesystem(spa, top_affected_fs,
+			(void) scrub_filesystem(spa, top_affected_fs,
 			    &head_ds_block, &i);
 
-			if (error == SET_ERROR(EFAULT)) {
+			if (i >= zfs_scrub_error_blocks_per_txg ||
+			    dsl_error_scrub_check_suspend(scn, NULL)) {
+				/*
+				 * Stop here and resume after this entry next
+				 * txg, without advancing the outer cursor
+				 * past this dataset.
+				 */
+				zap_cursor_advance(head_ds_cursor);
+				scn->errorscrub_head_obj = head_ds_err_obj;
+				scn->errorscrub_head_cursor =
+				    zap_cursor_serialize(head_ds_cursor);
 				limit_exceeded = B_TRUE;
 				break;
 			}
@@ -4530,6 +4544,9 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 
 		if (config_held)
 			dsl_pool_config_exit(dp, FTAG);
+
+		if (limit_exceeded)
+			break;
 	}
 
 	zap_attribute_free(za);
