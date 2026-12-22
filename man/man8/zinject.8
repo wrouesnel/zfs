@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 19, 2026
+.Dd December 22, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -285,6 +285,65 @@ Tests should clear them in their cleanup.
 .
 .It Xo
 .Nm zinject
+.Fl n Ar point
+.Fl A Sy pause
+.Op Fl d Ar device
+.Op Fl T Ar type
+.Op Fl Q Ar priority
+.Op Fl f Ar frequency
+.Ar pool
+.Xc
+Hold each I/O that reaches the hold point named
+.Ar point ,
+a use of
+.Sy ZINJECT_POINT_HOLD Ns () ,
+until the handler is cleared with
+.Fl c .
+The I/O is set aside and the thread that issued it goes on, so any number
+of I/Os can be held; each one counts as an injection.
+.Sy zio:vdev_io_start
+holds an I/O after its block pointer was taken and before any device is
+read or written; with
+.Fl d ,
+only the I/O to that leaf device is held.
+An I/O that the vdev queue takes comes back to the point when the queue
+issues it, and is not held or counted again then.
+An I/O let go by clearing a hold passes the point again, so another pause
+handler there holds it in turn.
+A command that holds the pool namespace lock, such as
+.Xr zpool-add 8
+or
+.Xr zpool-online 8 ,
+can wait for a held I/O, and commands that look up any pool, such as
+.Xr zpool-list 8 ,
+then wait until the handler is cleared.
+.Fl T
+and
+.Fl Q
+pick the I/O by type and by priority:
+.Sy sync_read ,
+.Sy sync_write ,
+.Sy async_read
+.Pq prefetch ,
+.Sy async_write ,
+.Sy scrub ,
+.Sy removal ,
+.Sy initializing ,
+.Sy trim ,
+.Sy rebuild
+or
+.Sy now .
+Other handlers at a hold point only count matches, and a bound
+.Pq Fl D
+on the pause does not apply there.
+An export of the pool waits for its held I/O, and so may other work that
+needs the I/O; clear the handler first.
+.Pp
+The listing shows the I/O a handler picks under
+.Sy FILTER .
+.
+.It Xo
+.Nm zinject
 .Fl t Sy data
 .Fl C Ar dvas
 .Op Fl e Ar device_error
@@ -423,6 +482,9 @@ fails.
 .It Fl P Sy import Ns | Ns Sy export
 Delay a future import or export
 .Pq requires Fl s .
+.It Fl Q Ar priority
+At a hold point, hold only I/O of this priority
+.Pq requires Fl n Ar point Fl A Sy pause .
 .It Fl q
 Quiet mode.
 Only print the handler number added.

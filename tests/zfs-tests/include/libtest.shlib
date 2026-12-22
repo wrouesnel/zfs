@@ -3204,9 +3204,9 @@ function verify_inject_points
 }
 
 #
-# Print field $2 (POINT, ACTION, MATCH or INJECT) of injection point handler
-# $1 (the ID printed by 'zinject -q -n'), from the listing 'zinject' prints,
-# or nothing if there is no such handler.
+# Print field $2 (POINT, ACTION, MATCH, INJECT or FILTER) of injection point
+# handler $1 (the ID printed by 'zinject -q -n'), from the listing 'zinject'
+# prints, or nothing if there is no such handler.
 #
 function inject_point_field # id field
 {

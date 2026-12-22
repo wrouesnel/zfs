@@ -95,13 +95,15 @@
  * INJECTION POINTS
  *
  * With the -n option, zinject acts at a named injection point in the code:
- * a ZINJECT_POINT() or ZINJECT_POINT_STOP() in the module (sys/zinject.h),
- * so "git grep ZINJECT_POINT" lists them all.  It can force an error return
- * there, for error paths that would otherwise be difficult to test, or delay
- * or pause the thread that reaches it, to open a race window
- * deterministically.
+ * a ZINJECT_POINT(), ZINJECT_POINT_STOP() or ZINJECT_POINT_HOLD() in the
+ * module (sys/zinject.h), so "git grep ZINJECT_POINT" lists them all.  It
+ * can force an error return there, for error paths that would otherwise be
+ * difficult to test, or delay or pause the thread that reaches it, to open
+ * a race window deterministically.
  *
  *      zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
+ *          [-f freq] <pool>
+ *      zinject -n <point> -A pause [-d device] [-T iotype] [-Q priority]
  *          [-f freq] <pool>
  *
  * -e	Fail once with errno (default 'io'), then clear the handler, so a
@@ -112,6 +114,10 @@
  *	cleared with -c.  Use -w to wait until a thread has reached it.
  *	With -D, a pause also ends after msecs milliseconds; the handler
  *	stays, and counts that as a further injection.
+ *	At a ZINJECT_POINT_HOLD() point, such as zio:vdev_io_start, the
+ *	I/O is held instead and the thread goes on; the I/O carries on
+ *	once the handler is cleared.  There, -d, -T and -Q pick the I/O
+ *	by vdev, type and priority (sync_read, async_read, scrub, ...).
  *
  * Point handlers are matched by pool name and hold no reference on the
  * pool, so they stay in place while it is exported, imported or destroyed.
@@ -129,6 +135,8 @@
  * 	zinject -I [-s <seconds> | -g <txgs>] <pool>
  * 	zinject -w <state|0> [-W <delay>]
  * 	zinject -n <point> [-e errno | -D msecs | -A pause [-D msecs]]
+ *	    [-f freq] <pool>
+ * 	zinject -n <point> -A pause [-d device] [-T iotype] [-Q priority]
  *	    [-f freq] <pool>
  * 	zinject -E <delay> [-a] [-m] [-f freq] [-l level] [-r range]
  *	    [-T iotype] [-t type object | -b bookmark pool]
@@ -345,6 +353,63 @@ iotype_to_str(zinject_iotype_t iotype)
 	return (iotypestrtable[iotype]);
 }
 
+/* zio priorities, by the names of their vdev_queue tunables */
+static const char *const prioritystrtable[ZIO_PRIORITY_NOW + 1] = {
+	[ZIO_PRIORITY_SYNC_READ]	= "sync_read",
+	[ZIO_PRIORITY_SYNC_WRITE]	= "sync_write",
+	[ZIO_PRIORITY_ASYNC_READ]	= "async_read",
+	[ZIO_PRIORITY_ASYNC_WRITE]	= "async_write",
+	[ZIO_PRIORITY_SCRUB]		= "scrub",
+	[ZIO_PRIORITY_REMOVAL]		= "removal",
+	[ZIO_PRIORITY_INITIALIZING]	= "initializing",
+	[ZIO_PRIORITY_TRIM]		= "trim",
+	[ZIO_PRIORITY_REBUILD]		= "rebuild",
+	[ZIO_PRIORITY_NOW]		= "now",
+};
+
+/* A priority by name, plus one as zi_level holds it, or 0 if unknown. */
+static uint32_t
+str_to_priority(const char *arg)
+{
+	for (uint_t p = 0; p <= ZIO_PRIORITY_NOW; p++)
+		if (prioritystrtable[p] != NULL &&
+		    strcasecmp(prioritystrtable[p], arg) == 0)
+			return (p + 1);
+	return (0);
+}
+
+/*
+ * What a point handler's I/O filters pick, for the listing: "-" for none,
+ * else "read,async_read,vdev=GUID" and so on.
+ */
+static const char *
+point_filter_str(const zinject_record_t *record)
+{
+	static char buf[64];
+	const char *sep = "";
+
+	buf[0] = '\0';
+	if (record->zi_iotype != ZINJECT_IOTYPE_NULL &&
+	    record->zi_iotype != ZINJECT_IOTYPE_ALL) {
+		(void) strlcat(buf, iotype_to_str(record->zi_iotype),
+		    sizeof (buf));
+		sep = ",";
+	}
+	if (record->zi_level != 0 && record->zi_level <= ZIO_PRIORITY_NOW + 1 &&
+	    prioritystrtable[record->zi_level - 1] != NULL) {
+		(void) strlcat(buf, sep, sizeof (buf));
+		(void) strlcat(buf, prioritystrtable[record->zi_level - 1],
+		    sizeof (buf));
+		sep = ",";
+	}
+	if (record->zi_guid != 0) {
+		size_t len = strlen(buf);
+		(void) snprintf(buf + len, sizeof (buf) - len, "%svdev=%llx",
+		    sep, (u_longlong_t)record->zi_guid);
+	}
+	return (buf[0] == '\0' ? "-" : buf);
+}
+
 /*
  * Print usage message.
  */
@@ -472,6 +537,15 @@ usage(void)
 	    "\t\t\tuntil the handler is cleared (-c).  Use -w to wait\n"
 	    "\t\t\tuntil a thread has reached it.  With -D, a pause\n"
 	    "\t\t\talso ends after that many milliseconds.\n"
+	    "\n"
+	    "\tzinject -n <point> -A pause [-d device] [-T iotype]\n"
+	    "\t\t[-Q priority] [-f freq] pool\n"
+	    "\n"
+	    "\t\tHold each I/O that reaches a hold point, such as\n"
+	    "\t\tzio:vdev_io_start, until the handler is cleared (-c).\n"
+	    "\t\t-d, -T and -Q pick the I/O by vdev, type and priority\n"
+	    "\t\t(sync_read, sync_write, async_read, async_write, scrub,\n"
+	    "\t\tremoval, initializing, trim, rebuild or now).\n"
 	    "\n"
 	    "\tzinject [-q] <-t type> [-C dvas] [-e errno] [-l level]\n"
 	    "\t\t[-r range] [-a] [-m] [-u] [-f freq] <object>\n"
@@ -689,17 +763,20 @@ print_point_handler(int id, const char *pool, zinject_record_t *record,
 		return (0);
 
 	if (*count == 0) {
-		(void) printf("%3s  %-15s  %-24s  %-12s  %6s  %s\n",
-		    "ID", "POOL", "POINT", "ACTION", "MATCH", "INJECT");
+		(void) printf("%3s  %-15s  %-24s  %-12s  %-24s  %6s  %s\n",
+		    "ID", "POOL", "POINT", "ACTION", "FILTER", "MATCH",
+		    "INJECT");
 		(void) printf("---  ---------------  ------------------------"
-		    "  ------------  ------  ------\n");
+		    "  ------------  ------------------------  ------"
+		    "  ------\n");
 	}
 
 	*count += 1;
 
-	(void) printf("%3d  %-15s  %-24s  %-12s  %6llu  %llu\n", id, pool,
-	    record->zi_func, point_action_str(record, B_FALSE),
-	    (u_longlong_t)record->zi_match_count,
+	/* INJECT stays last: scripts read it as $NF. */
+	(void) printf("%3d  %-15s  %-24s  %-12s  %-24s  %6llu  %llu\n", id,
+	    pool, record->zi_func, point_action_str(record, B_FALSE),
+	    point_filter_str(record), (u_longlong_t)record->zi_match_count,
 	    (u_longlong_t)record->zi_inject_count);
 
 	return (0);
@@ -1117,6 +1194,8 @@ main(int argc, char **argv)
 	char *delay_arg = NULL;
 	int point_pause = 0;
 	int error_given = 0;
+	uint32_t priority = 0;
+	int io_type_given = 0;
 
 	if ((g_zfs = libzfs_init()) == NULL) {
 		(void) fprintf(stderr, "%s\n", libzfs_error_init(errno));
@@ -1147,7 +1226,7 @@ main(int argc, char **argv)
 	}
 
 	while ((c = getopt(argc, argv,
-	    ":aA:b:C:d:D:E:f:Fg:qhIc:t:T:l:mn:r:s:e:uL:p:P:w:W:")) != -1) {
+	    ":aA:b:C:d:D:E:f:Fg:qhIc:t:T:l:mn:r:s:e:uL:p:P:Q:w:W:")) != -1) {
 		switch (c) {
 		case 'a':
 			flags |= ZINJECT_FLUSH_ARC;
@@ -1299,7 +1378,21 @@ main(int argc, char **argv)
 				return (1);
 			}
 			break;
+		case 'Q':
+			priority = str_to_priority(optarg);
+			if (priority == 0) {
+				(void) fprintf(stderr, "invalid priority "
+				    "'%s': must be 'sync_read', 'sync_write', "
+				    "'async_read', 'async_write', 'scrub', "
+				    "'removal', 'initializing', 'trim', "
+				    "'rebuild' or 'now'\n", optarg);
+				usage();
+				libzfs_fini(g_zfs);
+				return (1);
+			}
+			break;
 		case 'T':
+			io_type_given = 1;
 			io_type = str_to_iotype(optarg);
 			if (io_type == ZINJECT_IOTYPES) {
 				(void) fprintf(stderr, "invalid I/O type "
@@ -1408,6 +1501,14 @@ main(int argc, char **argv)
 		return (2);
 	}
 
+	if (priority != 0 && record.zi_cmd != ZINJECT_FUNC_FAULT) {
+		(void) fprintf(stderr, "priority (-Q) requires an "
+		    "injection point (-n)\n");
+		usage();
+		libzfs_fini(g_zfs);
+		return (2);
+	}
+
 	if (record.zi_duration != 0 && record.zi_cmd == 0)
 		record.zi_cmd = ZINJECT_IGNORED_WRITES;
 
@@ -1489,7 +1590,7 @@ main(int argc, char **argv)
 		return (error == 0 ? 0 : 1);
 	}
 
-	if (device != NULL) {
+	if (device != NULL && record.zi_cmd != ZINJECT_FUNC_FAULT) {
 		/*
 		 * Device (-d) injection uses a completely different mechanism
 		 * for doing injection, so handle it separately here.
@@ -1699,6 +1800,14 @@ main(int argc, char **argv)
 			libzfs_fini(g_zfs);
 			return (2);
 		}
+		if ((device != NULL || io_type_given || priority != 0) &&
+		    !point_pause) {
+			(void) fprintf(stderr, "injection point (-n) takes "
+			    "'-d', '-T' and '-Q' only with '-A pause'\n");
+			usage();
+			libzfs_fini(g_zfs);
+			return (2);
+		}
 		if (point_pause) {
 			record.zi_type = ZINJECT_POINT_PAUSE;
 			error = 0;
@@ -1710,6 +1819,18 @@ main(int argc, char **argv)
 		}
 		(void) strlcpy(pool, argv[0], sizeof (pool));
 		dataset[0] = '\0';
+		if (io_type_given)
+			record.zi_iotype = io_type;
+		record.zi_level = priority;
+		/* Only the vdev guid; this is still a point handler. */
+		if (device != NULL) {
+			if (translate_device(pool, device, TYPE_INVAL,
+			    &record) != 0) {
+				libzfs_fini(g_zfs);
+				return (1);
+			}
+			record.zi_cmd = ZINJECT_FUNC_FAULT;
+		}
 	} else if (type == TYPE_INVAL) {
 		if (flags == 0) {
 			(void) fprintf(stderr, "at least one of '-b', '-d', "
