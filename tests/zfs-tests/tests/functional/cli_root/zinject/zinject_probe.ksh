@@ -27,6 +27,7 @@ function cleanup
 {
 	log_pos zinject -c all
 	log_pos zpool clear $TESTPOOL
+	[[ -n $sync_pid ]] && wait $sync_pid
 	log_pos zpool destroy -f $TESTPOOL
 	log_pos restore_tunable TXG_TIMEOUT
 }
@@ -51,8 +52,11 @@ log_must zinject -d $DISK1 -e io -T probe $TESTPOOL
 log_must zinject -d $DISK1 -e io -T write $TESTPOOL
 
 # force the sync now. backgrounded, because the pool will suspend and we don't
-# want to block.
-log_pos zpool sync &
+# want to block. Not through log_pos: a background log_pos shares the test's
+# /tmp/log.$$ files, and removes the ones cleanup's log_pos calls are using
+# when the sync returns.
+zpool sync &
+sync_pid=$!
 
 log_note "waiting for pool to suspend"
 typeset -i tries=30
