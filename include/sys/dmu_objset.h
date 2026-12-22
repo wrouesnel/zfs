@@ -190,6 +190,12 @@ struct objset {
 
 	/* Protects changes to DMU_{USER,GROUP,PROJECT}USED_OBJECT */
 	kmutex_t os_userused_lock;
+	/*
+	 * Accounting deltas that couldn't be applied to the user, group and
+	 * project used objects, retried when the objset next syncs.
+	 * Protected by os_userused_lock.
+	 */
+	avl_tree_t os_userquota_deferred[3];
 
 	/* stuff we store for the user */
 	kmutex_t os_user_ptr_lock;

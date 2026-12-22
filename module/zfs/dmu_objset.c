@@ -89,6 +89,8 @@ static void dmu_objset_find_dp_cb(void *arg);
 
 static void dmu_objset_upgrade(objset_t *os, dmu_objset_upgrade_cb_t cb);
 static void dmu_objset_upgrade_stop(objset_t *os);
+static void userquota_deferred_create(objset_t *os);
+static void userquota_deferred_destroy(objset_t *os);
 
 void
 dmu_objset_init(void)
@@ -671,6 +673,7 @@ dmu_objset_open_impl(spa_t *spa, dsl_dataset_t *ds, blkptr_t *bp,
 
 	mutex_init(&os->os_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&os->os_userused_lock, NULL, MUTEX_DEFAULT, NULL);
+	userquota_deferred_create(os);
 	mutex_init(&os->os_obj_lock, NULL, MUTEX_DEFAULT, NULL);
 	mutex_init(&os->os_phys_lock, NULL, MUTEX_DEFAULT, NULL);
 	cv_init(&os->os_phys_cv, NULL, CV_DEFAULT, NULL);
@@ -1148,6 +1151,7 @@ dmu_objset_evict_done(objset_t *os)
 	    os->os_obj_next_percpu_len * sizeof (os->os_obj_next_percpu[0]));
 
 	mutex_destroy(&os->os_lock);
+	userquota_deferred_destroy(os);
 	mutex_destroy(&os->os_userused_lock);
 	mutex_destroy(&os->os_obj_lock);
 	mutex_destroy(&os->os_phys_lock);
@@ -1979,51 +1983,129 @@ userquota_compare(const void *l, const void *r)
 }
 
 static void
-do_userquota_cacheflush(objset_t *os, userquota_cache_t *cache, dmu_tx_t *tx)
+userquota_deferred_create(objset_t *os)
 {
-	void *cookie;
-	userquota_node_t *uqn;
-
-	ASSERT(dmu_tx_is_syncing(tx));
-
-	cookie = NULL;
-	while ((uqn = avl_destroy_nodes(&cache->uqc_user_deltas,
-	    &cookie)) != NULL) {
-		/*
-		 * os_userused_lock protects against concurrent calls to
-		 * zap_increment().  It's needed because zap_increment()
-		 * is not thread-safe (i.e. not atomic).
-		 */
-		mutex_enter(&os->os_userused_lock);
-		VERIFY0(zap_increment(os, DMU_USERUSED_OBJECT,
-		    uqn->uqn_id, uqn->uqn_delta, tx));
-		mutex_exit(&os->os_userused_lock);
-		kmem_free(uqn, sizeof (*uqn));
+	for (int i = 0; i < ARRAY_SIZE(os->os_userquota_deferred); i++) {
+		avl_create(&os->os_userquota_deferred[i], userquota_compare,
+		    sizeof (userquota_node_t),
+		    offsetof(userquota_node_t, uqn_node));
 	}
-	avl_destroy(&cache->uqc_user_deltas);
+}
 
-	cookie = NULL;
-	while ((uqn = avl_destroy_nodes(&cache->uqc_group_deltas,
-	    &cookie)) != NULL) {
-		mutex_enter(&os->os_userused_lock);
-		VERIFY0(zap_increment(os, DMU_GROUPUSED_OBJECT,
-		    uqn->uqn_id, uqn->uqn_delta, tx));
-		mutex_exit(&os->os_userused_lock);
-		kmem_free(uqn, sizeof (*uqn));
-	}
-	avl_destroy(&cache->uqc_group_deltas);
+/*
+ * Deltas still deferred when the objset is evicted are lost: the accounting
+ * for those IDs stays off by that much.
+ */
+static void
+userquota_deferred_destroy(objset_t *os)
+{
+	for (int i = 0; i < ARRAY_SIZE(os->os_userquota_deferred); i++) {
+		avl_tree_t *deferred = &os->os_userquota_deferred[i];
+		userquota_node_t *uqn;
+		ulong_t n = avl_numnodes(deferred);
 
-	if (dmu_objset_projectquota_enabled(os)) {
-		cookie = NULL;
-		while ((uqn = avl_destroy_nodes(&cache->uqc_project_deltas,
-		    &cookie)) != NULL) {
-			mutex_enter(&os->os_userused_lock);
-			VERIFY0(zap_increment(os, DMU_PROJECTUSED_OBJECT,
-			    uqn->uqn_id, uqn->uqn_delta, tx));
-			mutex_exit(&os->os_userused_lock);
+		if (n != 0) {
+			zfs_dbgmsg("pool %s: dropping %lu deferred "
+			    "accounting deltas for object %lld of an "
+			    "evicted objset", spa_name(os->os_spa), n,
+			    (longlong_t)(DMU_USERUSED_OBJECT - i));
+		}
+		while ((uqn = avl_first(deferred)) != NULL) {
+			avl_remove(deferred, uqn);
 			kmem_free(uqn, sizeof (*uqn));
 		}
-		avl_destroy(&cache->uqc_project_deltas);
+		avl_destroy(deferred);
+	}
+}
+
+/*
+ * Add uqn to the tree, merging it into the node for the same ID if there is
+ * one.  The tree takes ownership of uqn.
+ */
+static void
+userquota_merge_node(avl_tree_t *avl, userquota_node_t *uqn)
+{
+	avl_index_t idx;
+	userquota_node_t *found = avl_find(avl, uqn, &idx);
+
+	if (found != NULL) {
+		found->uqn_delta += uqn->uqn_delta;
+		kmem_free(uqn, sizeof (*uqn));
+	} else {
+		avl_insert(avl, uqn, idx);
+	}
+}
+
+/*
+ * Apply the deltas in cache to one accounting ZAP, then destroy cache.
+ *
+ * zap_increment() may have to read the ZAP's blocks, and here in syncing
+ * context that read can fail (EIO, ECKSUM, ...) when no copy of a block is
+ * readable.  The accounting objects only record space usage; nothing else in
+ * the pool depends on them, so a failure must not take the pool down.  A
+ * delta that can't be applied is kept in os_userquota_deferred and retried
+ * the next time this objset syncs.  The failed read has already been
+ * reported (ereport, persistent error log).
+ */
+static void
+userquota_cacheflush_one(objset_t *os, uint64_t obj, avl_tree_t *cache,
+    avl_tree_t *deferred, dmu_tx_t *tx)
+{
+	userquota_node_t *uqn;
+	void *cookie = NULL;
+	uint64_t nfailed = 0;
+	int error = 0;
+
+	/*
+	 * os_userused_lock protects against concurrent calls to
+	 * zap_increment().  It's needed because zap_increment()
+	 * is not thread-safe (i.e. not atomic).  It also protects
+	 * the deferred tree.
+	 */
+	mutex_enter(&os->os_userused_lock);
+	while ((uqn = avl_first(deferred)) != NULL) {
+		avl_remove(deferred, uqn);
+		userquota_merge_node(cache, uqn);
+	}
+	mutex_exit(&os->os_userused_lock);
+
+	while ((uqn = avl_destroy_nodes(cache, &cookie)) != NULL) {
+		mutex_enter(&os->os_userused_lock);
+		int err = zap_increment(os, obj, uqn->uqn_id, uqn->uqn_delta,
+		    tx);
+		if (err != 0) {
+			error = err;
+			nfailed++;
+			userquota_merge_node(deferred, uqn);
+			uqn = NULL;
+		}
+		mutex_exit(&os->os_userused_lock);
+		if (uqn != NULL)
+			kmem_free(uqn, sizeof (*uqn));
+	}
+	avl_destroy(cache);
+
+	if (nfailed != 0) {
+		zfs_dbgmsg("objset %llu: can't update accounting object %lld "
+		    "(error %d), %llu deltas deferred",
+		    (u_longlong_t)dmu_objset_id(os), (longlong_t)obj, error,
+		    (u_longlong_t)nfailed);
+	}
+}
+
+static void
+do_userquota_cacheflush(objset_t *os, userquota_cache_t *cache, dmu_tx_t *tx)
+{
+	ASSERT(dmu_tx_is_syncing(tx));
+
+	userquota_cacheflush_one(os, DMU_USERUSED_OBJECT,
+	    &cache->uqc_user_deltas, &os->os_userquota_deferred[0], tx);
+	userquota_cacheflush_one(os, DMU_GROUPUSED_OBJECT,
+	    &cache->uqc_group_deltas, &os->os_userquota_deferred[1], tx);
+	if (dmu_objset_projectquota_enabled(os)) {
+		userquota_cacheflush_one(os, DMU_PROJECTUSED_OBJECT,
+		    &cache->uqc_project_deltas, &os->os_userquota_deferred[2],
+		    tx);
 	}
 }
 
