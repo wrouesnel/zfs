@@ -727,7 +727,7 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 	result = zpl_write_cache_pages(mapping, wbc, &for_sync);
 	if (sync_mode != wbc->sync_mode) {
 		if ((result = zpl_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
-			return (result);
+			goto out;
 
 		if (zfsvfs->z_log != NULL) {
 			/*
@@ -749,7 +749,7 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 		 * but to escape.
 		 */
 		if (result != 0)
-			return (result);
+			goto out;
 
 		/*
 		 * We need to call write_cache_pages() again (we can't just
@@ -761,6 +761,16 @@ zpl_writepages(struct address_space *mapping, struct writeback_control *wbc)
 		wbc->sync_mode = sync_mode;
 		result = zpl_write_cache_pages(mapping, wbc, &for_sync);
 	}
+out:
+	/*
+	 * Give the caller its sync mode back, on every path. The flusher
+	 * looks at it after we return: for WB_SYNC_ALL, it marks an inode
+	 * that is still dirty as dirtied now, so that this sync doesn't
+	 * queue the inode again (its livelock prevention). Left at
+	 * WB_SYNC_NONE after a failed commit, a sync(2) or syncfs(2) would
+	 * keep writing back an inode whose pages can't be written.
+	 */
+	wbc->sync_mode = sync_mode;
 	return (result);
 }
 

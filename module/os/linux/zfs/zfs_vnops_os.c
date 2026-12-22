@@ -3846,11 +3846,29 @@ top:
 	return (error);
 }
 
-/* Finish page writeback. */
+/*
+ * Finish page writeback.  wbc is the writeback that is still writing the
+ * page out from zfs_putpage(), or NULL once that has returned.
+ */
 static inline void
-zfs_page_writeback_done(struct page *pp, int err)
+zfs_page_writeback_done(struct page *pp, struct writeback_control *wbc,
+    int err)
 {
-	if (err != 0) {
+	if (err != 0 && wbc != NULL) {
+		/*
+		 * The page was never written, and the writeback that took it
+		 * is still running. Re-dirty the page as one it skipped, as
+		 * when zfs_putpage() finds it can't write it now: the kernel
+		 * then doesn't count the page as written, or as newly dirtied.
+		 * Otherwise a writeback that can't write anything at all (the
+		 * pool is suspended, with failmode=continue) still looks to
+		 * the flusher as if it were making progress, and it writes
+		 * the inode back again at once: background writeback spins
+		 * for as long as the pool stays suspended. Skipped pages make
+		 * it put the inode aside and retry later.
+		 */
+		redirty_page_for_writepage(wbc, pp);
+	} else if (err != 0) {
 		/*
 		 * Writeback failed. Re-dirty the page. It was undirtied before
 		 * the IO was issued (in zfs_putpage() or write_cache_pages()).
@@ -3878,7 +3896,7 @@ zfs_page_writeback_done(struct page *pp, int err)
 static void
 zfs_putpage_commit_cb(void *arg, int err)
 {
-	zfs_page_writeback_done(arg, err);
+	zfs_page_writeback_done(arg, NULL, err);
 }
 
 /*
@@ -4052,7 +4070,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	err = dmu_tx_assign(tx, DMU_TX_WAIT);
 	if (err != 0) {
 		dmu_tx_abort(tx);
-		zfs_page_writeback_done(pp, err);
+		zfs_page_writeback_done(pp, wbc, err);
 		zfs_rangelock_exit(lr);
 		zfs_exit(zfsvfs, FTAG);
 
@@ -4135,7 +4153,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 		 * Async writeback is logged and written to the DMU, so page
 		 * can now be unlocked.
 		 */
-		zfs_page_writeback_done(pp, 0);
+		zfs_page_writeback_done(pp, NULL, 0);
 	}
 
 	dmu_tx_commit(tx);
