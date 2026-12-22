@@ -1082,8 +1082,16 @@ zfs_xvattr_set(znode_t *zp, xvattr_t *xvap, dmu_tx_t *tx)
 		zfs_set_inode_flags(zp, ZTOI(zp));
 }
 
+/*
+ * Like zfs_zget(), but if unlinkedp isn't NULL, set *unlinkedp to B_TRUE
+ * when ENOENT is returned because the file has been removed (its znode is
+ * marked unlinked) and the VFS is evicting its inode, so that no reference
+ * can be taken although the object still exists.  This lasts until
+ * zfs_rmnode() frees the object.
+ */
 int
-zfs_zget(zfsvfs_t *zfsvfs, uint64_t obj_num, znode_t **zpp)
+zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num, znode_t **zpp,
+    boolean_t *unlinkedp)
 {
 	dmu_object_info_t doi;
 	dmu_buf_t	*db;
@@ -1093,6 +1101,8 @@ zfs_zget(zfsvfs_t *zfsvfs, uint64_t obj_num, znode_t **zpp)
 	sa_handle_t	*hdl;
 
 	*zpp = NULL;
+	if (unlinkedp != NULL)
+		*unlinkedp = B_FALSE;
 
 again:
 	zh = zfs_znode_hold_enter(zfsvfs, obj_num);
@@ -1147,9 +1157,11 @@ again:
 		 * the VFS that this inode should not be evicted.
 		 */
 		if (igrab(ZTOI(zp)) == NULL) {
-			if (zp->z_unlinked)
+			if (zp->z_unlinked) {
 				err = SET_ERROR(ENOENT);
-			else
+				if (unlinkedp != NULL)
+					*unlinkedp = B_TRUE;
+			} else
 				err = SET_ERROR(EAGAIN);
 		} else {
 			*zpp = zp;
@@ -1192,6 +1204,12 @@ again:
 	}
 	zfs_znode_hold_exit(zfsvfs, zh);
 	return (err);
+}
+
+int
+zfs_zget(zfsvfs_t *zfsvfs, uint64_t obj_num, znode_t **zpp)
+{
+	return (zfs_zget_ext(zfsvfs, obj_num, zpp, NULL));
 }
 
 int
