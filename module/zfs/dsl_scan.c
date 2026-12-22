@@ -120,7 +120,7 @@ static void scan_ds_queue_insert(dsl_scan_t *scn, uint64_t dsobj, uint64_t txg);
 static void scan_ds_queue_remove(dsl_scan_t *scn, uint64_t dsobj);
 static void scan_ds_queue_sync(dsl_scan_t *scn, dmu_tx_t *tx);
 static uint64_t dsl_scan_count_data_disks(spa_t *spa);
-static void read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb);
+static int read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb);
 
 extern uint_t zfs_vdev_async_write_active_min_dirty_percent;
 static int zfs_scan_blkstats = 0;
@@ -846,6 +846,8 @@ dsl_errorscrub_setup_sync(void *arg, dmu_tx_t *tx)
 	scn->errorscrub_phys.dep_examined = 0;
 	scn->errorscrub_phys.dep_errors = 0;
 	scn->errorscrub_phys.dep_cursor = 0;
+	scn->errorscrub_head_obj = 0;
+	scn->errorscrub_head_cursor = 0;
 	zap_cursor_init_serialized(&scn->errorscrub_cursor,
 	    spa->spa_meta_objset, spa->spa_errlog_last,
 	    scn->errorscrub_phys.dep_cursor);
@@ -1202,9 +1204,13 @@ dsl_errorscrub_done(dsl_scan_t *scn, boolean_t complete, dmu_tx_t *tx)
 
 	scn->errorscrub_phys.dep_state = complete ? DSS_FINISHED : DSS_CANCELED;
 	spa->spa_scrub_active = B_FALSE;
-	spa_errlog_rotate(spa);
+	if (spa_feature_is_enabled(spa, SPA_FEATURE_HEAD_ERRLOG))
+		spa_errlog_merge_errorscrub(spa);
+	else
+		spa_errlog_rotate(spa);
 	scn->errorscrub_phys.dep_end_time = gethrestime_sec();
 	zap_cursor_fini(&scn->errorscrub_cursor);
+	scn->errorscrub_head_obj = 0;
 
 	if (spa->spa_errata == ZPOOL_ERRATA_ZOL_2094_SCRUB)
 		spa->spa_errata = 0;
@@ -4168,18 +4174,20 @@ name_to_object(char *buf, uint64_t *obj)
 	ASSERT(*buf == '\0');
 }
 
-static void
+static int
 read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb)
 {
 	dsl_pool_t *dp = scn->scn_dp;
 	dsl_dataset_t *ds;
 	objset_t *os;
-	if (dsl_dataset_hold_obj(dp, zb.zb_objset, FTAG, &ds) != 0)
-		return;
+	int error = dsl_dataset_hold_obj(dp, zb.zb_objset, FTAG, &ds);
+	if (error != 0)
+		return (error);
 
-	if (dmu_objset_from_ds(ds, &os) != 0) {
+	error = dmu_objset_from_ds(ds, &os);
+	if (error != 0) {
 		dsl_dataset_rele(ds, FTAG);
-		return;
+		return (error);
 	}
 
 	/*
@@ -4194,33 +4202,34 @@ read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb)
 	if (dsl_dataset_get_keystatus(ds->ds_dir) ==
 	    ZFS_KEYSTATUS_UNAVAILABLE) {
 		dsl_dataset_rele(ds, FTAG);
-		return;
+		return (SET_ERROR(EACCES));
 	}
 
 	dnode_t *dn;
 	blkptr_t bp;
 
-	if (dnode_hold(os, zb.zb_object, FTAG, &dn) != 0) {
+	error = dnode_hold(os, zb.zb_object, FTAG, &dn);
+	if (error != 0) {
 		dsl_dataset_rele(ds, FTAG);
-		return;
+		return (error);
 	}
 
 	rw_enter(&dn->dn_struct_rwlock, RW_READER);
-	int error = dbuf_dnode_findbp(dn, zb.zb_level, zb.zb_blkid, &bp, NULL,
+	error = dbuf_dnode_findbp(dn, zb.zb_level, zb.zb_blkid, &bp, NULL,
 	    NULL);
 
 	if (error) {
 		rw_exit(&dn->dn_struct_rwlock);
 		dnode_rele(dn, FTAG);
 		dsl_dataset_rele(ds, FTAG);
-		return;
+		return (error);
 	}
 
 	if (!error && BP_IS_HOLE(&bp)) {
 		rw_exit(&dn->dn_struct_rwlock);
 		dnode_rele(dn, FTAG);
 		dsl_dataset_rele(ds, FTAG);
-		return;
+		return (0);
 	}
 
 	int zio_flags = ZIO_FLAG_SCAN_THREAD | ZIO_FLAG_CANFAIL |
@@ -4242,13 +4251,33 @@ read_by_block_level(dsl_scan_t *scn, zbookmark_phys_t zb)
 	rw_exit(&dn->dn_struct_rwlock);
 	dnode_rele(dn, FTAG);
 	dsl_dataset_rele(ds, FTAG);
+	return (0);
 }
 
 /*
- * We keep track of the scrubbed error blocks in "count". This will be used
- * when deciding whether we exceeded zfs_scrub_error_blocks_per_txg. This
- * function is modelled after check_filesystem().
+ * We keep track of the scrubbed error blocks in "count". The caller uses it
+ * to decide whether we exceeded zfs_scrub_error_blocks_per_txg, between
+ * error log entries: an entry is always scrubbed in the head dataset and all
+ * of its snapshots, so that the caller can resume after it. Returns 0 only if
+ * every copy of the block that is still referenced was read without error
+ * (or none is left), so that the caller can drop the entry from the error
+ * log. This function is modelled after check_filesystem().
  */
+static int
+scrub_error_block(dsl_scan_t *scn, spa_t *spa, zbookmark_phys_t zb)
+{
+	scn->scn_zio_root = zio_root(spa, NULL, NULL, ZIO_FLAG_CANFAIL);
+	/* We have already acquired the config lock for spa */
+	int error = read_by_block_level(scn, zb);
+	int rerror = zio_wait(scn->scn_zio_root);
+	scn->scn_zio_root = NULL;
+
+	/* The object or dataset is gone: so is the damaged block. */
+	if (error == ENOENT)
+		error = 0;
+	return (error != 0 ? error : rerror);
+}
+
 static int
 scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
     int *count)
@@ -4264,8 +4293,12 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 	uint64_t latest_txg;
 	uint64_t txg_to_consider = spa->spa_syncing_txg;
 	boolean_t check_snapshot = B_TRUE;
+	int read_error = 0;
 
 	error = find_birth_txg(ds, zep, &latest_txg);
+	/* Not knowing where the block is, keep its entry in the error log. */
+	if (error != 0 && error != ENOENT)
+		read_error = error;
 
 	/*
 	 * If find_birth_txg() errors out, then err on the side of caution and
@@ -4277,23 +4310,12 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 		/* Block neither free nor re written. */
 		zbookmark_phys_t zb;
 		zep_to_zb(fs, zep, &zb);
-		scn->scn_zio_root = zio_root(spa, NULL, NULL,
-		    ZIO_FLAG_CANFAIL);
-		/* We have already acquired the config lock for spa */
-		read_by_block_level(scn, zb);
-
-		(void) zio_wait(scn->scn_zio_root);
-		scn->scn_zio_root = NULL;
+		read_error = zio_worst_error(read_error,
+		    scrub_error_block(scn, spa, zb));
 
 		scn->errorscrub_phys.dep_examined++;
 		scn->errorscrub_phys.dep_to_examine--;
 		(*count)++;
-		if ((*count) == zfs_scrub_error_blocks_per_txg ||
-		    dsl_error_scrub_check_suspend(scn, &zb)) {
-			dsl_dataset_rele(ds, FTAG);
-			return (SET_ERROR(EFAULT));
-		}
-
 		check_snapshot = B_FALSE;
 	} else if (error == 0) {
 		txg_to_consider = latest_txg;
@@ -4317,7 +4339,7 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 	if (snap_count == 0) {
 		/* Filesystem without snapshots. */
 		dsl_dataset_rele(ds, FTAG);
-		return (0);
+		return (read_error);
 	}
 
 	uint64_t snap_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
@@ -4325,15 +4347,19 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 
 	dsl_dataset_rele(ds, FTAG);
 
-	/* Check only snapshots created from this file system. */
-	while (snap_obj != 0 && zep->zb_birth < snap_obj_txg &&
-	    snap_obj_txg <= txg_to_consider) {
+	/*
+	 * Check only snapshots created from this file system, newest first.
+	 * Skip the ones taken after the block was rewritten (they hold the
+	 * new block), but go on to the older ones, which may still hold it.
+	 */
+	while (snap_obj != 0 && zep->zb_birth < snap_obj_txg) {
 
 		error = dsl_dataset_hold_obj(dp, snap_obj, FTAG, &ds);
 		if (error != 0)
 			return (error);
 
-		if (dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj != fs) {
+		if (snap_obj_txg > txg_to_consider ||
+		    dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj != fs) {
 			snap_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
 			snap_obj_txg = dsl_dataset_phys(ds)->ds_prev_snap_txg;
 			dsl_dataset_rele(ds, FTAG);
@@ -4357,28 +4383,18 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 		if (affected) {
 			zbookmark_phys_t zb;
 			zep_to_zb(snap_obj, zep, &zb);
-			scn->scn_zio_root = zio_root(spa, NULL, NULL,
-			    ZIO_FLAG_CANFAIL);
-			/* We have already acquired the config lock for spa */
-			read_by_block_level(scn, zb);
-
-			(void) zio_wait(scn->scn_zio_root);
-			scn->scn_zio_root = NULL;
+			read_error = zio_worst_error(read_error,
+			    scrub_error_block(scn, spa, zb));
 
 			scn->errorscrub_phys.dep_examined++;
 			scn->errorscrub_phys.dep_to_examine--;
 			(*count)++;
-			if ((*count) == zfs_scrub_error_blocks_per_txg ||
-			    dsl_error_scrub_check_suspend(scn, &zb)) {
-				dsl_dataset_rele(ds, FTAG);
-				return (EFAULT);
-			}
 		}
 		snap_obj_txg = dsl_dataset_phys(ds)->ds_prev_snap_txg;
 		snap_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
 		dsl_dataset_rele(ds, FTAG);
 	}
-	return (0);
+	return (read_error);
 }
 
 void
@@ -4453,7 +4469,7 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 			scn->scn_zio_root = zio_root(dp->dp_spa, NULL,
 			    NULL, ZIO_FLAG_CANFAIL);
 			dsl_pool_config_enter(dp, FTAG);
-			read_by_block_level(scn, *zb);
+			(void) read_by_block_level(scn, *zb);
 			dsl_pool_config_exit(dp, FTAG);
 
 			(void) zio_wait(scn->scn_zio_root);
@@ -4494,10 +4510,21 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		name_to_object(za->za_name, &head_ds);
 		boolean_t config_held = B_FALSE;
 		uint64_t top_affected_fs;
+		nvlist_t *healed = fnvlist_alloc();
 
-		for (zap_cursor_init(head_ds_cursor, spa->spa_meta_objset,
-		    head_ds_err_obj); zap_cursor_retrieve(head_ds_cursor,
-		    head_ds_attr) == 0; zap_cursor_advance(head_ds_cursor)) {
+		/*
+		 * If the last txg stopped inside this dataset's error log,
+		 * resume where it stopped.
+		 */
+		uint64_t head_ds_pos = 0;
+		if (scn->errorscrub_head_obj == head_ds_err_obj)
+			head_ds_pos = scn->errorscrub_head_cursor;
+		scn->errorscrub_head_obj = 0;
+
+		for (zap_cursor_init_serialized(head_ds_cursor,
+		    spa->spa_meta_objset, head_ds_err_obj, head_ds_pos);
+		    zap_cursor_retrieve(head_ds_cursor, head_ds_attr) == 0;
+		    zap_cursor_advance(head_ds_cursor)) {
 
 			name_to_errphys(head_ds_attr->za_name, &head_ds_block);
 
@@ -4515,10 +4542,29 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 			if (error)
 				break;
 
-			error = scrub_filesystem(spa, top_affected_fs,
-			    &head_ds_block, &i);
+			/*
+			 * Every copy read without error: the block is not
+			 * damaged (any more), so its entry leaves this
+			 * dataset's error log.  Entries this error scrub
+			 * doesn't read stay in the log.
+			 */
+			if (scrub_filesystem(spa, top_affected_fs,
+			    &head_ds_block, &i) == 0)
+				fnvlist_add_boolean(healed,
+				    head_ds_attr->za_name);
 
-			if (error == SET_ERROR(EFAULT)) {
+			if ((zfs_scrub_error_blocks_per_txg != 0 &&
+			    i >= zfs_scrub_error_blocks_per_txg) ||
+			    dsl_error_scrub_check_suspend(scn, NULL)) {
+				/*
+				 * Stop here and resume after this entry next
+				 * txg, without advancing the outer cursor
+				 * past this dataset.
+				 */
+				zap_cursor_advance(head_ds_cursor);
+				scn->errorscrub_head_obj = head_ds_err_obj;
+				scn->errorscrub_head_cursor =
+				    zap_cursor_serialize(head_ds_cursor);
 				limit_exceeded = B_TRUE;
 				break;
 			}
@@ -4528,8 +4574,16 @@ dsl_errorscrub_sync(dsl_pool_t *dp, dmu_tx_t *tx)
 		kmem_free(head_ds_cursor, sizeof (*head_ds_cursor));
 		zap_attribute_free(head_ds_attr);
 
+		if (!nvlist_empty(healed))
+			spa_errlog_remove_head_entries(spa, head_ds, healed,
+			    tx);
+		fnvlist_free(healed);
+
 		if (config_held)
 			dsl_pool_config_exit(dp, FTAG);
+
+		if (limit_exceeded)
+			break;
 	}
 
 	zap_attribute_free(za);
