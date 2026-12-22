@@ -1885,6 +1885,7 @@ ZTS_SCRIPT_FILES = \
 	functional/failmode/failmode_syncalways_continue.ksh \
 	functional/failmode/failmode_nowait_wait.ksh \
 	functional/failmode/failmode_sync_suspended.ksh \
+	functional/failmode/failmode_writeback_suspended.ksh \
 	functional/failmode/failmode_vdev_state.ksh \
 	functional/failmode/failmode_vdev_detach.ksh \
 	functional/failmode/failmode_dio_unwritable.ksh \
