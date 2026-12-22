@@ -1185,6 +1185,87 @@ spa_errlog_rotate(spa_t *spa)
 }
 
 /*
+ * Called when an error scrub ends.  An error scrub reads only the blocks in
+ * the error log, and may not have read all of them (it was canceled, or the
+ * log changed under it), so unlike a scrub it does not replace the log:
+ * spa_errlog_sync() adds the errors it found to the log, and the entries it
+ * read without error have already been removed as healed.
+ */
+void
+spa_errlog_merge_errorscrub(spa_t *spa)
+{
+	mutex_enter(&spa->spa_errlist_lock);
+	spa->spa_errorscrub_finished = B_TRUE;
+	mutex_exit(&spa->spa_errlist_lock);
+}
+
+/*
+ * Remove the entries named in "names" (head_errlog format) from the error
+ * logs of head dataset head_ds only, in both on-disk logs.  Used by the error
+ * scrub for the entries it read without error.  Unlike
+ * spa_remove_healed_errors(), this leaves an entry of the same name in another
+ * dataset's log alone.  Called in syncing context.
+ */
+void
+spa_errlog_remove_head_entries(spa_t *spa, uint64_t head_ds, nvlist_t *names,
+    dmu_tx_t *tx)
+{
+	objset_t *mos = spa->spa_meta_objset;
+	uint64_t logs[2];
+
+	ASSERT(dmu_tx_is_syncing(tx));
+
+	mutex_enter(&spa->spa_errlog_lock);
+	logs[0] = spa->spa_errlog_last;
+	logs[1] = spa->spa_errlog_scrub;
+	for (int l = 0; l < 2; l++) {
+		uint64_t obj;
+		if (logs[l] == 0 ||
+		    zap_lookup_int_key(mos, logs[l], head_ds, &obj) != 0)
+			continue;
+		for (nvpair_t *pair = nvlist_next_nvpair(names, NULL);
+		    pair != NULL; pair = nvlist_next_nvpair(names, pair))
+			(void) zap_remove(mos, obj, nvpair_name(pair), tx);
+	}
+	mutex_exit(&spa->spa_errlog_lock);
+}
+
+/*
+ * Free the per-dataset logs that the error scrub emptied, so that the log
+ * counts only datasets with errors (spa_get_last_errlog_size()).
+ */
+static void
+prune_empty_errlogs(spa_t *spa, uint64_t spa_err_obj, dmu_tx_t *tx)
+{
+	objset_t *mos = spa->spa_meta_objset;
+	nvlist_t *empty = fnvlist_alloc();
+	zap_cursor_t zc;
+	zap_attribute_t *za = zap_attribute_alloc();
+
+	if (spa_err_obj == 0)
+		goto out;
+
+	for (zap_cursor_init(&zc, mos, spa_err_obj);
+	    zap_cursor_retrieve(&zc, za) == 0; zap_cursor_advance(&zc)) {
+		uint64_t count;
+		if (zap_count(mos, za->za_first_integer, &count) == 0 &&
+		    count == 0)
+			fnvlist_add_uint64(empty, za->za_name,
+			    za->za_first_integer);
+	}
+	zap_cursor_fini(&zc);
+
+	for (nvpair_t *pair = nvlist_next_nvpair(empty, NULL);
+	    pair != NULL; pair = nvlist_next_nvpair(empty, pair)) {
+		(void) zap_remove(mos, spa_err_obj, nvpair_name(pair), tx);
+		VERIFY0(dmu_object_free(mos, fnvpair_value_uint64(pair), tx));
+	}
+out:
+	zap_attribute_free(za);
+	fnvlist_free(empty);
+}
+
+/*
  * Discard any pending errors from the spa_t.  Called when unloading a faulted
  * pool, as the errors encountered during the open cannot be synced to disk.
  */
@@ -1298,6 +1379,53 @@ delete_errlog(spa_t *spa, uint64_t spa_err_obj, dmu_tx_t *tx)
 }
 
 /*
+ * Copy every entry of the head_errlog format log "from" into "*to",
+ * creating "*to" and its per-dataset logs as needed.
+ */
+static void
+merge_errlog(spa_t *spa, uint64_t from, uint64_t *to, dmu_tx_t *tx)
+{
+	objset_t *mos = spa->spa_meta_objset;
+	zap_cursor_t zc, hzc;
+	zap_attribute_t *za = zap_attribute_alloc();
+	zap_attribute_t *hza = zap_attribute_alloc();
+
+	ASSERT(spa_feature_is_enabled(spa, SPA_FEATURE_HEAD_ERRLOG));
+
+	if (*to == 0)
+		*to = zap_create(mos, DMU_OT_ERROR_LOG, DMU_OT_NONE, 0, tx);
+
+	for (zap_cursor_init(&zc, mos, from);
+	    zap_cursor_retrieve(&zc, za) == 0; zap_cursor_advance(&zc)) {
+		uint64_t head_ds, dst;
+		name_to_object(za->za_name, &head_ds);
+		if (zap_lookup_int_key(mos, *to, head_ds, &dst) != 0) {
+			dst = zap_create(mos, DMU_OT_ERROR_LOG, DMU_OT_NONE,
+			    0, tx);
+			(void) zap_update_int_key(mos, *to, head_ds, dst, tx);
+		}
+
+		for (zap_cursor_init(&hzc, mos, za->za_first_integer);
+		    zap_cursor_retrieve(&hzc, hza) == 0;
+		    zap_cursor_advance(&hzc)) {
+			uint64_t len = hza->za_num_integers;
+			char *name = kmem_zalloc(len + 1, KM_SLEEP);
+			if (hza->za_integer_length != 1 || len == 0 ||
+			    zap_lookup(mos, za->za_first_integer,
+			    hza->za_name, 1, len, name) != 0)
+				name[0] = '\0';
+			(void) zap_update(mos, dst, hza->za_name, 1,
+			    strlen(name) + 1, name, tx);
+			kmem_free(name, len + 1);
+		}
+		zap_cursor_fini(&hzc);
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(hza);
+	zap_attribute_free(za);
+}
+
+/*
  * Sync the error log out to disk.  This is a little tricky because the act of
  * writing the error log requires the spa_errlist_lock.  So, we need to lock the
  * error lists, take a copy of the lists, and then reinitialize them.  Then, we
@@ -1313,6 +1441,7 @@ spa_errlog_sync(spa_t *spa, uint64_t txg)
 	dmu_tx_t *tx;
 	avl_tree_t scrub, last;
 	int scrub_finished;
+	int errorscrub_finished;
 
 	mutex_enter(&spa->spa_errlist_lock);
 
@@ -1322,7 +1451,7 @@ spa_errlog_sync(spa_t *spa, uint64_t txg)
 	if (avl_numnodes(&spa->spa_errlist_scrub) == 0 &&
 	    avl_numnodes(&spa->spa_errlist_last) == 0 &&
 	    avl_numnodes(&spa->spa_errlist_healed) == 0 &&
-	    !spa->spa_scrub_finished) {
+	    !spa->spa_scrub_finished && !spa->spa_errorscrub_finished) {
 		mutex_exit(&spa->spa_errlist_lock);
 		return;
 	}
@@ -1330,6 +1459,8 @@ spa_errlog_sync(spa_t *spa, uint64_t txg)
 	spa_get_errlists(spa, &last, &scrub);
 	scrub_finished = spa->spa_scrub_finished;
 	spa->spa_scrub_finished = B_FALSE;
+	errorscrub_finished = spa->spa_errorscrub_finished;
+	spa->spa_errorscrub_finished = B_FALSE;
 
 	mutex_exit(&spa->spa_errlist_lock);
 
@@ -1363,6 +1494,19 @@ spa_errlog_sync(spa_t *spa, uint64_t txg)
 		spa->spa_errlog_scrub = 0;
 
 		sync_error_list(spa, &scrub, &spa->spa_errlog_last, tx);
+	} else if (errorscrub_finished) {
+		/*
+		 * An error scrub ended: keep the log, and add the errors it
+		 * found to it.
+		 */
+		sync_error_list(spa, &scrub, &spa->spa_errlog_last, tx);
+		if (spa->spa_errlog_scrub != 0) {
+			merge_errlog(spa, spa->spa_errlog_scrub,
+			    &spa->spa_errlog_last, tx);
+			delete_errlog(spa, spa->spa_errlog_scrub, tx);
+			spa->spa_errlog_scrub = 0;
+		}
+		prune_empty_errlogs(spa, spa->spa_errlog_last, tx);
 	}
 
 	/*
