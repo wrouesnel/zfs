@@ -1029,8 +1029,27 @@ zil_create(zilog_t *zilog)
 	 *    - the existing block is the wrong endianness
 	 */
 	if (BP_IS_HOLE(&blk) || BP_SHOULD_BYTESWAP(&blk)) {
-		tx = dmu_tx_create(zilog->zl_os);
-		VERIFY0(dmu_tx_assign(tx, DMU_TX_WAIT | DMU_TX_SUSPEND));
+		/*
+		 * Don't wait here for a suspended pool to resume, as
+		 * DMU_TX_SUSPEND would, holding zl_issuer_lock: crash the
+		 * ZIL as for the destroy wait above, so that zil_commit()
+		 * returns EIO or waits, as failmode= asks.  The pool can
+		 * suspend after zil_commit_itx_assign() checked it.
+		 */
+		for (;;) {
+			tx = dmu_tx_create(zilog->zl_os);
+			error = dmu_tx_assign(tx, 0);
+			if (error == 0)
+				break;
+			if (error == EIO || spa_suspended(zilog->zl_spa)) {
+				dmu_tx_abort(tx);
+				zil_crash(zilog);
+				return (NULL);
+			}
+			VERIFY3S(error, ==, ERESTART);
+			dmu_tx_wait(tx);
+			dmu_tx_abort(tx);
+		}
 		dsl_dataset_dirty(dmu_objset_ds(zilog->zl_os), tx);
 		txg = dmu_tx_get_txg(tx);
 
