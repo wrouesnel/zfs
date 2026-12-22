@@ -171,6 +171,13 @@ typedef struct dsl_scan {
 
 	/* zap cursor for tracing error scrub progress */
 	zap_cursor_t errorscrub_cursor;
+	/*
+	 * With head_errlog, where the error scrub stopped inside the error
+	 * log of one head dataset (errorscrub_head_obj, 0 if none): the
+	 * serialized position of the next entry to scrub.  In-core only.
+	 */
+	uint64_t errorscrub_head_obj;
+	uint64_t errorscrub_head_cursor;
 	/* members needed for syncing scan status to disk */
 	dsl_scan_phys_t scn_phys;	/* on disk representation of scan */
 	dsl_scan_phys_t scn_phys_cached;
