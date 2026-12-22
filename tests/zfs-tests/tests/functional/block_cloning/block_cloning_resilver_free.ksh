@@ -46,9 +46,16 @@ function cleanup
 	rm -rf $workdir
 }
 
+#
+# Read dbgmsg into a file before searching it. In "kstat dbgmsg | grep -q",
+# grep exits at the first match while kstat may still be writing a large
+# dbgmsg; kstat then fails on the closed pipe and calls log_fail in the
+# pipeline's subshell, which can run this test's cleanup there.
+#
 function traversal_finished
 {
-	kstat dbgmsg | grep -q "scan complete for $pool txg "
+	kstat dbgmsg >$workdir/dbgmsg
+	grep -q "scan complete for $pool txg " $workdir/dbgmsg
 }
 
 log_assert "A queued resilver read survives a freed reference to its block"
