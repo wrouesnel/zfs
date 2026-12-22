@@ -42,8 +42,11 @@ The steps inside one entry are:
 1) set up QEMU and boot the guest (~2-4m)
 2) install build dependencies in the guest (~2-4m)
 3) build zfs modules in the guest (~8-12m)
-4) run functional tests (~2-4h)
-5) package and upload per-OS test logs (~10s)
+4) check that a pool is imported at boot: create one on vm1's test disk,
+   reboot vm1, check it was imported and mounted (~1m; skipped on
+   FreeBSD and Alpine)
+5) run functional tests (~2-4h)
+6) package and upload per-OS test logs (~10s)
 
 A per-OS entry takes about 3 to 4 hours. Once all entries finish, the
 `cleanup` job aggregates the results into a summary.
