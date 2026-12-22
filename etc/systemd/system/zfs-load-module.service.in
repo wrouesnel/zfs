@@ -1,0 +1,11 @@
+[Unit]
+Description=Load the ZFS kernel module
+Documentation=man:zfs(4)
+DefaultDependencies=no
+After=systemd-modules-load.service
+ConditionPathIsDirectory=!/sys/module/zfs
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe zfs

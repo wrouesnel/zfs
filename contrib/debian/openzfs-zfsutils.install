@@ -7,6 +7,7 @@ usr/lib/systemd/system/zfs-import-cache.service
 usr/lib/systemd/system/zfs-import-scan.service
 usr/lib/systemd/system/zfs-import.target
 usr/lib/systemd/system/zfs-load-key.service
+usr/lib/systemd/system/zfs-load-module.service
 usr/lib/systemd/system/zfs-mount.service
 usr/lib/systemd/system/zfs-mount@.service
 usr/lib/systemd/system/zfs-scrub-monthly@.timer
