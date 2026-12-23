@@ -203,6 +203,11 @@ case "$OS" in
   *)
     # use xfs @ /var/tmp for all distros
     TDIR="/usr/share/zfs"
+    # If the zfs module was loaded at boot, systemd started the packages' ZED.
+    # Only one can run at a time, and the tests start their own.
+    if test -d /run/systemd/system; then
+        sudo systemctl stop zfs-zed.service || true
+    fi
     sudo -E modprobe zfs
     sudo mv -f /var/tmp/*.txt /tmp
     sudo mkfs.xfs -fq /dev/vdb
