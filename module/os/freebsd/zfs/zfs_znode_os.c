@@ -1099,6 +1099,19 @@ again:
 	return (err);
 }
 
+/*
+ * zfs_zget() waits for a doomed vnode to be reclaimed rather than failing,
+ * so it never fails for a removed file whose object still exists.
+ */
+int
+zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num, znode_t **zpp,
+    boolean_t *unlinkedp)
+{
+	if (unlinkedp != NULL)
+		*unlinkedp = B_FALSE;
+	return (zfs_zget(zfsvfs, obj_num, zpp));
+}
+
 int
 zfs_rezget(znode_t *zp)
 {

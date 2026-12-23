@@ -1422,21 +1422,25 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 	zgd_t *zgd;
 	int error = 0;
 	uint64_t zp_gen;
+	boolean_t unlinked;
 
 	ASSERT3P(lwb, !=, NULL);
 	ASSERT3U(size, !=, 0);
 
 	/*
-	 * Nothing to do if the file has been removed.  Any other failure
-	 * to get the znode (e.g. EBUSY on FreeBSD while the file system is
-	 * being unmounted, or ENOENT because a znode couldn't be allocated
-	 * for an object that still exists) is not a sign that the file is
-	 * gone: report EIO, and the ZIL waits for the txg to sync instead.
+	 * Nothing to do if the file has been removed: its object is freed,
+	 * or its znode is marked unlinked (as checked below) and the OS is
+	 * evicting it, so no reference can be taken (Linux, until
+	 * zfs_rmnode() frees the object).  Any other failure to get the
+	 * znode (e.g. EBUSY on FreeBSD while the file system is being
+	 * unmounted, or ENOENT because a znode couldn't be allocated for an
+	 * object that still exists) is not a sign that the file is gone:
+	 * report EIO, and the ZIL waits for the txg to sync instead.
 	 */
-	error = zfs_zget(zfsvfs, object, &zp);
+	error = zfs_zget_ext(zfsvfs, object, &zp, &unlinked);
 	if (error != 0) {
-		if (error == ENOENT &&
-		    dmu_object_info(os, object, NULL) == ENOENT)
+		if (error == ENOENT && (unlinked ||
+		    dmu_object_info(os, object, NULL) == ENOENT))
 			return (SET_ERROR(ENOENT));
 		return (SET_ERROR(EIO));
 	}
