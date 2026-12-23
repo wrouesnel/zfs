@@ -300,6 +300,13 @@ case "$1" in
     sudo -E service nfsd enable
     sudo -E service qemu-guest-agent enable
     sudo -E service samba_server enable
+    # Don't run cron in the test VMs, nothing here needs it.  It runs
+    # "periodic daily" at 03:01, whose security checks run find(1) with
+    # every mounted ufs and zfs file system as a root.  On FreeBSD 16,
+    # find opens all its root directories at the start, so the test pools
+    # stay busy for the whole run (half a minute or more) and "zpool
+    # export" fails.
+    sudo -E sysrc cron_enable="NO"
     ;;
   debian*|ubuntu*)
     sudo -E systemctl enable nfs-kernel-server
@@ -325,6 +332,17 @@ EOF
     ;;
 esac
 echo "##[endgroup]"
+
+# Don't run the distributions' scheduled jobs (package updates, man-db,
+# file system scrubs, ...) during the tests, nothing here needs them.
+# This masks every timer, so that none has to be listed by name, and cron.
+if command -v systemctl >/dev/null; then
+  echo "##[group]Mask timers and cron"
+  # shellcheck disable=SC2046
+  sudo -E systemctl mask cron.service crond.service \
+    $(systemctl list-unit-files --type=timer --no-legend | awk '{print $1}')
+  echo "##[endgroup]"
+fi
 
 # Setup Kernel cmdline
 CMDLINE="console=tty0 console=ttyS0,115200n8"
