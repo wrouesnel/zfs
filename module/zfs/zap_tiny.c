@@ -320,7 +320,8 @@ again:
  *
  * Returns 0        on success.
  * Returns EINVAL   if integer_size != 8.
- * Returns EOVERFLOW if num_integers < stride/8.
+ * Returns EOVERFLOW if num_integers < stride/8.  As for the other ZAP types,
+ * the integers that fit, the name and the conflict flag are still returned.
  */
 int
 tzap_lookup(zap_t *zap, mzap_ent_t *mze, uint64_t integer_size,
@@ -337,11 +338,9 @@ tzap_lookup(zap_t *zap, mzap_ent_t *mze, uint64_t integer_size,
 		return (SET_ERROR(EINVAL));
 
 	uint64_t stored_ints = stride / sizeof (uint64_t);
-	if (num_integers < stored_ints)
-		return (SET_ERROR(EOVERFLOW));
-
 	tzap_ent_phys_t *tze = TZE_PHYS(zap, mze);
-	memcpy(buf, tze_value(tze), stride);
+	memcpy(buf, tze_value(tze),
+	    MIN(num_integers, stored_ints) * sizeof (uint64_t));
 
 	if (realname != NULL)
 		(void) strlcpy(realname, tze_name_ptr(tze, stride), rn_len);
@@ -365,6 +364,8 @@ tzap_lookup(zap_t *zap, mzap_ent_t *mze, uint64_t integer_size,
 		}
 	}
 
+	if (num_integers < stored_ints)
+		return (SET_ERROR(EOVERFLOW));
 	return (0);
 }
 
