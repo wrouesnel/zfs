@@ -16,8 +16,19 @@
 
 . $STF_SUITE/tests/functional/cli_root/zpool_export/zpool_export.cfg
 
+#
+# The pool created by setup serves every test of the group: leave it imported
+# and mounted, as it was found.
+#
 function zpool_export_cleanup
 {
+	typeset pool
+
+	for pool in $TESTPOOL1 $TESTPOOL2; do
+		poolexists $pool && destroy_pool $pool
+	done
 	[[ -d $TESTDIR0 ]] && log_must rm -rf $TESTDIR0
-	default_cleanup_noexit
+
+	poolexists $TESTPOOL || log_must zpool import $TESTPOOL
+	ismounted $TESTPOOL/$TESTFS || log_must zfs mount $TESTPOOL/$TESTFS
 }

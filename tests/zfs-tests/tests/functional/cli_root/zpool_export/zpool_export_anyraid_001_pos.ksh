@@ -31,21 +31,19 @@ verify_runnable "global"
 
 function cleanup
 {
-	poolexists $TESTPOOL && destroy_pool $TESTPOOL
+	poolexists $TESTPOOL1 && destroy_pool $TESTPOOL1
 }
 
 log_assert "Verify an AnyRAID pool can be exported."
 log_onexit cleanup
 
-poolexists $TESTPOOL && destroy_pool $TESTPOOL
-
 create_sparse_files "disk" 4 $MINVDEVSIZE2
 
-log_must zpool create $TESTPOOL anymirror3 $disks
-log_must poolexists $TESTPOOL
-log_must zpool export $TESTPOOL
+log_must zpool create $TESTPOOL1 anymirror3 $disks
+log_must poolexists $TESTPOOL1
+log_must zpool export $TESTPOOL1
 
-poolexists $TESTPOOL && \
-        log_fail "$TESTPOOL unexpectedly found in 'zpool list' output."
+poolexists $TESTPOOL1 && \
+        log_fail "$TESTPOOL1 unexpectedly found in 'zpool list' output."
 
 log_pass "Successfully exported an AnyRAID pool."
