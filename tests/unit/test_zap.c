@@ -943,6 +943,88 @@ test_tinyzap_cursor_multi_int(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/*
+ * Looking up an entry with more integers than the buffer holds transfers as
+ * many as fit and returns EOVERFLOW; the name and the conflict flag are set
+ * as for a complete lookup.  The Linux ZPL relies on this: it reads only the
+ * first integer of a directory entry, and lets other consumers (Lustre) keep
+ * more after it.  With room for more integers than the entry has, only the
+ * entry's own are written.
+ */
+static MunitResult
+test_zap_lookup_short_buffer(const MunitParameter params[], void *data)
+{
+	(void) data;
+
+	const char *type = munit_parameters_get(params, "type");
+	dnode_t *dn;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+
+	if (strcmp(type, "tiny") == 0) {
+		/* The first add sets the entry shape: three integers. */
+		dn = (dnode_t *)mock_dnode_create(4096,
+		    DMU_OT_DIRECTORY_CONTENTS);
+		mzap_create_impl(dn, U8_TEXTPREP_TOUPPER, 0, tx);
+	} else {
+		dn = mock_zap_create_norm_fatzap(U8_TEXTPREP_TOUPPER);
+	}
+
+	/* "Hello" and "HELLO" have the same normalized form. */
+	const uint64_t hello[3] = { 11, 12, 13 };
+	const uint64_t upper[3] = { 21, 22, 23 };
+	const uint64_t world[3] = { 31, 32, 33 };
+	unit_ok(zap_add_by_dnode(dn, "Hello", sizeof (uint64_t), 3, hello, tx));
+	unit_ok(zap_add_by_dnode(dn, "HELLO", sizeof (uint64_t), 3, upper, tx));
+	unit_ok(zap_add_by_dnode(dn, "World", sizeof (uint64_t), 3, world, tx));
+	unit_true(mock_zap_is_params(dn, params, "type"));
+
+	const uint64_t unset = 0xdeadbeefdeadbeefULL;
+	for (uint64_t n = 1; n <= 4; n++) {
+		const int want = (n < 3) ? EOVERFLOW : 0;
+		uint64_t buf[4];
+		char name[16];
+		boolean_t conflict;
+
+		/* zap_lookup() */
+		buf[0] = buf[1] = buf[2] = buf[3] = unset;
+		unit_err(zap_lookup_by_dnode(dn, "World",
+		    sizeof (uint64_t), n, buf), want);
+		for (uint64_t i = 0; i < 4; i++)
+			unit_eq(buf[i], i < MIN(n, 3) ? world[i] : unset);
+
+		/* zap_lookup_norm(), no other name with this form */
+		buf[0] = buf[1] = buf[2] = buf[3] = unset;
+		name[0] = '\0';
+		conflict = B_TRUE;
+		unit_err(zap_lookup_norm_by_dnode(dn, "wORLD",
+		    sizeof (uint64_t), n, buf, MT_NORMALIZE,
+		    name, sizeof (name), &conflict), want);
+		for (uint64_t i = 0; i < 4; i++)
+			unit_eq(buf[i], i < MIN(n, 3) ? world[i] : unset);
+		unit_str_eq(name, "World");
+		unit_false(conflict);
+
+		/* zap_lookup_norm(), two names with this form: either one */
+		buf[0] = buf[1] = buf[2] = buf[3] = unset;
+		name[0] = '\0';
+		conflict = B_FALSE;
+		unit_err(zap_lookup_norm_by_dnode(dn, "hello",
+		    sizeof (uint64_t), n, buf, MT_NORMALIZE,
+		    name, sizeof (name), &conflict), want);
+		const uint64_t *v = (buf[0] == hello[0]) ? hello : upper;
+		for (uint64_t i = 0; i < 4; i++)
+			unit_eq(buf[i], i < MIN(n, 3) ? v[i] : unset);
+		unit_str_eq(name, v == hello ? "Hello" : "HELLO");
+		unit_true(conflict);
+	}
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	unit_true(mock_zap_is_params(dn, params, "type"));
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
 /* ========== */
 
 /* Cursor tests. */
@@ -1867,6 +1949,12 @@ static const MunitParameterEnum zap_type_params[] = {
 	{ 0 },
 };
 
+/* The types that can hold entries with more than one integer. */
+static const MunitParameterEnum zap_multi_int_type_params[] = {
+	UNIT_PARAM("type", "tiny", "fat"),
+	{ 0 },
+};
+
 #define	UNIT_TEST_ZAP_TYPES(name, func)	\
 	UNIT_TEST(name, func, zap_type_params)
 
@@ -1900,6 +1988,8 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("tinyzap_to_fatzap",		test_tinyzap_to_fatzap),
 	UNIT_TEST("tinyzap_lookup_errors",	test_tinyzap_lookup_errors),
 	UNIT_TEST("tinyzap_cursor_multi_int",	test_tinyzap_cursor_multi_int),
+	UNIT_TEST("zap_lookup_short_buffer",
+	    test_zap_lookup_short_buffer, zap_multi_int_type_params),
 
 	UNIT_TEST_ZAP_TYPES("cursor",		test_cursor),
 	UNIT_TEST_ZAP_TYPES("cursor_serialize",	test_cursor_serialize),
