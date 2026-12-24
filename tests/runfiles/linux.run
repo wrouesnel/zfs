@@ -176,6 +176,12 @@ tags = ['functional', 'fault']
 tests = ['large_dnode_006_pos', 'large_dnode_008_pos']
 tags = ['functional', 'features', 'large_dnode']
 
+[tests/functional/freezer:Linux]
+tests = ['freezer_txg_sync', 'freezer_suspended_pool', 'freezer_slow_pool']
+pre =
+post =
+tags = ['functional', 'freezer']
+
 [tests/functional/getfsuuid:Linux]
 tests = ['getfsuuid_001_pos', 'getfsuuid_002_pos', 'getfsuuid_003_pos']
 tags = ['functional', 'getfsuuid']

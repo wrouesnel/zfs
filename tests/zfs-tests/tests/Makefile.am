@@ -325,6 +325,7 @@ ZTS_DATA_FILES = \
 	functional/events/events_common.kshlib \
 	functional/failmode/failmode.kshlib \
 	functional/fault/fault.cfg \
+	functional/freezer/freezer.kshlib \
 	functional/gang_blocks/gang_blocks.kshlib \
 	functional/getfsuuid/getfsuuid.kshlib \
 	functional/grow/grow.cfg \
@@ -1937,6 +1938,9 @@ ZTS_SCRIPT_FILES = \
 	functional/features/large_dnode/large_dnode_008_pos.ksh \
 	functional/features/large_dnode/large_dnode_009_pos.ksh \
 	functional/features/large_dnode/setup.ksh \
+	functional/freezer/freezer_slow_pool.ksh \
+	functional/freezer/freezer_suspended_pool.ksh \
+	functional/freezer/freezer_txg_sync.ksh \
 	functional/gang_blocks/cleanup.ksh \
 	functional/gang_blocks/gang_blocks_001_pos.ksh \
 	functional/gang_blocks/gang_blocks_ddt_copies.ksh \
