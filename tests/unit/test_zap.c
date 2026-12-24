@@ -2256,6 +2256,76 @@ test_ptrtbl_shrink_read_error(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/*
+ * Go on growing the pointer table while a block of the old or the new table
+ * can't be read, or can only be read a few times. Entries can still be added
+ * and removed, unless their own pointer, in either table, can't be read. The
+ * table stops growing at that block, and goes on once it can be read.
+ */
+static MunitResult
+test_ptrtbl_grow_read_error(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	uint64_t key = PTRTBL_KEY(129);
+	uint64_t key_old = 129 * PTRTBL_BLKS >> PTRTBL_SHIFT;
+	uint64_t key_new = PTRTBL_BLKS +
+	    (129 * 2 * PTRTBL_BLKS >> PTRTBL_SHIFT);
+	uint64_t grown = 0, stopped_old = 0, stopped_new = 0;
+
+	for (uint64_t blk = 0; blk < 3 * PTRTBL_BLKS; blk++) {
+		ptrtbl_read_error_t pre = { .pre_failed = 1 };
+
+		for (uint64_t good = 0; pre.pre_failed != 0; good++) {
+			dnode_t *dn = ptrtbl_create(true, tx);
+			uint64_t keys[] = { PTRTBL_KEY(128) };
+			zap_stats_t zs = ptrtbl_stats(dn);
+			pre.pre_blkid = blk < PTRTBL_BLKS ?
+			    zs.zs_ptrtbl_zt_blk + blk :
+			    zs.zs_ptrtbl_nextblk + blk - PTRTBL_BLKS;
+			pre.pre_good = good;
+			pre.pre_failed = 0;
+			mock_dnode_set_read_func((mock_dnode_t *)dn,
+			    ptrtbl_read, &pre);
+
+			/* Each of these copies a block, if it can. */
+			for (int i = 0; i < PTRTBL_BLKS; i++) {
+				int err = ptrtbl_add(dn, key, tx);
+				if (err == 0)
+					err = ptrtbl_remove(dn, key, tx);
+				if (err != 0) {
+					unit_eq(err, EIO);
+					unit_true(blk == key_old ||
+					    blk == key_new);
+				}
+				mock_dnode_sync((mock_dnode_t *)dn);
+			}
+			mock_dnode_set_read_func((mock_dnode_t *)dn, NULL,
+			    NULL);
+
+			if (ptrtbl_stats(dn).zs_ptrtbl_nextblk == 0)
+				grown++;
+			else if (blk < PTRTBL_BLKS)
+				stopped_old++;
+			else
+				stopped_new++;
+
+			/* The key is still there if it couldn't be removed. */
+			if (ptrtbl_lookup(dn, key) == 0)
+				unit_ok(ptrtbl_remove(dn, key, tx));
+			ptrtbl_check(dn, keys, 1, tx);
+			unit_zero(ptrtbl_stats(dn).zs_ptrtbl_nextblk);
+			mock_zap_destroy(dn);
+		}
+	}
+	unit_gt(grown, 0);
+	unit_gt(stopped_old, 0);
+	unit_gt(stopped_new, 0);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	return (MUNIT_OK);
+}
+
 /* ========== */
 
 /* Test suite definition and boilerplate. */
@@ -2306,6 +2376,7 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("ptrtbl_split_read_error",	test_ptrtbl_split_read_error),
 	UNIT_TEST("ptrtbl_shrink_read_error",	test_ptrtbl_shrink_read_error,
 	    ptrtbl_table_params),
+	UNIT_TEST("ptrtbl_grow_read_error",	test_ptrtbl_grow_read_error),
 
 	UNIT_TEST("tinyzap_reencode",		test_tinyzap_reencode),
 	UNIT_TEST("tinyzap_chunk_upgrade",	test_tinyzap_chunk_upgrade),
