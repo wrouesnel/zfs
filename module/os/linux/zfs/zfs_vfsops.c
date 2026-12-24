@@ -1076,7 +1076,10 @@ zfs_statvfs(struct inode *ip, struct kstatfs *statp)
 			err = zfs_statfs_project(zfsvfs, zp, statp, bshift);
 	}
 
-	zfs_exit(zfsvfs, FTAG);
+	if (zfsvfs->z_issnap && ip->i_sb->s_root->d_inode == ip)
+		zfs_exit_snaproot(zfsvfs, FTAG);
+	else
+		zfs_exit(zfsvfs, FTAG);
 	return (err);
 }
 
@@ -2043,6 +2046,37 @@ zfs_exit_fs(zfsvfs_t *zfsvfs)
 		return;
 
 	atomic_store_64(&zfsvfs->z_snap_atime, jiffies);
+}
+
+/*
+ * zfs_exit() for a stat or statfs of the root of a snapshot.  From outside
+ * the snapshot this only looks at its mountpoint, which isn't use of it (see
+ * "Mount expiry" in zfs_ctldir.c), unless:
+ *
+ * - the caller is a kernel thread, such as nfsd.  A client's requests for the
+ *   root of an exported snapshot arrive here directly, with no path walk, and
+ *   start to fail some time after the snapshot has been unmounted.
+ *
+ * - the caller's working directory is in the snapshot.
+ */
+void
+zfs_exit_snaproot(zfsvfs_t *zfsvfs, const char *tag)
+{
+	boolean_t in_use = (current->flags & PF_KTHREAD) != 0;
+
+	/* The caller holds a reference to the root, so zfsvfs can't go away. */
+	ZFS_TEARDOWN_EXIT_READ(zfsvfs, tag);
+
+	if (!in_use && current->fs != NULL) {
+		struct path pwd;
+
+		get_fs_pwd(current->fs, &pwd);
+		in_use = (pwd.dentry->d_sb == zfsvfs->z_sb);
+		path_put(&pwd);
+	}
+
+	if (in_use)
+		zfs_exit_fs(zfsvfs);
 }
 
 int

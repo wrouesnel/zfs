@@ -1845,6 +1845,8 @@ zfs_getattr_fast(const zidmap_t *idmap, u32 request_mask, struct inode *ip,
 				sp->btime.tv_nsec = 0;
 			}
 #endif
+			zfs_exit_snaproot(zfsvfs, FTAG);
+			return (0);
 		}
 	}
 
