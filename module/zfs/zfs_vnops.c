@@ -1483,6 +1483,13 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 			 */
 			error = dmu_read(os, object, offset, size, buf,
 			    DMU_READ_NO_PREFETCH | DMU_KEEP_CACHING);
+			/*
+			 * Truncated through the write since it was made:
+			 * the tail read as zeros.  zil_lwb_commit() decides
+			 * whether that may be logged as it is.
+			 */
+			if (error == 0 && offset + size > zp->z_size)
+				error = SET_ERROR(ERANGE);
 		}
 	} else { /* indirect write */
 		ASSERT3P(zio, !=, NULL);
@@ -1507,6 +1514,8 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 		/* test for truncation needs to be done while range locked */
 		if (lr->lr_offset >= zp->z_size)
 			error = SET_ERROR(ENOENT);
+		/* truncated through the write: see the immediate case */
+		boolean_t cut = (lr->lr_offset + lr->lr_length > zp->z_size);
 #ifdef ZFS_DEBUG
 		if (zil_fault_io) {
 			error = SET_ERROR(EIO);
@@ -1560,10 +1569,13 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 			 * On success, we need to wait for the write I/O
 			 * initiated by dmu_sync() to complete before we can
 			 * release this dbuf.  We will finish everything up
-			 * in the zfs_get_done() callback.
+			 * in the zfs_get_done() callback.  A write cut
+			 * through by a truncate is logged as well (the block
+			 * holds zeros past the new end); ERANGE lets
+			 * zil_lwb_commit() decide whether it must wait first.
 			 */
 			if (error == 0)
-				return (0);
+				return (cut ? SET_ERROR(ERANGE) : 0);
 		}
 	}
 
