@@ -51,4 +51,18 @@ typedef struct callb_cpr {
 	mutex_exit((cp)->cc_lockp);                             \
 }
 
+/*
+ * CALLB_CPR_FREEZING() is true while the kernel has frozen, or is
+ * freezing, the freezable kernel threads for suspend or hibernation, from
+ * freeze_kernel_threads() until the thaw.  A hibernation image is taken in
+ * that window and written out before power-off without a thaw.  The ZFS
+ * threads themselves are not freezable; they use this to hold back writes
+ * that must not reach disk after the image.
+ */
+extern boolean_t spl_cpr_freezing(void);
+extern int spl_cpr_init(void);
+extern void spl_cpr_fini(void);
+
+#define	CALLB_CPR_FREEZING()	spl_cpr_freezing()
+
 #endif  /* _SPL_CALLB_H */

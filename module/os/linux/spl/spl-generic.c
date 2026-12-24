@@ -50,6 +50,7 @@
 #include <sys/cred.h>
 #include <sys/vnode.h>
 #include <sys/misc.h>
+#include <sys/callb.h>
 #include <linux/mod_compat.h>
 
 unsigned long spl_hostid = 0;
@@ -577,8 +578,13 @@ spl_init(void)
 	if ((rc = spl_zone_init()))
 		goto out8;
 
+	if ((rc = spl_cpr_init()))
+		goto out9;
+
 	return (rc);
 
+out9:
+	spl_zone_fini();
 out8:
 	spl_zlib_fini();
 out7:
@@ -602,6 +608,7 @@ out0:
 static void __exit
 spl_fini(void)
 {
+	spl_cpr_fini();
 	spl_zone_fini();
 	spl_zlib_fini();
 	spl_kmem_cache_fini();

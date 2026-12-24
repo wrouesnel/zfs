@@ -91,6 +91,8 @@ typedef struct tx_state {
 
 	uint64_t	tx_sync_txg_waiting; /* txg we're waiting to sync */
 	uint64_t	tx_quiesce_txg_waiting; /* txg we're waiting to open */
+	uint32_t	tx_sync_waiters; /* threads in txg_wait_synced() */
+	uint32_t	tx_open_waiters; /* threads in txg_wait_open() */
 
 	kcondvar_t	tx_sync_more_cv;
 	kcondvar_t	tx_sync_done_cv;

@@ -4935,6 +4935,7 @@ io_error_exit:
 	 * Note: ub_timestamp is bumped so that vdev_uberblock_compare()
 	 * will prefer this uberblock.
 	 */
+	spa_cpr_hold(spa, dmu_tx_get_txg(tx), "raidz scratch uberblock");
 	RAIDZ_REFLOW_SET(&spa->spa_ubsync, RRSS_SCRATCH_VALID, logical_size);
 	spa->spa_ubsync.ub_timestamp++;
 	VERIFY0(vdev_uberblock_sync_list(spa, &spa->spa_root_vdev, 1,
@@ -4996,6 +4997,7 @@ overwrite:
 	 * reflow_offset_synced).  If we crashed and re-copied from the
 	 * scratch space, we would lose the regular writes.
 	 */
+	spa_cpr_hold(spa, dmu_tx_get_txg(tx), "raidz scratch uberblock");
 	RAIDZ_REFLOW_SET(&spa->spa_ubsync, RRSS_SCRATCH_INVALID_SYNCED,
 	    logical_size);
 	spa->spa_ubsync.ub_timestamp++;

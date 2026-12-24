@@ -184,6 +184,9 @@ typedef struct callb_cpr {
 		cv_destroy(&(cp)->cc_stop_cv);		\
 	}
 
+/* The system freezer is Linux only (see the Linux callb.h). */
+#define	CALLB_CPR_FREEZING()	(B_FALSE)
+
 extern callb_cpr_t callb_cprinfo_safe;
 extern callb_id_t callb_add(boolean_t  (*)(void *, int), void *, int, char *);
 extern callb_id_t callb_add_thread(boolean_t (*)(void *, int),

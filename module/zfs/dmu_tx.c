@@ -1007,9 +1007,14 @@ dmu_tx_delay(dmu_tx_t *tx, uint64_t dirty)
 	mutex_enter(&dp->dp_lock);
 	wakeup = MAX(tx->tx_start + tx_time, dp->dp_last_wakeup + tx_time);
 	dp->dp_last_wakeup = wakeup;
+	dp->dp_dirty_delayed++;
 	mutex_exit(&dp->dp_lock);
 
 	zfs_sleep_until(wakeup);
+
+	mutex_enter(&dp->dp_lock);
+	dp->dp_dirty_delayed--;
+	mutex_exit(&dp->dp_lock);
 }
 
 /*

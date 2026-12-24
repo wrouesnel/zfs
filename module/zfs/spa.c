@@ -11485,6 +11485,81 @@ spa_sync_rewrite_vdev_config(spa_t *spa, dmu_tx_t *tx)
 }
 
 /*
+ * Is a thread waiting to take one of the config locks as writer?  We hold
+ * SCL_CONFIG as reader for the whole sync.
+ */
+static boolean_t
+spa_config_write_wanted(spa_t *spa)
+{
+	for (int i = 0; i < SCL_LOCKS; i++) {
+		if (spa->spa_config_lock[i].scl_write_wanted != 0)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+/*
+ * While the system freezes tasks for suspend or hibernation, hold the
+ * sync until the thaw: called before a txg starts syncing and before
+ * anything writes an uberblock (spa_sync_rewrite_vdev_config(), the
+ * raidz expansion scratch updates).
+ *
+ * Hibernation takes its memory image after the freezable kernel threads
+ * are frozen and writes it out before power-off, without thawing them.
+ * The txg threads are not freezable (a sync blocked on a slow or suspended
+ * pool must not make suspend fail), so they keep running in that window.
+ * If an uberblock reached disk then, the pool would be ahead of the image:
+ * the resumed kernel would still have that txg open, and its ZIL blocks,
+ * born in a txg the disk has already synced, would be skipped by
+ * zil_claim() and freed without ever being allocated (#17701).  What a
+ * sync already under way wrote before its uberblock lands in space that no
+ * uberblock on disk refers to, and the resumed kernel redoes that sync
+ * from its own state.
+ *
+ * The hold gives way as soon as a thread waits on the pool's txgs or on
+ * its dirty data (for example writes to a zvol used as swap, or behind
+ * loop or dm devices) or on a config lock, so it can't deadlock or slow
+ * down what the suspend itself depends on; the sync then goes on as before.
+ * Once it has given way, something is writing to the pool after the freeze
+ * and the pool will move past the image anyway, so it doesn't hold again
+ * until the thaw.  Only the sync thread calls this.
+ */
+void
+spa_cpr_hold(spa_t *spa, uint64_t txg, const char *what)
+{
+	dsl_pool_t *dp = spa->spa_dsl_pool;
+	hrtime_t start;
+	const char *why = "thawed";
+
+	if (!CALLB_CPR_FREEZING()) {
+		spa->spa_cpr_gave_way = B_FALSE;
+		return;
+	}
+	if (spa->spa_cpr_gave_way)
+		return;
+
+	start = gethrtime();
+	zfs_dbgmsg("spa=%s txg=%llu %s held: system freezing",
+	    spa_name(spa), (u_longlong_t)txg, what);
+	while (CALLB_CPR_FREEZING()) {
+		if (txg_has_waiters(dp)) {
+			why = "txg waiters";
+			spa->spa_cpr_gave_way = B_TRUE;
+			break;
+		}
+		if (spa_config_write_wanted(spa)) {
+			why = "config lock writer";
+			spa->spa_cpr_gave_way = B_TRUE;
+			break;
+		}
+		delay(MAX(hz / 100, 1));
+	}
+	zfs_dbgmsg("spa=%s txg=%llu %s released after %llu ms (%s)",
+	    spa_name(spa), (u_longlong_t)txg, what,
+	    (u_longlong_t)NSEC2MSEC(gethrtime() - start), why);
+}
+
+/*
  * Sync the specified transaction group.  New blocks may be dirtied as
  * part of the process, so we iterate until it converges.
  */
@@ -11494,6 +11569,8 @@ spa_sync(spa_t *spa, uint64_t txg)
 	vdev_t *vd = NULL;
 
 	VERIFY(spa_writeable(spa));
+
+	spa_cpr_hold(spa, txg, "sync");
 
 	/*
 	 * Wait for i/os issued in open context that need to complete
@@ -11613,6 +11690,7 @@ spa_sync(spa_t *spa, uint64_t txg)
 	    vd = txg_list_next(&spa->spa_vdev_txg_list, vd, TXG_CLEAN(txg)))
 		vdev_sync_dispatch(vd, txg);
 
+	spa_cpr_hold(spa, txg, "uberblock");
 	spa_sync_rewrite_vdev_config(spa, tx);
 	dmu_tx_commit(tx);
 

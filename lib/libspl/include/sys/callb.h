@@ -42,4 +42,6 @@ typedef struct callb_cpr {
 	mutex_exit((cp)->cc_lockp);				\
 }
 
+#define	CALLB_CPR_FREEZING()	(B_FALSE)
+
 #endif
