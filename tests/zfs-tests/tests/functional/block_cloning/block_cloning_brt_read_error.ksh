@@ -27,7 +27,8 @@
 #	   "leaked" property and zdb agree on how many.  Deleting the other
 #	   files frees the rest.
 #	2. The same with blocks that have the dedup bit, but no DDT entry.
-#	3. Clone the file, and delete the older clones.
+#	3. Clone the file, and delete the older clones.  FICLONE fails, and
+#	   copy_file_range() copies the data.
 #	4. The same, but the error starts after the file was cloned, and before
 #	   the clone is synced.
 #	5. Delete a clone, and clear the error before the next txg.  The frees
@@ -108,6 +109,9 @@ test_free
 
 setup_case "clone"
 brt_inject $obj
+if is_linux; then
+	log_mustnot clonefile -c $BRT_MNT/src $BRT_MNT/c3
+fi
 log_must clonefile -f $BRT_MNT/src $BRT_MNT/c3
 brt_sync_one
 brt_check_injected

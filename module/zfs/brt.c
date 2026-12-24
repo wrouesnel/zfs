@@ -1379,25 +1379,12 @@ brt_entry_get_refcount(spa_t *spa, const blkptr_t *bp)
 	return (refcnt);
 }
 
-static void
-brt_prefetch(brt_vdev_t *brtvd, const blkptr_t *bp)
-{
-	if (!brt_zap_prefetch || brtvd->bv_mos_entries == 0)
-		return;
-
-	uint64_t off = DVA_GET_OFFSET(&bp->blk_dva[0]);
-	rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
-	if (brtvd->bv_mos_entries != 0) {
-		(void) zap_prefetch_uint64_by_dnode(brtvd->bv_mos_entries_dnode,
-		    &off, BRT_KEY_WORDS);
-	}
-	rw_exit(&brtvd->bv_mos_entries_lock);
-}
-
 /*
  * Return an error if the part of the BRT that has, or would get, the entry of
  * one of the blocks can't be read, so that the blocks can't be cloned.  Blocks
  * with the DEDUP bit set are not checked, they are referenced in the DDT.
+ *
+ * This also loads the ZAP leaves that syncing the clones is going to need.
  */
 int
 brt_check_readable(spa_t *spa, const blkptr_t *bps, size_t nbps)
@@ -1558,9 +1545,6 @@ brt_pending_add(spa_t *spa, const blkptr_t *bp, dmu_tx_t *tx)
 		kmem_cache_free(brt_entry_cache, newbre);
 	} else {
 		ASSERT0P(bre);
-
-		/* Prefetch BRT entry for the syncing context. */
-		brt_prefetch(brtvd, bp);
 	}
 }
 
@@ -2013,8 +1997,7 @@ brt_prefetch_all(spa_t *spa)
 {
 	/*
 	 * Load all BRT entries for each vdev. This is intended to perform
-	 * a prefetch on all such blocks. For the same reason that brt_prefetch
-	 * (called from brt_pending_add) isn't locked, this is also not locked.
+	 * a prefetch on all such blocks.
 	 */
 	brt_rlock(spa);
 	for (uint64_t vdevid = 0; vdevid < spa->spa_brt_nvdevs; vdevid++) {
