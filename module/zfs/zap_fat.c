@@ -728,9 +728,11 @@ zap_expand_leaf(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx, zap_leaf_t **lp)
 		if (err != 0)
 			return (err);
 
+		/* The caller releases it, also if we fail below. */
+		*lp = l;
+
 		if (zap_leaf_phys(l)->l_hdr.lh_prefix_len != old_prefix_len) {
 			/* it split while our locks were down */
-			*lp = l;
 			return (0);
 		}
 	}
