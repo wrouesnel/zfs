@@ -197,21 +197,35 @@ zap_table_grow(zap_t *zap, zap_table_phys_t *tbl,
 	if (err != 0)
 		return (err);
 
+	/*
+	 * Hold both new blocks before changing either. They may have to be read
+	 * too: zap_set_idx_to_blk() also sets entries in the new table.
+	 */
+	dmu_buf_t *db_new[2];
+	err = dmu_buf_hold_by_dnode(zap->zap_dnode,
+	    (newblk + 2*b+0) << bs, FTAG, &db_new[0], DMU_READ_NO_PREFETCH);
+	if (err != 0) {
+		dmu_buf_rele(db_old, FTAG);
+		return (err);
+	}
+	err = dmu_buf_hold_by_dnode(zap->zap_dnode,
+	    (newblk + 2*b+1) << bs, FTAG, &db_new[1], DMU_READ_NO_PREFETCH);
+	if (err != 0) {
+		dmu_buf_rele(db_new[0], FTAG);
+		dmu_buf_rele(db_old, FTAG);
+		return (err);
+	}
+
 	/* first half of entries in old[b] go to new[2*b+0] */
-	dmu_buf_t *db_new;
-	VERIFY0(dmu_buf_hold_by_dnode(zap->zap_dnode,
-	    (newblk + 2*b+0) << bs, FTAG, &db_new, DMU_READ_NO_PREFETCH));
-	dmu_buf_will_dirty(db_new, tx);
-	transfer_func(db_old->db_data, db_new->db_data, hepb);
-	dmu_buf_rele(db_new, FTAG);
+	dmu_buf_will_dirty(db_new[0], tx);
+	transfer_func(db_old->db_data, db_new[0]->db_data, hepb);
+	dmu_buf_rele(db_new[0], FTAG);
 
 	/* second half of entries in old[b] go to new[2*b+1] */
-	VERIFY0(dmu_buf_hold_by_dnode(zap->zap_dnode,
-	    (newblk + 2*b+1) << bs, FTAG, &db_new, DMU_READ_NO_PREFETCH));
-	dmu_buf_will_dirty(db_new, tx);
+	dmu_buf_will_dirty(db_new[1], tx);
 	transfer_func((uint64_t *)db_old->db_data + hepb,
-	    db_new->db_data, hepb);
-	dmu_buf_rele(db_new, FTAG);
+	    db_new[1]->db_data, hepb);
+	dmu_buf_rele(db_new[1], FTAG);
 
 	dmu_buf_rele(db_old, FTAG);
 
