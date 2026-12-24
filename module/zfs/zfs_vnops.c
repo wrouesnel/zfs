@@ -949,9 +949,12 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 			zfs_uio_fault_disable(uio, B_FALSE);
 #ifdef __linux__
 			/*
-			 * A source page couldn't be read.  Keep and log what
-			 * was copied, then fault the rest in with no tx open
-			 * on the next pass and continue.
+			 * The copy runs with page faults disabled: a fault
+			 * with the tx assigned would hold up the txg, and if
+			 * the source maps this file it would wait for this
+			 * write.  When a source page isn't resident, keep and
+			 * log what was copied, then fault the rest in with no
+			 * tx open on the next pass and continue.
 			 */
 			if (error == EFAULT) {
 				refault = B_TRUE;
