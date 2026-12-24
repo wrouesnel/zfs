@@ -1256,7 +1256,8 @@ tests = [
     'userspace_005_pos', 'userspace_encrypted', 'userspace_send_encrypted',
     'userspace_send_encrypted_changes',
     'userspace_encrypted_13709', 'userspace_encrypted_unmounted',
-    'userspace_read_error', 'userspace_many_errors']
+    'userspace_read_error', 'userspace_lost_delta', 'userspace_many_errors',
+    'userspace_negative']
 tags = ['functional', 'userquota']
 
 [tests/functional/vdev_disk:Linux]
