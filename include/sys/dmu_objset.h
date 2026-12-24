@@ -190,6 +190,10 @@ struct objset {
 
 	/* Protects changes to DMU_{USER,GROUP,PROJECT}USED_OBJECT */
 	kmutex_t os_userused_lock;
+	/* Accounting deltas waiting to be applied, NULL if there never were */
+	struct userquota_deferred *os_userquota_deferred;
+	/* userquota_updates_task()s still running in this sync */
+	uint_t os_userquota_tasks;
 
 	/* stuff we store for the user */
 	kmutex_t os_user_ptr_lock;

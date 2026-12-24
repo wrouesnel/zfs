@@ -555,6 +555,7 @@ int fzap_lookup(zap_name_t *zn,
     char *realname, int rn_len, boolean_t *normalization_conflictp,
     uint64_t *actual_num_integers);
 void fzap_prefetch(zap_name_t *zn);
+int fzap_name_to_blkid(zap_name_t *zn, boolean_t ptrtbl, uint64_t *blkid);
 int fzap_add(zap_name_t *zn, uint64_t integer_size, uint64_t num_integers,
     const void *val, dmu_tx_t *tx);
 int fzap_update(zap_name_t *zn, int integer_size, uint64_t num_integers,
