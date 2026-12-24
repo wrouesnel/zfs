@@ -1092,6 +1092,21 @@ fzap_prefetch(zap_name_t *zn)
 	    ZIO_PRIORITY_SYNC_READ);
 }
 
+int
+fzap_name_to_blkid(zap_name_t *zn, boolean_t ptrtbl, uint64_t *blkid)
+{
+	zap_t *zap = zn->zn_zap;
+	zap_table_phys_t *tbl = &zap_f_phys(zap)->zap_ptrtbl;
+	uint64_t idx = ZAP_HASH_IDX(zn->zn_hash, tbl->zt_shift);
+
+	if (!ptrtbl)
+		return (zap_idx_to_blk(zap, idx, blkid));
+
+	*blkid = (tbl->zt_blk == 0) ? 0 :
+	    tbl->zt_blk + (idx >> (FZAP_BLOCK_SHIFT(zap) - 3));
+	return (0);
+}
+
 /*
  * Routines for iterating over the attributes.
  */

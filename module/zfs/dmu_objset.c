@@ -89,6 +89,7 @@ static void dmu_objset_find_dp_cb(void *arg);
 
 static void dmu_objset_upgrade(objset_t *os, dmu_objset_upgrade_cb_t cb);
 static void dmu_objset_upgrade_stop(objset_t *os);
+static void userquota_deferred_destroy(objset_t *os);
 
 void
 dmu_objset_init(void)
@@ -1148,6 +1149,7 @@ dmu_objset_evict_done(objset_t *os)
 	    os->os_obj_next_percpu_len * sizeof (os->os_obj_next_percpu[0]));
 
 	mutex_destroy(&os->os_lock);
+	userquota_deferred_destroy(os);
 	mutex_destroy(&os->os_userused_lock);
 	mutex_destroy(&os->os_obj_lock);
 	mutex_destroy(&os->os_phys_lock);
@@ -1978,52 +1980,416 @@ userquota_compare(const void *l, const void *r)
 	return (TREE_ISIGN(rv));
 }
 
-static void
-do_userquota_cacheflush(objset_t *os, userquota_cache_t *cache, dmu_tx_t *tx)
+/*
+ * Accounting deltas that couldn't be applied.
+ *
+ * Updating the accounting ZAPs may need reads, and in syncing context a read
+ * can fail (EIO, ECKSUM, ...) when no copy of a block is readable.  Nothing
+ * else in the pool depends on these ZAPs, so that must not take the pool down.
+ * The deltas are kept here instead, one per ID, and retried once each time the
+ * objset syncs.  The failed read is reported by the I/O pipeline as usual
+ * (ereport, persistent error log).
+ *
+ * A failed read can take a long time and holds up the whole pool's sync, so a
+ * bad block must not be read again for each delta that needs it:
+ *  - If it is a leaf or a block of the pointer table, it is remembered, and
+ *    deltas that need it wait.  The others are still applied.
+ *  - Each sync tries a few of the remembered blocks again, and forgets those
+ *    that can be read.  It goes on as long as they can.
+ *  - Only a few new bad blocks are looked for in each sync.  If there are more,
+ *    the deltas that are left wait for one of the next syncs, which starts
+ *    where this one stopped.
+ *  - If it is the header (or a micro ZAP), everything that's left for this ZAP
+ *    waits for the next sync.
+ *
+ * All of this is protected by os_userused_lock, except for creation and
+ * destruction with the objset.
+ */
+
+/* Failed reads per ZAP and sync: for the sync's own deltas, ... */
+#define	USERQUOTA_BAD_OWN	4
+/* ... for trying remembered blocks again, ... */
+#define	USERQUOTA_BAD_AGAIN	2
+/* ... and for the deferred deltas, in addition to what the first two left. */
+#define	USERQUOTA_BAD_RETRY	2
+
+typedef struct userquota_bad_block {
+	uint64_t	ubb_blkid;
+	avl_node_t	ubb_node;
+} userquota_bad_block_t;
+
+typedef struct userquota_deferred_obj {
+	avl_tree_t	udo_deltas;	/* userquota_node_t */
+	avl_tree_t	udo_bad;	/* userquota_bad_block_t */
+	/* Where the last sync stopped, so that all get their turn. */
+	char		udo_cursor[20 + DMU_OBJACCT_PREFIX_LEN];
+	uint64_t	udo_bad_cursor;
+	/* The rest is reset for each sync */
+	boolean_t	udo_stop;	/* can't read the header, defer all */
+	uint_t		udo_budget;	/* bad blocks that may still be found */
+	int		udo_error;
+} userquota_deferred_obj_t;
+
+typedef struct userquota_deferred {
+	/* DMU_USERUSED_OBJECT, DMU_GROUPUSED_OBJECT, DMU_PROJECTUSED_OBJECT */
+	userquota_deferred_obj_t ud_obj[3];
+} userquota_deferred_t;
+
+#define	USERQUOTA_DEFERRED_IDX(obj)	(DMU_USERUSED_OBJECT - (obj))
+#define	USERQUOTA_DEFERRED_OBJ(idx)	(DMU_USERUSED_OBJECT - (idx))
+
+static int
+userquota_bad_block_compare(const void *l, const void *r)
 {
-	void *cookie;
+	const userquota_bad_block_t *lubb = l;
+	const userquota_bad_block_t *rubb = r;
+
+	return (TREE_CMP(lubb->ubb_blkid, rubb->ubb_blkid));
+}
+
+/*
+ * A new sync.
+ */
+static void
+userquota_deferred_reset(userquota_deferred_t *ud)
+{
+	if (ud == NULL)
+		return;
+
+	for (int i = 0; i < ARRAY_SIZE(ud->ud_obj); i++) {
+		ud->ud_obj[i].udo_stop = B_FALSE;
+		ud->ud_obj[i].udo_budget = USERQUOTA_BAD_OWN;
+		ud->ud_obj[i].udo_error = 0;
+	}
+}
+
+static userquota_deferred_t *
+userquota_deferred_create(void)
+{
+	userquota_deferred_t *ud = kmem_zalloc(sizeof (*ud), KM_SLEEP);
+
+	for (int i = 0; i < ARRAY_SIZE(ud->ud_obj); i++) {
+		avl_create(&ud->ud_obj[i].udo_deltas, userquota_compare,
+		    sizeof (userquota_node_t),
+		    offsetof(userquota_node_t, uqn_node));
+		avl_create(&ud->ud_obj[i].udo_bad, userquota_bad_block_compare,
+		    sizeof (userquota_bad_block_t),
+		    offsetof(userquota_bad_block_t, ubb_node));
+	}
+	userquota_deferred_reset(ud);
+	return (ud);
+}
+
+static void
+userquota_forget_bad(userquota_deferred_obj_t *udo)
+{
+	userquota_bad_block_t *ubb;
+	void *cookie = NULL;
+
+	while ((ubb = avl_destroy_nodes(&udo->udo_bad, &cookie)) != NULL)
+		kmem_free(ubb, sizeof (*ubb));
+}
+
+/*
+ * The objset is being evicted.  Deltas that are still deferred are lost: the
+ * accounting for those IDs stays off by that much.
+ */
+static void
+userquota_deferred_destroy(objset_t *os)
+{
+	userquota_deferred_t *ud = os->os_userquota_deferred;
+
+	if (ud == NULL)
+		return;
+
+	for (int i = 0; i < ARRAY_SIZE(ud->ud_obj); i++) {
+		avl_tree_t *deltas = &ud->ud_obj[i].udo_deltas;
+		userquota_node_t *uqn;
+		void *cookie = NULL;
+
+		if (!avl_is_empty(deltas)) {
+			zfs_dbgmsg("pool %s: dropping %llu deferred deltas for "
+			    "accounting object %lld of an evicted objset",
+			    spa_name(os->os_spa),
+			    (u_longlong_t)avl_numnodes(deltas),
+			    (longlong_t)USERQUOTA_DEFERRED_OBJ(i));
+		}
+		while ((uqn = avl_destroy_nodes(deltas, &cookie)) != NULL)
+			kmem_free(uqn, sizeof (*uqn));
+		avl_destroy(deltas);
+		userquota_forget_bad(&ud->ud_obj[i]);
+		avl_destroy(&ud->ud_obj[i].udo_bad);
+	}
+	kmem_free(ud, sizeof (*ud));
+	os->os_userquota_deferred = NULL;
+}
+
+static boolean_t
+userquota_is_bad(userquota_deferred_obj_t *udo, uint64_t blkid)
+{
+	userquota_bad_block_t search = { .ubb_blkid = blkid };
+
+	return (avl_find(&udo->udo_bad, &search, NULL) != NULL);
+}
+
+/*
+ * Remember a block that couldn't be read.  Block 0 is the header.
+ */
+static void
+userquota_add_bad(userquota_deferred_obj_t *udo, uint64_t blkid, int error)
+{
+	udo->udo_error = error;
+	if (blkid == 0) {
+		udo->udo_stop = B_TRUE;
+		return;
+	}
+	if (udo->udo_budget > 0)
+		udo->udo_budget--;
+	if (!userquota_is_bad(udo, blkid)) {
+		userquota_bad_block_t *ubb =
+		    kmem_alloc(sizeof (*ubb), KM_SLEEP);
+		ubb->ubb_blkid = blkid;
+		avl_add(&udo->udo_bad, ubb);
+	}
+}
+
+/*
+ * The update for this name failed.  Find out which block to blame.
+ */
+static void
+userquota_blame_block(objset_t *os, uint64_t obj, userquota_deferred_obj_t *udo,
+    const char *name, int error)
+{
+	uint64_t table, leaf;
+
+	if (zap_name_to_blkid(os, obj, name, B_TRUE, &table) != 0)
+		userquota_add_bad(udo, 0, error);
+	else if (zap_name_to_blkid(os, obj, name, B_FALSE, &leaf) != 0)
+		userquota_add_bad(udo, table, error);
+	else
+		userquota_add_bad(udo, leaf, error);
+}
+
+/*
+ * Can the delta for this name be tried, given what is known to be unreadable?
+ */
+static boolean_t
+userquota_may_try(objset_t *os, uint64_t obj, userquota_deferred_obj_t *udo,
+    const char *name)
+{
+	uint64_t table, leaf;
+	int error;
+
+	if (udo->udo_stop || udo->udo_budget == 0)
+		return (B_FALSE);
+
+	error = zap_name_to_blkid(os, obj, name, B_TRUE, &table);
+	if (error != 0) {
+		userquota_add_bad(udo, 0, error);
+		return (B_FALSE);
+	}
+	if (userquota_is_bad(udo, table))
+		return (B_FALSE);
+
+	error = zap_name_to_blkid(os, obj, name, B_FALSE, &leaf);
+	if (error != 0) {
+		userquota_add_bad(udo, table, error);
+		return (B_FALSE);
+	}
+	return (!userquota_is_bad(udo, leaf));
+}
+
+/*
+ * Try the remembered bad blocks again, and forget those that can be read.
+ */
+static void
+userquota_try_bad_again(objset_t *os, uint64_t obj,
+    userquota_deferred_obj_t *udo)
+{
+	userquota_bad_block_t search = { .ubb_blkid = udo->udo_bad_cursor };
+	userquota_bad_block_t *ubb, *next;
+	avl_index_t idx;
+	dnode_t *dn;
+
+	if (dnode_hold(os, obj, FTAG, &dn) != 0)
+		return;
+
+	ubb = avl_find(&udo->udo_bad, &search, &idx);
+	ubb = (ubb != NULL) ? AVL_NEXT(&udo->udo_bad, ubb) :
+	    avl_nearest(&udo->udo_bad, idx, AVL_AFTER);
+
+	for (ulong_t n = avl_numnodes(&udo->udo_bad);
+	    n > 0 && udo->udo_budget > 0; n--, ubb = next) {
+		if (ubb == NULL)
+			ubb = avl_first(&udo->udo_bad);
+		next = AVL_NEXT(&udo->udo_bad, ubb);
+		udo->udo_bad_cursor = ubb->ubb_blkid;
+
+		dmu_buf_t *db;
+		int error = dmu_buf_hold_by_dnode(dn,
+		    ubb->ubb_blkid * dn->dn_datablksz, FTAG, &db,
+		    DMU_READ_NO_PREFETCH);
+		if (error != 0) {
+			udo->udo_error = error;
+			udo->udo_budget--;
+			continue;
+		}
+		dmu_buf_rele(db, FTAG);
+		avl_remove(&udo->udo_bad, ubb);
+		kmem_free(ubb, sizeof (*ubb));
+	}
+	dnode_rele(dn, FTAG);
+}
+
+/*
+ * Apply a delta to an accounting ZAP, or defer it.  Takes ownership of uqn.
+ */
+static void
+userquota_apply_or_defer(objset_t *os, uint64_t obj, userquota_node_t *uqn,
+    dmu_tx_t *tx)
+{
+	userquota_deferred_obj_t *udo = NULL;
+	userquota_node_t *found;
+	avl_index_t idx;
+	int error;
+
+	ASSERT(MUTEX_HELD(&os->os_userused_lock));
+
+	if (os->os_userquota_deferred != NULL) {
+		udo = &os->os_userquota_deferred->ud_obj[
+		    USERQUOTA_DEFERRED_IDX(obj)];
+
+		/* Already waiting, userquota_retry_deferred() will try it. */
+		found = avl_find(&udo->udo_deltas, uqn, &idx);
+		if (found != NULL) {
+			found->uqn_delta += uqn->uqn_delta;
+			kmem_free(uqn, sizeof (*uqn));
+			return;
+		}
+		if ((udo->udo_stop || !avl_is_empty(&udo->udo_bad)) &&
+		    !userquota_may_try(os, obj, udo, uqn->uqn_id)) {
+			avl_insert(&udo->udo_deltas, uqn, idx);
+			return;
+		}
+	}
+
+	error = zap_increment(os, obj, uqn->uqn_id, uqn->uqn_delta, tx);
+	if (error == 0) {
+		kmem_free(uqn, sizeof (*uqn));
+		return;
+	}
+
+	if (udo == NULL) {
+		os->os_userquota_deferred = userquota_deferred_create();
+		udo = &os->os_userquota_deferred->ud_obj[
+		    USERQUOTA_DEFERRED_IDX(obj)];
+	}
+	userquota_blame_block(os, obj, udo, uqn->uqn_id, error);
+	avl_add(&udo->udo_deltas, uqn);
+}
+
+/*
+ * Retry the deferred deltas.  Runs once per sync, after all of the sync's own
+ * deltas have been applied or deferred.
+ */
+static void
+userquota_retry_deferred(objset_t *os, dmu_tx_t *tx)
+{
+	mutex_enter(&os->os_userused_lock);
+	userquota_deferred_t *ud = os->os_userquota_deferred;
+	if (ud == NULL) {
+		mutex_exit(&os->os_userused_lock);
+		return;
+	}
+
+	for (int i = 0; i < ARRAY_SIZE(ud->ud_obj); i++) {
+		userquota_deferred_obj_t *udo = &ud->ud_obj[i];
+		avl_tree_t *deltas = &udo->udo_deltas;
+		uint64_t obj = USERQUOTA_DEFERRED_OBJ(i);
+		ulong_t n = avl_numnodes(deltas);
+		userquota_node_t *uqn, *next;
+		avl_index_t idx;
+
+		if (n != 0 && !udo->udo_stop) {
+			uint_t left = udo->udo_budget;
+			udo->udo_budget = USERQUOTA_BAD_AGAIN;
+			userquota_try_bad_again(os, obj, udo);
+			udo->udo_budget += left + USERQUOTA_BAD_RETRY;
+		}
+
+		uqn = avl_find(deltas, (const void *)udo->udo_cursor, &idx);
+		uqn = (uqn != NULL) ? AVL_NEXT(deltas, uqn) :
+		    avl_nearest(deltas, idx, AVL_AFTER);
+
+		for (; n > 0 && !udo->udo_stop && udo->udo_budget > 0;
+		    n--, uqn = next) {
+			if (uqn == NULL)
+				uqn = avl_first(deltas);
+			next = AVL_NEXT(deltas, uqn);
+			(void) strlcpy(udo->udo_cursor, uqn->uqn_id,
+			    sizeof (udo->udo_cursor));
+
+			if (!userquota_may_try(os, obj, udo, uqn->uqn_id))
+				continue;
+
+			int error = zap_increment(os, obj, uqn->uqn_id,
+			    uqn->uqn_delta, tx);
+			if (error != 0) {
+				userquota_blame_block(os, obj, udo, uqn->uqn_id,
+				    error);
+				continue;
+			}
+			avl_remove(deltas, uqn);
+			kmem_free(uqn, sizeof (*uqn));
+		}
+
+		if (avl_is_empty(deltas)) {
+			userquota_forget_bad(udo);
+		} else {
+			zfs_dbgmsg("objset %llu: can't update accounting "
+			    "object %lld (error %d), %llu deltas deferred, "
+			    "%llu bad blocks",
+			    (u_longlong_t)dmu_objset_id(os), (longlong_t)obj,
+			    udo->udo_error,
+			    (u_longlong_t)avl_numnodes(deltas),
+			    (u_longlong_t)avl_numnodes(&udo->udo_bad));
+		}
+	}
+	mutex_exit(&os->os_userused_lock);
+}
+
+static void
+userquota_cacheflush_one(objset_t *os, uint64_t obj, avl_tree_t *cache,
+    dmu_tx_t *tx)
+{
+	void *cookie = NULL;
 	userquota_node_t *uqn;
 
-	ASSERT(dmu_tx_is_syncing(tx));
-
-	cookie = NULL;
-	while ((uqn = avl_destroy_nodes(&cache->uqc_user_deltas,
-	    &cookie)) != NULL) {
+	while ((uqn = avl_destroy_nodes(cache, &cookie)) != NULL) {
 		/*
 		 * os_userused_lock protects against concurrent calls to
 		 * zap_increment().  It's needed because zap_increment()
 		 * is not thread-safe (i.e. not atomic).
 		 */
 		mutex_enter(&os->os_userused_lock);
-		VERIFY0(zap_increment(os, DMU_USERUSED_OBJECT,
-		    uqn->uqn_id, uqn->uqn_delta, tx));
+		userquota_apply_or_defer(os, obj, uqn, tx);
 		mutex_exit(&os->os_userused_lock);
-		kmem_free(uqn, sizeof (*uqn));
 	}
-	avl_destroy(&cache->uqc_user_deltas);
+	avl_destroy(cache);
+}
 
-	cookie = NULL;
-	while ((uqn = avl_destroy_nodes(&cache->uqc_group_deltas,
-	    &cookie)) != NULL) {
-		mutex_enter(&os->os_userused_lock);
-		VERIFY0(zap_increment(os, DMU_GROUPUSED_OBJECT,
-		    uqn->uqn_id, uqn->uqn_delta, tx));
-		mutex_exit(&os->os_userused_lock);
-		kmem_free(uqn, sizeof (*uqn));
-	}
-	avl_destroy(&cache->uqc_group_deltas);
+static void
+do_userquota_cacheflush(objset_t *os, userquota_cache_t *cache, dmu_tx_t *tx)
+{
+	ASSERT(dmu_tx_is_syncing(tx));
 
+	userquota_cacheflush_one(os, DMU_USERUSED_OBJECT,
+	    &cache->uqc_user_deltas, tx);
+	userquota_cacheflush_one(os, DMU_GROUPUSED_OBJECT,
+	    &cache->uqc_group_deltas, tx);
 	if (dmu_objset_projectquota_enabled(os)) {
-		cookie = NULL;
-		while ((uqn = avl_destroy_nodes(&cache->uqc_project_deltas,
-		    &cookie)) != NULL) {
-			mutex_enter(&os->os_userused_lock);
-			VERIFY0(zap_increment(os, DMU_PROJECTUSED_OBJECT,
-			    uqn->uqn_id, uqn->uqn_delta, tx));
-			mutex_exit(&os->os_userused_lock);
-			kmem_free(uqn, sizeof (*uqn));
-		}
-		avl_destroy(&cache->uqc_project_deltas);
+		userquota_cacheflush_one(os, DMU_PROJECTUSED_OBJECT,
+		    &cache->uqc_project_deltas, tx);
 	}
 }
 
@@ -2180,6 +2546,10 @@ userquota_updates_task(void *arg)
 	do_userquota_cacheflush(os, &cache, tx);
 	multilist_sublist_unlock(list);
 	kmem_free(uua, sizeof (*uua));
+
+	/* The last task retries what earlier syncs couldn't apply. */
+	if (atomic_dec_32_nv(&os->os_userquota_tasks) == 0)
+		userquota_retry_deferred(os, tx);
 }
 
 /*
@@ -2267,6 +2637,11 @@ dmu_objset_sync_done(objset_t *os, dmu_tx_t *tx)
 	boolean_t need_userquota = dmu_objset_do_userquota_updates_prep(os, tx);
 
 	int num_sublists = multilist_get_num_sublists(&os->os_synced_dnodes);
+	if (need_userquota) {
+		ASSERT0(os->os_userquota_tasks);
+		os->os_userquota_tasks = num_sublists;
+		userquota_deferred_reset(os->os_userquota_deferred);
+	}
 	for (int i = 0; i < num_sublists; i++) {
 		userquota_updates_arg_t *uua =
 		    kmem_alloc(sizeof (*uua), KM_SLEEP);

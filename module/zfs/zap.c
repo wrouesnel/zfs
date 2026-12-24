@@ -432,6 +432,33 @@ zap_prefetch(objset_t *os, uint64_t zapobj, const char *name)
 	return (err);
 }
 
+/* zap_name_to_blkid */
+
+int
+zap_name_to_blkid(objset_t *os, uint64_t zapobj, const char *name,
+    boolean_t ptrtbl, uint64_t *blkid)
+{
+	zap_t *zap;
+	int err =
+	    zap_lock(os, zapobj, NULL, RW_READER, TRUE, FALSE, FTAG, &zap);
+	if (err != 0)
+		return (err);
+
+	if (zap->zap_ismicro) {
+		*blkid = 0;
+	} else {
+		zap_name_t *zn = zap_name_alloc_str(zap, name, 0);
+		if (zn == NULL) {
+			zap_unlock(zap, FTAG);
+			return (SET_ERROR(ENOTSUP));
+		}
+		err = fzap_name_to_blkid(zn, ptrtbl, blkid);
+		zap_name_free(zn);
+	}
+	zap_unlock(zap, FTAG);
+	return (err);
+}
+
 /* zap_prefetch_uint64 */
 
 int

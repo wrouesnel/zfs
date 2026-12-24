@@ -271,6 +271,16 @@ int zap_contains_by_dnode(dnode_t *dn, const char *name);
  */
 int zap_prefetch(objset_t *os, uint64_t zapobj, const char *name);
 
+/*
+ * Get the id of the block that holds the entry with the given name, or would
+ * hold it. If ptrtbl is set, get the block of the pointer table that points to
+ * it instead, or 0 if that is in the ZAP's header. The block itself isn't read,
+ * so this can be used to tell which names need a block that can't be read. It
+ * fails if the header can't be read, or without ptrtbl, the pointer table.
+ */
+int zap_name_to_blkid(objset_t *os, uint64_t zapobj, const char *name,
+    boolean_t ptrtbl, uint64_t *blkid);
+
 /* Prefetch by uint64_t[] key. */
 int zap_prefetch_uint64(objset_t *os, uint64_t zapobj, const uint64_t *key,
     int key_numints);
