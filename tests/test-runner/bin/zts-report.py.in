@@ -151,6 +151,12 @@ kmemleak_reason = 'Skipped when kmemleak and CPU mitigations are enabled'
 #
 statx_reason = 'Needed statx(2) field not supported on this kernel'
 
+#
+# The freezer tests use the kernel's freezer test (/sys/power/pm_test),
+# which needs CONFIG_PM_DEBUG.
+#
+pm_test_reason = 'Kernel freezer test (CONFIG_PM_DEBUG) required'
+
 if sys.platform.startswith('freebsd'):
     cfr_cross_reason = 'copy_file_range(2) cross-filesystem needs FreeBSD 14+'
 else:
@@ -312,6 +318,9 @@ elif sys.platform.startswith('linux'):
         'events/events_002_pos': ['FAIL', 18271],
         'fault/auto_online_002_pos': ['FAIL', 11889],
         'fault/decompress_fault': ['FAIL', 11889],
+        'freezer/freezer_slow_pool': ['SKIP', pm_test_reason],
+        'freezer/freezer_suspended_pool': ['SKIP', pm_test_reason],
+        'freezer/freezer_txg_sync': ['SKIP', pm_test_reason],
         'idmap_mount/idmap_mount_001': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_002': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_003': ['SKIP', idmap_reason],

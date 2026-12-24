@@ -1,0 +1,115 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Will Rouesnel.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+#
+# The kernel's freezer test: with /sys/power/pm_test set to "freezer",
+# writing "freeze" to /sys/power/state freezes all user tasks, then the
+# freezable kernel threads, waits pm_test_delay seconds and thaws, without
+# suspending any device or needing swap.  Hibernation takes its image at
+# that point.  It needs CONFIG_PM_DEBUG.
+#
+
+typeset FREEZER_DELAYP=/sys/module/suspend/parameters/pm_test_delay
+typeset FREEZER_SAVED_TEST=""
+typeset FREEZER_SAVED_DELAY=""
+typeset -i FREEZER_DELAY=5
+typeset FREEZER_MSGS=""
+
+function freezer_check
+{
+	if ! is_linux; then
+		log_unsupported "Linux kernel freezer test only"
+	fi
+	if [[ ! -w /sys/power/pm_test ]] || \
+	    ! grep -qw freeze /sys/power/state 2>/dev/null; then
+		log_unsupported "kernel freezer test not available" \
+		    "(CONFIG_PM_DEBUG)"
+	fi
+}
+
+# freezer_setup [DELAY]: pm_test=freezer, pm_test_delay=DELAY (10) where
+# the kernel lets us set it.
+function freezer_setup
+{
+	FREEZER_SAVED_TEST=$(sed -n 's/.*\[\([a-z]*\)\].*/\1/p' \
+	    /sys/power/pm_test)
+	if [[ -w $FREEZER_DELAYP ]]; then
+		FREEZER_SAVED_DELAY=$(cat $FREEZER_DELAYP)
+		FREEZER_DELAY=${1:-10}
+		log_must eval "echo $FREEZER_DELAY > $FREEZER_DELAYP"
+	fi
+	log_must eval "echo freezer > /sys/power/pm_test"
+}
+
+function freezer_restore
+{
+	echo ${FREEZER_SAVED_TEST:-none} > /sys/power/pm_test
+	[[ -n "$FREEZER_SAVED_DELAY" ]] && \
+	    echo $FREEZER_SAVED_DELAY > $FREEZER_DELAYP
+}
+
+# freezer_freeze: run one freeze; returns its exit status and leaves the
+# kernel's messages from it in FREEZER_MSGS.
+function freezer_freeze
+{
+	typeset mark="ZTS freezer $$ $(date +%s%N)"
+	typeset -i rc
+
+	echo "$mark" > /dev/kmsg
+	echo freeze > /sys/power/state
+	rc=$?
+	FREEZER_MSGS=$(dmesg | sed -n "/$mark/,\$p")
+	echo "$FREEZER_MSGS" | grep -E 'Freezing|freez|refusing|Restarting'
+	return $rc
+}
+
+# freezer_kthread_ms: how long the kernel took to freeze the freezable
+# kernel threads in the last freeze, in milliseconds; prints nothing if the
+# kernel log doesn't say.  The kernel prints it in one of two forms
+# (kernel/power/process.c):
+#   6.2 and later:  "Freezing remaining freezable tasks completed (elapsed
+#                   0.001 seconds)"
+#   up to 6.1:      "Freezing remaining freezable tasks ... (elapsed 0.001
+#                   seconds) done."  The tail is a pr_cont(), so another
+#                   message can split it onto a line of its own.
+function freezer_kthread_ms
+{
+	echo "$FREEZER_MSGS" | awk '
+	    function ms(line) {
+		    sub(/.*\(elapsed /, "", line); sub(/ seconds\).*/, "", line)
+		    printf "%d\n", line * 1000; done = 1
+	    }
+	    done { next }
+	    /Freezing remaining freezable tasks/ {
+		    if (/\(elapsed [0-9.]+ seconds\)/) ms($0); else want = 1
+		    next
+	    }
+	    want && /^(\[[^]]*\] *)?\(elapsed [0-9.]+ seconds\)/ { ms($0) }
+	    /Freezing user space processes/ { want = 0 }'
+}
+
+# freezer_zfs_refused: did a ZFS kernel thread refuse to freeze?  The
+# kernel lists each task that refused with sched_show_task(), whose line
+# starts "task:NAME state:S" from 5.9 on and "NAME S" before.
+typeset FREEZER_ZFS_THREADS='txg_sync|txg_quiesce|mmp|l2arc_feed|dbuf_evict'
+FREEZER_ZFS_THREADS+='|spl_cpr'
+function freezer_zfs_refused
+{
+	echo "$FREEZER_MSGS" | grep -qE \
+	    "(task:|\] )($FREEZER_ZFS_THREADS)[[:space:]]+(state:)?[A-Z]"
+}
