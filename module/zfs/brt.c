@@ -261,11 +261,13 @@ static kstat_t	*brt_ksp;
 typedef struct brt_stats {
 	kstat_named_t brt_addref_entry_not_on_disk;
 	kstat_named_t brt_addref_entry_on_disk;
+	kstat_named_t brt_addref_entry_unreadable;
 	kstat_named_t brt_decref_entry_in_memory;
 	kstat_named_t brt_decref_entry_loaded_from_disk;
 	kstat_named_t brt_decref_entry_not_in_memory;
 	kstat_named_t brt_decref_entry_read_lost_race;
 	kstat_named_t brt_decref_entry_still_referenced;
+	kstat_named_t brt_decref_entry_unreadable;
 	kstat_named_t brt_decref_free_data_later;
 	kstat_named_t brt_decref_free_data_now;
 	kstat_named_t brt_decref_no_entry;
@@ -274,11 +276,13 @@ typedef struct brt_stats {
 static brt_stats_t brt_stats = {
 	{ "addref_entry_not_on_disk",		KSTAT_DATA_UINT64 },
 	{ "addref_entry_on_disk",		KSTAT_DATA_UINT64 },
+	{ "addref_entry_unreadable",		KSTAT_DATA_UINT64 },
 	{ "decref_entry_in_memory",		KSTAT_DATA_UINT64 },
 	{ "decref_entry_loaded_from_disk",	KSTAT_DATA_UINT64 },
 	{ "decref_entry_not_in_memory",		KSTAT_DATA_UINT64 },
 	{ "decref_entry_read_lost_race",	KSTAT_DATA_UINT64 },
 	{ "decref_entry_still_referenced",	KSTAT_DATA_UINT64 },
+	{ "decref_entry_unreadable",		KSTAT_DATA_UINT64 },
 	{ "decref_free_data_later",		KSTAT_DATA_UINT64 },
 	{ "decref_free_data_now",		KSTAT_DATA_UINT64 },
 	{ "decref_no_entry",			KSTAT_DATA_UINT64 }
@@ -287,11 +291,13 @@ static brt_stats_t brt_stats = {
 struct {
 	wmsum_t brt_addref_entry_not_on_disk;
 	wmsum_t brt_addref_entry_on_disk;
+	wmsum_t brt_addref_entry_unreadable;
 	wmsum_t brt_decref_entry_in_memory;
 	wmsum_t brt_decref_entry_loaded_from_disk;
 	wmsum_t brt_decref_entry_not_in_memory;
 	wmsum_t brt_decref_entry_read_lost_race;
 	wmsum_t brt_decref_entry_still_referenced;
+	wmsum_t brt_decref_entry_unreadable;
 	wmsum_t brt_decref_free_data_later;
 	wmsum_t brt_decref_free_data_now;
 	wmsum_t brt_decref_no_entry;
@@ -581,8 +587,12 @@ brt_vdev_load(spa_t *spa, brt_vdev_t *brtvd)
 	}
 
 	ASSERT(bvphys->bvp_mos_entries != 0);
-	VERIFY0(dnode_hold(spa->spa_meta_objset, bvphys->bvp_mos_entries, brtvd,
-	    &brtvd->bv_mos_entries_dnode));
+	error = dnode_hold(spa->spa_meta_objset, bvphys->bvp_mos_entries, brtvd,
+	    &brtvd->bv_mos_entries_dnode);
+	if (error != 0) {
+		dmu_buf_rele(db, FTAG);
+		return (error);
+	}
 	dnode_set_storage_type(brtvd->bv_mos_entries_dnode, DMU_OT_DDT_ZAP);
 	rw_enter(&brtvd->bv_mos_entries_lock, RW_WRITER);
 	brtvd->bv_mos_entries = bvphys->bvp_mos_entries;
@@ -699,6 +709,8 @@ brt_vdevs_expand(spa_t *spa, uint64_t nvdevs)
 		brtvd->bv_initiated = FALSE;
 		rw_init(&brtvd->bv_mos_entries_lock, NULL, RW_DEFAULT, NULL);
 		avl_create(&brtvd->bv_tree, brt_entry_compare,
+		    sizeof (brt_entry_t), offsetof(brt_entry_t, bre_node));
+		avl_create(&brtvd->bv_uncounted, brt_entry_compare,
 		    sizeof (brt_entry_t), offsetof(brt_entry_t, bre_node));
 		for (int i = 0; i < TXG_SIZE; i++) {
 			avl_create(&brtvd->bv_pending_tree[i],
@@ -851,6 +863,12 @@ brt_vdevs_free(spa_t *spa)
 			dnode_rele(brtvd->bv_mos_entries_dnode, brtvd);
 		rw_destroy(&brtvd->bv_mos_entries_lock);
 		avl_destroy(&brtvd->bv_tree);
+		brt_entry_t *bre;
+		void *cookie = NULL;
+		while ((bre = avl_destroy_nodes(&brtvd->bv_uncounted,
+		    &cookie)) != NULL)
+			kmem_cache_free(brt_entry_cache, bre);
+		avl_destroy(&brtvd->bv_uncounted);
 		for (int i = 0; i < TXG_SIZE; i++)
 			avl_destroy(&brtvd->bv_pending_tree[i]);
 		mutex_destroy(&brtvd->bv_pending_lock);
@@ -1049,6 +1067,8 @@ brt_kstats_update(kstat_t *ksp, int rw)
 	    wmsum_value(&brt_sums.brt_addref_entry_not_on_disk);
 	bs->brt_addref_entry_on_disk.value.ui64 =
 	    wmsum_value(&brt_sums.brt_addref_entry_on_disk);
+	bs->brt_addref_entry_unreadable.value.ui64 =
+	    wmsum_value(&brt_sums.brt_addref_entry_unreadable);
 	bs->brt_decref_entry_in_memory.value.ui64 =
 	    wmsum_value(&brt_sums.brt_decref_entry_in_memory);
 	bs->brt_decref_entry_loaded_from_disk.value.ui64 =
@@ -1059,6 +1079,8 @@ brt_kstats_update(kstat_t *ksp, int rw)
 	    wmsum_value(&brt_sums.brt_decref_entry_read_lost_race);
 	bs->brt_decref_entry_still_referenced.value.ui64 =
 	    wmsum_value(&brt_sums.brt_decref_entry_still_referenced);
+	bs->brt_decref_entry_unreadable.value.ui64 =
+	    wmsum_value(&brt_sums.brt_decref_entry_unreadable);
 	bs->brt_decref_free_data_later.value.ui64 =
 	    wmsum_value(&brt_sums.brt_decref_free_data_later);
 	bs->brt_decref_free_data_now.value.ui64 =
@@ -1075,11 +1097,13 @@ brt_stat_init(void)
 
 	wmsum_init(&brt_sums.brt_addref_entry_not_on_disk, 0);
 	wmsum_init(&brt_sums.brt_addref_entry_on_disk, 0);
+	wmsum_init(&brt_sums.brt_addref_entry_unreadable, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_in_memory, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_loaded_from_disk, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_not_in_memory, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_read_lost_race, 0);
 	wmsum_init(&brt_sums.brt_decref_entry_still_referenced, 0);
+	wmsum_init(&brt_sums.brt_decref_entry_unreadable, 0);
 	wmsum_init(&brt_sums.brt_decref_free_data_later, 0);
 	wmsum_init(&brt_sums.brt_decref_free_data_now, 0);
 	wmsum_init(&brt_sums.brt_decref_no_entry, 0);
@@ -1103,11 +1127,13 @@ brt_stat_fini(void)
 
 	wmsum_fini(&brt_sums.brt_addref_entry_not_on_disk);
 	wmsum_fini(&brt_sums.brt_addref_entry_on_disk);
+	wmsum_fini(&brt_sums.brt_addref_entry_unreadable);
 	wmsum_fini(&brt_sums.brt_decref_entry_in_memory);
 	wmsum_fini(&brt_sums.brt_decref_entry_loaded_from_disk);
 	wmsum_fini(&brt_sums.brt_decref_entry_not_in_memory);
 	wmsum_fini(&brt_sums.brt_decref_entry_read_lost_race);
 	wmsum_fini(&brt_sums.brt_decref_entry_still_referenced);
+	wmsum_fini(&brt_sums.brt_decref_entry_unreadable);
 	wmsum_fini(&brt_sums.brt_decref_free_data_later);
 	wmsum_fini(&brt_sums.brt_decref_free_data_now);
 	wmsum_fini(&brt_sums.brt_decref_no_entry);
@@ -1130,7 +1156,94 @@ brt_fini(void)
 	kmem_cache_destroy(brt_entry_cache);
 }
 
-/* Return TRUE if block should be freed immediately. */
+/*
+ * Log a failure to read an entry.  The first one after an import goes to the
+ * system log, since it explains the leaks that may follow.
+ */
+static void
+brt_unreadable(spa_t *spa, brt_vdev_t *brtvd, const blkptr_t *bp, int error,
+    const char *what)
+{
+	if (atomic_cas_32(&spa->spa_brt_warned, 0, 1) == 0) {
+		cmn_err(CE_WARN, "Pool '%s' can't read its block cloning table "
+		    "(object %llu, error %d). Blocks that are freed may leak, "
+		    "see the pool's \"leaked\" property.", spa_name(spa),
+		    (u_longlong_t)brtvd->bv_mos_entries, error);
+	}
+	if (bp == NULL) {
+		zfs_dbgmsg("%s: error %d reading BRT of vdev %llu "
+		    "(object %llu), %s", spa_name(spa), error,
+		    (u_longlong_t)brtvd->bv_vdevid,
+		    (u_longlong_t)brtvd->bv_mos_entries, what);
+		return;
+	}
+	zfs_dbgmsg("%s: error %d reading BRT of vdev %llu (object %llu), %s "
+	    "DVA[0]=<%llu:%llx:%llx>", spa_name(spa), error,
+	    (u_longlong_t)brtvd->bv_vdevid,
+	    (u_longlong_t)brtvd->bv_mos_entries, what,
+	    (u_longlong_t)DVA_GET_VDEV(&bp->blk_dva[0]),
+	    (u_longlong_t)DVA_GET_OFFSET(&bp->blk_dva[0]),
+	    (u_longlong_t)DVA_GET_ASIZE(&bp->blk_dva[0]));
+}
+
+/*
+ * Leak count references to the block: it will never be freed.  Datasets no
+ * longer pay for them, so brt_sync_leaked() charges the space to the $LEAK
+ * directory (the "leaked" property of the pool).
+ */
+static void
+brt_leak(spa_t *spa, const blkptr_t *bp, uint64_t count)
+{
+	atomic_add_64(&spa->spa_brt_leaked, bp_get_dsize_sync(spa, bp) * count);
+	atomic_add_64(&spa->spa_brt_leaked_comp, BP_GET_PSIZE(bp) * count);
+	atomic_add_64(&spa->spa_brt_leaked_uncomp, BP_GET_UCSIZE(bp) * count);
+}
+
+void
+brt_sync_leaked(spa_t *spa, dmu_tx_t *tx)
+{
+	uint64_t used = atomic_swap_64(&spa->spa_brt_leaked, 0);
+
+	if (used == 0)
+		return;
+	dsl_pool_leak_space(spa->spa_dsl_pool, used,
+	    atomic_swap_64(&spa->spa_brt_leaked_comp, 0),
+	    atomic_swap_64(&spa->spa_brt_leaked_uncomp, 0), tx);
+}
+
+/*
+ * Return TRUE if clones of this block could not be counted in this TXG, see
+ * brt_pending_apply_vdev().
+ */
+boolean_t
+brt_clone_uncounted(spa_t *spa, const blkptr_t *bp, uint64_t txg)
+{
+	brt_entry_t bre_search, *bre;
+	uint64_t vdevid;
+
+	/* This is called for every cloned block, so keep it cheap. */
+	if (likely(spa->spa_brt_uncounted_txg != txg) ||
+	    BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp))
+		return (B_FALSE);
+
+	brt_entry_fill(bp, &bre_search, &vdevid);
+	brt_vdev_t *brtvd = brt_vdev(spa, vdevid, B_FALSE);
+	ASSERT(brtvd != NULL);
+
+	rw_enter(&brtvd->bv_lock, RW_READER);
+	bre = avl_find(&brtvd->bv_uncounted, &bre_search, NULL);
+	boolean_t uncounted = (bre != NULL && bre->bre_txg == txg);
+	rw_exit(&brtvd->bv_lock);
+	return (uncounted);
+}
+
+/*
+ * Drop one reference to the block.  Return TRUE if it was the last one, so the
+ * block should be freed immediately.
+ *
+ * If its entry can't be read, we don't know if other files still use the block.
+ * Then leak it rather than free it.
+ */
 boolean_t
 brt_entry_decref(spa_t *spa, const blkptr_t *bp)
 {
@@ -1147,6 +1260,19 @@ brt_entry_decref(spa_t *spa, const blkptr_t *bp)
 
 	rw_enter(&brtvd->bv_lock, RW_WRITER);
 	ASSERT(brtvd->bv_initiated);
+	if (unlikely(!avl_is_empty(&brtvd->bv_uncounted)) &&
+	    (bre = avl_find(&brtvd->bv_uncounted, &bre_search, NULL)) != NULL &&
+	    spa_syncing_txg(spa) < bre->bre_txg + TXG_CONCURRENT_STATES) {
+		/*
+		 * The block had a clone that could not be counted.  That clone
+		 * became a copy, but until then it may have been cloned in an
+		 * open TXG, and that reference is still pending.
+		 */
+		rw_exit(&brtvd->bv_lock);
+		BRTSTAT_BUMP(brt_decref_entry_unreadable);
+		brt_leak(spa, bp, 1);
+		return (B_FALSE);
+	}
 	bre = avl_find(&brtvd->bv_tree, &bre_search, NULL);
 	if (bre != NULL) {
 		BRTSTAT_BUMP(brt_decref_entry_in_memory);
@@ -1162,7 +1288,12 @@ brt_entry_decref(spa_t *spa, const blkptr_t *bp)
 		BRTSTAT_BUMP(brt_decref_no_entry);
 		return (B_TRUE);
 	}
-	ASSERT0(error);
+	if (error != 0) {
+		BRTSTAT_BUMP(brt_decref_entry_unreadable);
+		brt_unreadable(spa, brtvd, bp, error, "leaking");
+		brt_leak(spa, bp, 1);
+		return (B_FALSE);
+	}
 
 	rw_enter(&brtvd->bv_lock, RW_WRITER);
 	racebre = avl_find(&brtvd->bv_tree, &bre_search, &where);
@@ -1246,6 +1377,69 @@ brt_prefetch(brt_vdev_t *brtvd, const blkptr_t *bp)
 		    &off, BRT_KEY_WORDS);
 	}
 	rw_exit(&brtvd->bv_mos_entries_lock);
+}
+
+/*
+ * Return an error if the part of the BRT that has, or would get, the entry of
+ * one of the blocks can't be read, so that the blocks can't be cloned.  Blocks
+ * with the DEDUP bit set are not checked, they are referenced in the DDT.
+ */
+int
+brt_check_readable(spa_t *spa, const blkptr_t *bps, size_t nbps)
+{
+	uint64_t *offs = vmem_alloc(nbps * sizeof (uint64_t), KM_SLEEP);
+	int error = 0;
+
+	brt_rlock(spa);
+	uint64_t nvdevs = spa->spa_brt_nvdevs;
+	brt_unlock(spa);
+
+	for (uint64_t vdevid = 0; vdevid < nvdevs && error == 0; vdevid++) {
+		brt_vdev_t *brtvd = brt_vdev(spa, vdevid, B_FALSE);
+		uint_t n = 0;
+
+		for (size_t i = 0; i < nbps; i++) {
+			const blkptr_t *bp = &bps[i];
+
+			if (BP_IS_HOLE(bp) || BP_IS_EMBEDDED(bp) ||
+			    BP_GET_DEDUP(bp) ||
+			    DVA_GET_VDEV(&bp->blk_dva[0]) != vdevid)
+				continue;
+			offs[n++] = DVA_GET_OFFSET(&bp->blk_dva[0]);
+		}
+		if (n == 0)
+			continue;
+
+		/* The lock keeps brt_vdev_destroy() away. */
+		rw_enter(&brtvd->bv_mos_entries_lock, RW_READER);
+		if (brtvd->bv_mos_entries != 0) {
+			error = zap_read_leaves_uint64_by_dnode(
+			    brtvd->bv_mos_entries_dnode, offs, n,
+			    brt_zap_prefetch != 0);
+		}
+		rw_exit(&brtvd->bv_mos_entries_lock);
+		if (error != 0) {
+			BRTSTAT_BUMP(brt_addref_entry_unreadable);
+			brt_unreadable(spa, brtvd, NULL, error, "not cloning");
+		}
+	}
+	vmem_free(offs, nbps * sizeof (uint64_t));
+	return (error);
+}
+
+/*
+ * A reference is being added in syncing context, the BRT can't be read, and
+ * there is no other way to keep the block.  Suspend the pool, as for a failed
+ * write.  The caller tries again once it is resumed.  The TXG doesn't complete
+ * before that, so the pool on disk stays as it was.
+ */
+static void
+brt_addref_suspend(spa_t *spa, brt_vdev_t *brtvd, const blkptr_t *bp, int error)
+{
+	BRTSTAT_BUMP(brt_addref_entry_unreadable);
+	brt_unreadable(spa, brtvd, bp, error, "suspending to count a clone of");
+	zio_suspend(spa, NULL, ZIO_SUSPEND_IOERR);
+	zio_resume_wait(spa);
 }
 
 static int
@@ -1422,30 +1616,49 @@ brt_pending_apply_vdev(void *arg)
 		nbre = AVL_NEXT(&brtvd->bv_tree, bre);
 
 		/*
-		 * Unless we know that the block is definitely not in ZAP,
-		 * try to get its reference count from there.
+		 * Try to get its reference count from ZAP.  Do it even if we
+		 * know that the block is definitely not there, since
+		 * brt_sync_entry() has to read the same ZAP leaf.
 		 */
-		uint64_t off = BRE_OFFSET(bre);
-		if (brtvd->bv_mos_entries != 0 &&
-		    brt_vdev_lookup(spa, brtvd, off)) {
-			int error;
-			if (brt_has_endian_fixed(spa)) {
-				error = zap_lookup_uint64_by_dnode(
-				    brtvd->bv_mos_entries_dnode, &off,
-				    BRT_KEY_WORDS, sizeof (bre->bre_count), 1,
-				    &bre->bre_count);
-			} else {
-				error = zap_lookup_uint64_by_dnode(
-				    brtvd->bv_mos_entries_dnode, &off,
-				    BRT_KEY_WORDS, 1, sizeof (bre->bre_count),
-				    &bre->bre_count);
-			}
-			if (error == 0) {
-				BRTSTAT_BUMP(brt_addref_entry_on_disk);
-			} else {
-				ASSERT3U(error, ==, ENOENT);
-				BRTSTAT_BUMP(brt_addref_entry_not_on_disk);
-			}
+		if (brtvd->bv_mos_entries == 0)
+			continue;
+		int error;
+		while ((error = brt_entry_lookup(spa, brtvd, bre)) != 0 &&
+		    error != ENOENT &&
+		    spa_load_state(spa) != SPA_LOAD_NONE) {
+			/*
+			 * The clone is in an intent log being claimed.
+			 * zil_claim_clone_range() could read the entry.
+			 */
+			brt_addref_suspend(spa, brtvd, &bre->bre_bp, error);
+		}
+		if (error == 0) {
+			BRTSTAT_BUMP(brt_addref_entry_on_disk);
+		} else if (error == ENOENT) {
+			BRTSTAT_BUMP(brt_addref_entry_not_on_disk);
+		} else {
+			/*
+			 * We can't add to a count we don't know.  Leave it
+			 * alone, and make dbuf_sync_leaf() write a copy of the
+			 * block for each of its new clones.
+			 */
+			BRTSTAT_BUMP(brt_addref_entry_unreadable);
+			brt_unreadable(spa, brtvd, &bre->bre_bp, error,
+			    "copying instead of cloning");
+			avl_remove(&brtvd->bv_tree, bre);
+			atomic_store_64(&spa->spa_brt_uncounted_txg, txg);
+			bre->bre_txg = txg;
+			rw_enter(&brtvd->bv_lock, RW_WRITER);
+			avl_index_t where;
+			brt_entry_t *old = avl_find(&brtvd->bv_uncounted, bre,
+			    &where);
+			if (old == NULL)
+				avl_insert(&brtvd->bv_uncounted, bre, where);
+			else
+				old->bre_txg = txg;
+			rw_exit(&brtvd->bv_lock);
+			if (old != NULL)
+				kmem_cache_free(brt_entry_cache, bre);
 		}
 	}
 
@@ -1459,11 +1672,7 @@ brt_pending_apply_vdev(void *arg)
 		rw_exit(&brtvd->bv_lock);
 	}
 
-	/*
-	 * Convert pending references into proper ones.  This has to be a
-	 * separate loop, since entcount modifications would cause false
-	 * positives for brt_vdev_lookup() on following iterations.
-	 */
+	/* Convert pending references into proper ones. */
 	uint64_t unborn = 0;
 	for (bre = avl_first(&brtvd->bv_tree); bre;
 	    bre = AVL_NEXT(&brtvd->bv_tree, bre)) {
@@ -1592,26 +1801,59 @@ brt_pending_apply(spa_t *spa, uint64_t txg)
 }
 
 static void
-brt_sync_entry(spa_t *spa, dnode_t *dn, brt_entry_t *bre, dmu_tx_t *tx)
+brt_sync_entry(spa_t *spa, brt_vdev_t *brtvd, brt_entry_t *bre, dmu_tx_t *tx)
 {
+	dnode_t *dn = brtvd->bv_mos_entries_dnode;
 	uint64_t off = BRE_OFFSET(bre);
+	int error;
 
-	if (bre->bre_pcount == 0) {
-		/* The net change is zero, nothing to do in ZAP. */
-	} else if (bre->bre_count == 0) {
-		int error = zap_remove_uint64_by_dnode(dn, &off,
-		    BRT_KEY_WORDS, tx);
-		VERIFY(error == 0 || error == ENOENT);
-	} else {
-		if (brt_has_endian_fixed(spa)) {
-			VERIFY0(zap_update_uint64_by_dnode(dn, &off,
+	/* If the net change is zero, there is nothing to do in ZAP. */
+	while (bre->bre_pcount != 0) {
+		if (bre->bre_count == 0) {
+			error = zap_remove_uint64_by_dnode(dn, &off,
+			    BRT_KEY_WORDS, tx);
+		} else if (brt_has_endian_fixed(spa)) {
+			error = zap_update_uint64_by_dnode(dn, &off,
 			    BRT_KEY_WORDS, sizeof (bre->bre_count), 1,
-			    &bre->bre_count, tx));
+			    &bre->bre_count, tx);
 		} else {
-			VERIFY0(zap_update_uint64_by_dnode(dn, &off,
+			error = zap_update_uint64_by_dnode(dn, &off,
 			    BRT_KEY_WORDS, 1, sizeof (bre->bre_count),
-			    &bre->bre_count, tx));
+			    &bre->bre_count, tx);
 		}
+		if (error == 0 || (error == ENOENT && bre->bre_count == 0))
+			break;
+
+		/*
+		 * We could read this part of the ZAP earlier in this TXG, but
+		 * now we can't.  New references must not be lost, and their
+		 * blocks were already written.
+		 */
+		int64_t dropped = -(int64_t)bre->bre_pcount;
+		if (dropped < 0) {
+			brt_addref_suspend(spa, brtvd, &bre->bre_bp, error);
+			continue;
+		}
+
+		/*
+		 * The error may also be from collapsing the ZAP leaf after the
+		 * entry was removed.
+		 */
+		brt_entry_t old = *bre;
+		if (bre->bre_count == 0 &&
+		    brt_entry_lookup(spa, brtvd, &old) == ENOENT)
+			break;
+
+		/*
+		 * Leave the entry with the higher count, and take back what
+		 * brt_vdev_decref() did to the totals.  This leaks the block.
+		 */
+		BRTSTAT_BUMP(brt_decref_entry_unreadable);
+		brt_unreadable(spa, brtvd, &bre->bre_bp, error, "leaking");
+		brt_vdev_addref(spa, brtvd, bre,
+		    bp_get_dsize_sync(spa, &bre->bre_bp), dropped);
+		brt_leak(spa, &bre->bre_bp, dropped);
+		break;
 	}
 }
 
@@ -1640,8 +1882,7 @@ brt_sync_table(spa_t *spa, dmu_tx_t *tx)
 
 		void *c = NULL;
 		while ((bre = avl_destroy_nodes(&brtvd->bv_tree, &c)) != NULL) {
-			brt_sync_entry(spa, brtvd->bv_mos_entries_dnode, bre,
-			    tx);
+			brt_sync_entry(spa, brtvd, bre, tx);
 			kmem_cache_free(brt_entry_cache, bre);
 		}
 
