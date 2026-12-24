@@ -2242,6 +2242,49 @@ userquota_try_bad_again(objset_t *os, uint64_t obj,
 }
 
 /*
+ * Add a delta to the usage of one ID.  If this returns an error, the usage
+ * hasn't changed.
+ *
+ * The recorded usage may be lower than the real one: if deferred deltas were
+ * lost, or if objects from before an accounting feature was enabled were never
+ * added.  Freeing them would then make it negative, that is, larger than any
+ * quota.  Stop at zero instead, which is also closer to the real usage.  For
+ * the same reason, take a usage that is negative already as zero.
+ */
+static int
+userquota_increment(objset_t *os, uint64_t obj, const char *name,
+    int64_t delta, dmu_tx_t *tx)
+{
+	uint64_t used = 0;
+	int64_t sum;
+
+	if (delta == 0)
+		return (0);
+
+	int error = zap_lookup(os, obj, name, 8, 1, &used);
+	if (error != 0 && error != ENOENT)
+		return (error);
+
+	sum = MAX((int64_t)used, 0) + delta;
+	if ((int64_t)used < 0 || sum < 0) {
+		zfs_dbgmsg("objset %llu: usage of '%s' in accounting object "
+		    "%lld is too low: %lld, changed by %lld",
+		    (u_longlong_t)dmu_objset_id(os), name, (longlong_t)obj,
+		    (longlong_t)used, (longlong_t)delta);
+	}
+
+	if (sum > 0) {
+		used = sum;
+		return (zap_update(os, obj, name, 8, 1, &used, tx));
+	}
+
+	/* There is no entry if the usage was 0 and stays at 0. */
+	if (error == ENOENT)
+		return (0);
+	return (zap_remove(os, obj, name, tx));
+}
+
+/*
  * Apply a delta to an accounting ZAP, or defer it.  Takes ownership of uqn.
  */
 static void
@@ -2273,7 +2316,7 @@ userquota_apply_or_defer(objset_t *os, uint64_t obj, userquota_node_t *uqn,
 		}
 	}
 
-	error = zap_increment(os, obj, uqn->uqn_id, uqn->uqn_delta, tx);
+	error = userquota_increment(os, obj, uqn->uqn_id, uqn->uqn_delta, tx);
 	if (error == 0) {
 		kmem_free(uqn, sizeof (*uqn));
 		return;
@@ -2332,7 +2375,7 @@ userquota_retry_deferred(objset_t *os, dmu_tx_t *tx)
 			if (!userquota_may_try(os, obj, udo, uqn->uqn_id))
 				continue;
 
-			int error = zap_increment(os, obj, uqn->uqn_id,
+			int error = userquota_increment(os, obj, uqn->uqn_id,
 			    uqn->uqn_delta, tx);
 			if (error != 0) {
 				userquota_blame_block(os, obj, udo, uqn->uqn_id,
@@ -2368,8 +2411,8 @@ userquota_cacheflush_one(objset_t *os, uint64_t obj, avl_tree_t *cache,
 	while ((uqn = avl_destroy_nodes(cache, &cookie)) != NULL) {
 		/*
 		 * os_userused_lock protects against concurrent calls to
-		 * zap_increment().  It's needed because zap_increment()
-		 * is not thread-safe (i.e. not atomic).
+		 * userquota_increment().  It's needed because
+		 * userquota_increment() is not thread-safe (i.e. not atomic).
 		 */
 		mutex_enter(&os->os_userused_lock);
 		userquota_apply_or_defer(os, obj, uqn, tx);
