@@ -26,7 +26,8 @@
 #	   that leaf leak.  So do blocks that were never cloned, if they would
 #	   have their entry there.  Clone, delete, scrub, export and import, and destroy
 #	   the filesystem.  The files stay intact when the free space is
-#	   overwritten.
+#	   overwritten.  zdb must not mistake the references it can't check for
+#	   blocks that are both in use and free.
 #	3. Leave a clone in the intent log only, and overwrite all copies of the
 #	   leaf.  The import fails, except read-only or with zfs_recover set,
 #	   which drops the clone.  Once the leaf is back, the pool can be
@@ -122,6 +123,8 @@ log_must rm $BRT_MNT/c1
 brt_sync_frees
 n=$(brt_leaked_blocks)
 log_note "$n blocks leaked"
+brt_check_zdb 0 0
+log_must grep "BRT entries of $n blocks could not be read" $BRT_DIR/zdb.out
 brt_reuse_space
 brt_check_files src c2
 log_must test $n -gt 0
@@ -141,9 +144,11 @@ brt_check_files c2 c3
 log_must zfs destroy -r $TESTPOOL/$TESTFS
 log_must zpool wait -t free $TESTPOOL
 brt_sync_frees
-# Each of the three files that shared n blocks has leaked its reference.
+# Each of the three files that shared n blocks has leaked its reference, so the
+# pool has counted these blocks three times.
 total=$(brt_leaked_blocks)
 log_must test $total -ge $((3 * n))
+brt_check_zdb 0 $(((total - 2 * n) * BRT_BS))
 brt_reimport
 
 log_note "a clone in the intent log"
