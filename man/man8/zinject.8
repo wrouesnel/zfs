@@ -222,6 +222,21 @@ Return
 .Ar errno
 .Pq default Sy io
 once, then clear the handler, so that the next attempt succeeds.
+.Pp
+The point
+.Sy dmu:write_uio
+is reached once for each buffer that a write to a file or volume copies its
+data into, right after the copy, and an error injected there acts as if the
+copy had failed.
+.Fl e Sy io-prefail
+injects
+.Er EFAULT ,
+the error that a copy from an unreadable source returns.
+Direct I/O writes to files don't copy their data and don't reach this point, nor
+do writes to
+.Sy volmode Ns = Ns Sy geom
+volumes on
+.Fx .
 .It Fl D Ar msecs
 Delay each thread that reaches the point by
 .Ar msecs
@@ -260,6 +275,10 @@ A thread paused at
 where a receive or a property change marks a dataset as having received
 properties, or clears that mark, holds nothing, not even the pool, so the
 pool can be exported while it is paused.
+A thread paused at
+.Sy dmu:write_uio
+holds a transaction open, so the pool can't sync, and other reads and writes of
+that range wait.
 .It Fl A Sy pause Fl D Ar msecs
 Pause as above, but let each thread go on after at most
 .Ar msecs

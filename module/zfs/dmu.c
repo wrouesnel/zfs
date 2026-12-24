@@ -41,6 +41,7 @@
 #include <sys/kstat.h>
 #include <sys/zfs_ioctl.h>
 #include <sys/zap.h>
+#include <sys/zinject.h>
 #include <sys/zio_checksum.h>
 #include <sys/zio_compress.h>
 #include <sys/sa.h>
@@ -1745,6 +1746,12 @@ top:
 		ASSERT(db->db_data != NULL);
 		err = zfs_uio_fault_move((char *)db->db_data + bufoff,
 		    tocpy, UIO_WRITE, uio);
+		if (err == 0) {
+			err = ZINJECT_POINT(dmu_objset_spa(dn->dn_objset),
+			    "dmu:write_uio", "object %llu offset %llu size "
+			    "%llu", (u_longlong_t)dn->dn_object,
+			    (u_longlong_t)off, (u_longlong_t)tocpy);
+		}
 
 		if (tocpy == db->db_size && dmu_buf_fill_done(db, tx, err)) {
 			/* The fill was reverted.  Undo any uio progress. */
