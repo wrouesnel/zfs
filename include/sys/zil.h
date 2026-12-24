@@ -466,6 +466,7 @@ typedef struct itx {
 	void		*itx_private;	/* type-specific opaque data */
 	itx_wr_state_t	itx_wr_state;	/* write state */
 	uint8_t		itx_sync;	/* synchronous transaction */
+	uint8_t		itx_omit;	/* ITX_OMIT_*: set per commit */
 	zil_callback_t	itx_callback;   /* Called when the itx is persistent */
 	void		*itx_callback_data; /* User data for the callback */
 	size_t		itx_size;	/* allocated itx structure size */
@@ -474,6 +475,15 @@ typedef struct itx {
 	lr_t		itx_lr;		/* common part of log record */
 	uint8_t		itx_lr_data[];	/* type-specific part of lr_xx_t */
 } itx_t;
+
+/*
+ * itx_omit flag of a TX_WRITE, set by zil_process_commit_list() for the
+ * commit that holds it: a TX_TRUNCATE of the same object covering the write
+ * comes later in that commit with no record in between that could rely on
+ * the write.  zil_lwb_commit() then needn't wait for the write's txg when its
+ * data is gone or cut short.
+ */
+#define	ITX_OMIT_TRUNC_AFTER	0x1
 
 /*
  * Used for zil kstat.
@@ -503,11 +513,16 @@ typedef struct zil_stats {
 	 *            (see zil_commit(), zil_get_commit_list())
 	 * -   crash: ZIL crashed
 	 *            (see zil_crash(), zil_commit(), ...)
+	 * - omit_wait: a write record's data was gone or cut short (file
+	 *            removed, truncated or reused) and the commit waited for
+	 *            the record's txg to sync before going on; counted only
+	 *            when the txg hadn't synced yet (see zil_lwb_commit())
 	 */
 	kstat_named_t zil_commit_error_count;
 	kstat_named_t zil_commit_stall_count;
 	kstat_named_t zil_commit_suspend_count;
 	kstat_named_t zil_commit_crash_count;
+	kstat_named_t zil_commit_omit_wait_count;
 
 	/*
 	 * Number of transactions (reads, writes, renames, etc.)
@@ -564,6 +579,7 @@ typedef struct zil_sums {
 	wmsum_t zil_commit_stall_count;
 	wmsum_t zil_commit_suspend_count;
 	wmsum_t zil_commit_crash_count;
+	wmsum_t zil_commit_omit_wait_count;
 	wmsum_t zil_itx_count;
 	wmsum_t zil_itx_indirect_count;
 	wmsum_t zil_itx_indirect_bytes;

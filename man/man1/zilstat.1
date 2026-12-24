@@ -66,6 +66,9 @@ Commit stall count
 Commit suspend count
 .It Sy cCc
 Commit crash count
+.It Sy cOw
+Commits that waited for a txg to sync because a write record's data was
+gone or cut short
 .It Sy ic
 In-transaction count
 .It Sy iic

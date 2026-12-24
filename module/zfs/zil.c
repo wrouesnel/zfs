@@ -97,6 +97,7 @@ static zil_kstat_values_t zil_stats = {
 	{ "zil_commit_stall_count",		KSTAT_DATA_UINT64 },
 	{ "zil_commit_suspend_count",		KSTAT_DATA_UINT64 },
 	{ "zil_commit_crash_count",		KSTAT_DATA_UINT64 },
+	{ "zil_commit_omit_wait_count",		KSTAT_DATA_UINT64 },
 	{ "zil_itx_count",			KSTAT_DATA_UINT64 },
 	{ "zil_itx_indirect_count",		KSTAT_DATA_UINT64 },
 	{ "zil_itx_indirect_bytes",		KSTAT_DATA_UINT64 },
@@ -364,6 +365,7 @@ zil_sums_init(zil_sums_t *zs)
 	wmsum_init(&zs->zil_commit_stall_count, 0);
 	wmsum_init(&zs->zil_commit_suspend_count, 0);
 	wmsum_init(&zs->zil_commit_crash_count, 0);
+	wmsum_init(&zs->zil_commit_omit_wait_count, 0);
 	wmsum_init(&zs->zil_itx_count, 0);
 	wmsum_init(&zs->zil_itx_indirect_count, 0);
 	wmsum_init(&zs->zil_itx_indirect_bytes, 0);
@@ -392,6 +394,7 @@ zil_sums_fini(zil_sums_t *zs)
 	wmsum_fini(&zs->zil_commit_stall_count);
 	wmsum_fini(&zs->zil_commit_suspend_count);
 	wmsum_fini(&zs->zil_commit_crash_count);
+	wmsum_fini(&zs->zil_commit_omit_wait_count);
 	wmsum_fini(&zs->zil_itx_count);
 	wmsum_fini(&zs->zil_itx_indirect_count);
 	wmsum_fini(&zs->zil_itx_indirect_bytes);
@@ -426,6 +429,8 @@ zil_kstat_values_update(zil_kstat_values_t *zs, zil_sums_t *zil_sums)
 	    wmsum_value(&zil_sums->zil_commit_suspend_count);
 	zs->zil_commit_crash_count.value.ui64 =
 	    wmsum_value(&zil_sums->zil_commit_crash_count);
+	zs->zil_commit_omit_wait_count.value.ui64 =
+	    wmsum_value(&zil_sums->zil_commit_omit_wait_count);
 	zs->zil_itx_count.value.ui64 =
 	    wmsum_value(&zil_sums->zil_itx_count);
 	zs->zil_itx_indirect_count.value.ui64 =
@@ -2546,13 +2551,52 @@ zil_lwb_commit(zilog_t *zilog, lwb_t *lwb, itx_t *itx)
 			    lwb->lwb_child_zio);
 
 			/*
+			 * The write's data is gone (ENOENT: the file was
+			 * removed, truncated below the write, or its object
+			 * reused) or cut short (ERANGE: truncated through the
+			 * write; the data reads as zeros past the new end).
+			 * Whatever a commit logs must replay to a state that
+			 * existed.  This commit may log records that rely on
+			 * the write: the rename that put the file in place
+			 * (zil_async_to_sync()), or the TX_COMMIT of an fsync
+			 * of it.  Unless the record that made the write moot
+			 * is in this list ahead of every such record (see
+			 * zil_mark_omittable_writes()), the log can end
+			 * without it, so the write's data must be in the pool
+			 * first: wait for its txg to sync, as for EIO.  A cut
+			 * write is then logged with its zero tail; replay
+			 * skips it, as its txg has synced.
+			 */
+			if (error == ENOENT || error == ERANGE) {
+				boolean_t moot =
+				    (itx->itx_omit & ITX_OMIT_TRUNC_AFTER) != 0;
+				if (!moot && lr->lrc_txg >
+				    spa_last_synced_txg(zilog->zl_spa)) {
+					ZIL_STAT_BUMP(zilog,
+					    zil_commit_omit_wait_count);
+					int werr = txg_wait_synced_flags(
+					    zilog->zl_dmu_pool, lr->lrc_txg,
+					    TXG_WAIT_SUSPEND);
+					if (werr != 0) {
+						ASSERT3U(werr, ==, ESHUTDOWN);
+						zil_crash(zilog);
+						return (werr);
+					}
+				}
+				if (error == ERANGE)
+					error = 0;
+			}
+
+			/*
 			 * A piece of a split write can be gone even though
 			 * other pieces were not: after the write, the file
 			 * was removed or truncated below this piece's
 			 * offset.  Replay drops a write that is missing a
 			 * piece, which would lose the other pieces' data.
 			 * Log this piece as zeros instead; the TX_TRUNCATE
-			 * or TX_REMOVE that follows removes the zeros.  The
+			 * or TX_REMOVE that follows removes the zeros, and
+			 * after the wait above the write's txg has synced, so
+			 * replay skips its pieces anyway.  The
 			 * pieces are fetched independently, possibly by
 			 * different threads, so we can't tell whether the
 			 * others were logged; this applies to the first
@@ -2651,6 +2695,7 @@ zil_itx_create(uint64_t txtype, size_t olrsize)
 	itx->itx_lr.lrc_seq = 0;	/* defensive */
 	memset((char *)&itx->itx_lr + olrsize, 0, lrsize - olrsize);
 	itx->itx_sync = B_TRUE;		/* default is synchronous */
+	itx->itx_omit = 0;
 	itx->itx_callback = NULL;
 	itx->itx_callback_data = NULL;
 	itx->itx_size = itxsize;
@@ -3237,6 +3282,100 @@ zil_burst_done(zilog_t *zilog)
 }
 
 /*
+ * A write whose data is gone when the commit fetches it (see
+ * zil_lwb_commit()) may be left out without waiting for its txg only if no
+ * prefix of the log can replay a record that relies on the write without the
+ * record that made the write moot.  For a truncate (or a zvol discard) in this
+ * commit list that is decided here, before any data is fetched: a TX_TRUNCATE
+ * (or a TX_SETATTR that sets the size) of the object covering the write comes
+ * later in the list, and no record in between relies on the write
+ * (ITX_OMIT_TRUNC_AFTER).  A TX_COMMIT does: one
+ * commit can carry several callers' TX_COMMIT itxs, and each caller returns
+ * once the log block holding its own TX_COMMIT is on disk, not the whole list.
+ * So do renames, links and clones, which can expose the file; these are rare
+ * between a write and its truncate, so all of them end every pending match.
+ * A truncate can't come before an earlier write of the same object in a list:
+ * writes and truncates of a file are async or sync together, and the first
+ * synchronous open makes its pending async itxs sync (zfs_open()).
+ * Removals aren't matched: the rename that put a file in place or the TX_COMMIT
+ * of an fsync of it nearly always lies between its write and the removal, so
+ * leaving such a write out always waits.
+ */
+#define	ZIL_TRUNC_SLOTS	16
+
+typedef struct zil_trunc_slot {
+	uint64_t	zts_foid;
+	uint64_t	zts_off;
+	uint64_t	zts_len;	/* 0: to the end of the object */
+} zil_trunc_slot_t;
+
+static boolean_t
+zil_trunc_covers(const zil_trunc_slot_t *ts, int n, const lr_write_t *lr)
+{
+	for (int i = 0; i < n; i++) {
+		if (ts[i].zts_foid == lr->lr_foid &&
+		    ts[i].zts_off < lr->lr_offset + lr->lr_length &&
+		    (ts[i].zts_len == 0 ||
+		    ts[i].zts_off + ts[i].zts_len > lr->lr_offset))
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+static void
+zil_mark_omittable_writes(zilog_t *zilog)
+{
+	list_t *list = &zilog->zl_itx_commit_list;
+	zil_trunc_slot_t ts[ZIL_TRUNC_SLOTS];
+	int n = 0;
+	itx_t *itx;
+
+	/* Walk back: truncates later in the list, nothing in between. */
+	for (itx = list_tail(list); itx != NULL; itx = list_prev(list, itx)) {
+		uint64_t txtype = itx->itx_lr.lrc_txtype & ~TX_CI;
+
+		itx->itx_omit = 0;
+		switch (txtype) {
+		case TX_COMMIT:
+		case TX_RENAME:
+		case TX_RENAME_EXCHANGE:
+		case TX_RENAME_WHITEOUT:
+		case TX_LINK:
+		case TX_CLONE_RANGE:
+			n = 0;
+			break;
+		case TX_TRUNCATE: {
+			lr_truncate_t *lr = (lr_truncate_t *)&itx->itx_lr;
+			if (n < ZIL_TRUNC_SLOTS) {
+				ts[n].zts_foid = lr->lr_foid;
+				ts[n].zts_off = lr->lr_offset;
+				ts[n].zts_len = lr->lr_length;
+				n++;
+			}
+			break;
+		}
+		case TX_SETATTR: {
+			/* FreeBSD logs a size change as TX_SETATTR */
+			lr_setattr_t *lr = (lr_setattr_t *)&itx->itx_lr;
+			if ((lr->lr_mask & AT_SIZE) && n < ZIL_TRUNC_SLOTS) {
+				ts[n].zts_foid = lr->lr_foid;
+				ts[n].zts_off = lr->lr_size;
+				ts[n].zts_len = 0;
+				n++;
+			}
+			break;
+		}
+		case TX_WRITE:
+			if (zil_trunc_covers(ts, n, (lr_write_t *)&itx->itx_lr))
+				itx->itx_omit |= ITX_OMIT_TRUNC_AFTER;
+			break;
+		default:
+			break;
+		}
+	}
+}
+
+/*
  * This function will traverse the commit list, creating new lwbs as
  * needed, and committing the itxs from the commit list to these newly
  * created lwbs. Additionally, as a new lwb is created, the previous
@@ -3293,6 +3432,8 @@ zil_process_commit_list(zilog_t *zilog, zil_commit_waiter_t *zcw, list_t *ilwbs)
 	list_create(&nolwb_itxs, sizeof (itx_t), offsetof(itx_t, itx_node));
 	list_create(&nolwb_waiters, sizeof (zil_commit_waiter_t),
 	    offsetof(zil_commit_waiter_t, zcw_node));
+
+	zil_mark_omittable_writes(zilog);
 
 	while ((itx = list_remove_head(&zilog->zl_itx_commit_list)) != NULL) {
 		lr_t *lrc = &itx->itx_lr;
