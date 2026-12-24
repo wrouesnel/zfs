@@ -21,6 +21,7 @@
 #include <sys/btree.h>
 typedef struct spa spa_t;	/* forward decl for zap_impl.h */
 #include <sys/zap_impl.h>
+#include <sys/zap_leaf.h>
 
 #include "mock_dmu.h"
 #include "unit.h"
@@ -1919,6 +1920,255 @@ test_mock_read_error(const MunitParameter params[], void *data)
 
 /* ========== */
 
+/*
+ * Read errors in the pointer table of a fatzap.
+ *
+ * With 512 byte blocks, a pointer table block has 64 entries. With 256 entries
+ * in the table (4 blocks), a leaf with a prefix of one bit has 128 pointers,
+ * in two blocks. Collapsing two such leaves, or splitting the leaf that
+ * remains, has to change both. The keys are used as the hash.
+ */
+#define	PTRTBL_SHIFT	8
+#define	PTRTBL_BLKS	4
+#define	PTRTBL_LEAF_ENTRIES	6
+#define	PTRTBL_KEY(idx)	(((uint64_t)(idx)) << (64 - PTRTBL_SHIFT))
+
+/* The nth key of a set that is spread evenly over the lower half. */
+static uint64_t
+ptrtbl_low_key(uint64_t n)
+{
+	uint64_t key = 0;
+	for (int i = 0; i < 40; i++)
+		key |= ((n >> i) & 1) << (62 - i);
+	return (key);
+}
+
+static int
+ptrtbl_add(dnode_t *dn, uint64_t key, dmu_tx_t *tx)
+{
+	return (zap_add_uint64_by_dnode(dn, &key, 1, sizeof (uint64_t), 1,
+	    &key, tx));
+}
+
+static int
+ptrtbl_remove(dnode_t *dn, uint64_t key, dmu_tx_t *tx)
+{
+	return (zap_remove_uint64_by_dnode(dn, &key, 1, tx));
+}
+
+static int
+ptrtbl_lookup(dnode_t *dn, uint64_t key)
+{
+	uint64_t val = 0;
+	int err = zap_lookup_uint64_by_dnode(dn, &key, 1, sizeof (uint64_t), 1,
+	    &val);
+	if (err == 0)
+		unit_eq(val, key);
+	return (err);
+}
+
+static zap_stats_t
+ptrtbl_stats(dnode_t *dn)
+{
+	zap_stats_t zs;
+	unit_ok(zap_get_stats_by_dnode(dn, &zs));
+	return (zs);
+}
+
+/*
+ * Create a fatzap with a pointer table of 256 entries and two leaves: an empty
+ * one for the lower half of the hashes, and one with a single key, 1 << 63,
+ * for the upper half. All buffers are clean. If growing is set, the table is
+ * being copied to one that is twice as large, and changes go to both.
+ */
+static dnode_t *
+ptrtbl_create(bool growing, dmu_tx_t *tx)
+{
+	dnode_t *dn = (dnode_t *)mock_dnode_create(512, DMU_OTN_ZAP_DATA);
+	uint64_t n = 0;
+
+	mzap_create_impl(dn, 0, ZAP_FLAG_HASH64 | ZAP_FLAG_UINT64_KEY |
+	    ZAP_FLAG_PRE_HASHED_KEY, tx);
+	unit_ok(ptrtbl_add(dn, PTRTBL_KEY(128), tx));
+
+	/*
+	 * Split the leaves for the lower half until the table has to grow. Once
+	 * it does, any addition copies another block of it.
+	 */
+	zap_stats_t zs = ptrtbl_stats(dn);
+	while (zs.zs_ptrtbl_zt_shift < PTRTBL_SHIFT ||
+	    (growing && zs.zs_ptrtbl_nextblk == 0)) {
+		if (zs.zs_ptrtbl_nextblk != 0) {
+			unit_ok(ptrtbl_add(dn, PTRTBL_KEY(129), tx));
+			unit_ok(ptrtbl_remove(dn, PTRTBL_KEY(129), tx));
+		} else {
+			unit_ok(ptrtbl_add(dn, ptrtbl_low_key(n), tx));
+			n++;
+		}
+		zs = ptrtbl_stats(dn);
+	}
+	for (uint64_t i = 0; i < n; i++)
+		unit_ok(ptrtbl_remove(dn, ptrtbl_low_key(i), tx));
+
+	zs = ptrtbl_stats(dn);
+	unit_eq(zs.zs_ptrtbl_zt_shift, PTRTBL_SHIFT);
+	unit_eq(zs.zs_ptrtbl_zt_numblks, PTRTBL_BLKS);
+	unit_eq(zs.zs_ptrtbl_nextblk != 0, growing);
+	unit_eq(zs.zs_num_leafs, 2);
+	unit_eq(zs.zs_num_entries, 1);
+	unit_zero(mock_dnode_buf_holds((mock_dnode_t *)dn));
+
+	mock_dnode_sync((mock_dnode_t *)dn);
+	return (dn);
+}
+
+/* Reads of one block fail, after the first few. */
+typedef struct {
+	uint64_t	pre_blkid;
+	uint64_t	pre_good;
+	uint64_t	pre_failed;
+} ptrtbl_read_error_t;
+
+static int
+ptrtbl_read(uint64_t blkid, void *arg)
+{
+	ptrtbl_read_error_t *pre = arg;
+
+	if (blkid != pre->pre_blkid)
+		return (0);
+	if (pre->pre_good > 0) {
+		pre->pre_good--;
+		return (0);
+	}
+	pre->pre_failed++;
+	return (EIO);
+}
+
+/*
+ * Check that every entry of the pointer table points to the leaf for its
+ * hashes, and that the copied part of the next table agrees with it.
+ */
+static void
+ptrtbl_check_table(dnode_t *dn)
+{
+	mock_dnode_t *mdn = (mock_dnode_t *)dn;
+	const zap_phys_t *zp = mock_dnode_block_data(mdn, 0);
+	const zap_table_phys_t *tbl = &zp->zap_ptrtbl;
+	uint64_t epb = 512 / sizeof (uint64_t);
+
+	for (uint64_t i = 0; i < (1ULL << tbl->zt_shift); i++) {
+		const uint64_t *ent = mock_dnode_block_data(mdn,
+		    tbl->zt_blk + i / epb);
+		uint64_t blkid = ent[i % epb];
+		const zap_leaf_phys_t *l = mock_dnode_block_data(mdn, blkid);
+
+		unit_eq(l->l_hdr.lh_block_type, ZBT_LEAF);
+		unit_eq(i >> (tbl->zt_shift - l->l_hdr.lh_prefix_len),
+		    l->l_hdr.lh_prefix);
+
+		if (i / epb < tbl->zt_blks_copied) {
+			ent = mock_dnode_block_data(mdn,
+			    tbl->zt_nextblk + 2 * i / epb);
+			unit_eq(ent[2 * i % epb], blkid);
+			unit_eq(ent[2 * i % epb + 1], blkid);
+		}
+	}
+}
+
+/*
+ * All reads work again. Check the pointer table, and use a key for each of its
+ * entries. The keys that are in the ZAP already are given in the array.
+ */
+static void
+ptrtbl_check(dnode_t *dn, const uint64_t *keys, uint64_t nkeys, dmu_tx_t *tx)
+{
+	uint64_t count;
+
+	mock_dnode_set_read_func((mock_dnode_t *)dn, NULL, NULL);
+	unit_zero(mock_dnode_buf_holds((mock_dnode_t *)dn));
+
+	ptrtbl_check_table(dn);
+	unit_ok(zap_count_by_dnode(dn, &count));
+	unit_eq(count, nkeys);
+	for (uint64_t i = 0; i < nkeys; i++)
+		unit_ok(ptrtbl_lookup(dn, keys[i]));
+
+	for (uint64_t i = 0; i < (1 << PTRTBL_SHIFT); i++) {
+		unit_err(ptrtbl_lookup(dn, PTRTBL_KEY(i) + 0xff0000), ENOENT);
+		unit_ok(ptrtbl_add(dn, PTRTBL_KEY(i) + 0xff0000, tx));
+	}
+	for (uint64_t i = 0; i < nkeys; i++)
+		unit_ok(ptrtbl_lookup(dn, keys[i]));
+	for (uint64_t i = 0; i < (1 << PTRTBL_SHIFT); i++) {
+		unit_ok(ptrtbl_lookup(dn, PTRTBL_KEY(i) + 0xff0000));
+		unit_ok(ptrtbl_remove(dn, PTRTBL_KEY(i) + 0xff0000, tx));
+	}
+	for (uint64_t i = 0; i < nkeys; i++)
+		unit_ok(ptrtbl_remove(dn, keys[i], tx));
+
+	unit_eq(ptrtbl_stats(dn).zs_num_leafs, 1);
+	unit_zero(mock_dnode_buf_holds((mock_dnode_t *)dn));
+}
+
+/*
+ * Fill the only leaf and add another entry, so that it has to be split, while a
+ * block of the pointer table can only be read the given number of times. If
+ * that fails, the entry isn't added, and no leaf may be left locked.
+ */
+static int
+ptrtbl_split_one(uint64_t blk, ptrtbl_read_error_t *pre, dmu_tx_t *tx)
+{
+	dnode_t *dn = ptrtbl_create(false, tx);
+	uint64_t keys[PTRTBL_LEAF_ENTRIES + 1], n;
+
+	unit_ok(ptrtbl_remove(dn, PTRTBL_KEY(128), tx));
+	for (n = 0; n < PTRTBL_LEAF_ENTRIES; n++) {
+		keys[n] = PTRTBL_KEY(n);
+		unit_ok(ptrtbl_add(dn, keys[n], tx));
+	}
+	unit_eq(ptrtbl_stats(dn).zs_num_leafs, 1);
+	mock_dnode_sync((mock_dnode_t *)dn);
+
+	pre->pre_blkid = ptrtbl_stats(dn).zs_ptrtbl_zt_blk + blk;
+	mock_dnode_set_read_func((mock_dnode_t *)dn, ptrtbl_read, pre);
+
+	keys[n] = PTRTBL_KEY(n);
+	int err = ptrtbl_add(dn, keys[n], tx);
+	mock_dnode_set_read_func((mock_dnode_t *)dn, NULL, NULL);
+
+	/* A leaf that is still held is also still locked. */
+	unit_zero(mock_dnode_buf_holds((mock_dnode_t *)dn));
+
+	if (err == 0) {
+		unit_gt(ptrtbl_stats(dn).zs_num_leafs, 1);
+		n++;
+	}
+	ptrtbl_check(dn, keys, n, tx);
+	mock_zap_destroy(dn);
+	return (err);
+}
+
+/*
+ * Split a leaf while a block of the pointer table can't be read. Its pointers
+ * are in all blocks, so that must fail.
+ */
+static MunitResult
+test_ptrtbl_split_unreadable(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+
+	for (uint64_t blk = 0; blk < PTRTBL_BLKS; blk++) {
+		ptrtbl_read_error_t pre = { 0 };
+		unit_err(ptrtbl_split_one(blk, &pre, tx), EIO);
+	}
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	return (MUNIT_OK);
+}
+
+/* ========== */
+
 /* Test suite definition and boilerplate. */
 
 #define	UNIT_PARAM_ZAP_TYPES(p)	\
@@ -1957,6 +2207,8 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("fatzap_stats",		test_fatzap_stats),
 
 	UNIT_TEST("uint64_keys",		test_zap_uint64_keys),
+
+	UNIT_TEST("ptrtbl_split_unreadable",	test_ptrtbl_split_unreadable),
 
 	UNIT_TEST("tinyzap_reencode",		test_tinyzap_reencode),
 	UNIT_TEST("tinyzap_chunk_upgrade",	test_tinyzap_chunk_upgrade),
