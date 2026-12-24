@@ -231,8 +231,8 @@ zap_table_grow(zap_t *zap, zap_table_phys_t *tbl,
 		tbl->zt_nextblk = 0;
 		tbl->zt_blks_copied = 0;
 
-		dprintf("finished; numblocks now %llu (%uk entries)\n",
-		    (u_longlong_t)tbl->zt_numblks, 1<<(tbl->zt_shift-10));
+		dprintf("finished; numblocks now %llu (%llu entries)\n",
+		    (u_longlong_t)tbl->zt_numblks, 1ULL << tbl->zt_shift);
 	}
 
 	return (0);
