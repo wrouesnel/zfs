@@ -601,36 +601,56 @@ zap_set_idx_to_blk(zap_t *zap, uint64_t idx, uint64_t blk, dmu_tx_t *tx)
 	}
 }
 
+/*
+ * Read and dirty the blocks that hold a range of ptrtbl entries. A dirty block
+ * stays cached until its txg has synced, so if this succeeds, setting the
+ * entries in the same tx can't fail.
+ */
+static int
+zap_dirty_idx_range(zap_t *zap, uint64_t idx, uint64_t nptrs, dmu_tx_t *tx)
+{
+	zap_table_phys_t *tbl = &zap_f_phys(zap)->zap_ptrtbl;
+	int bs = FZAP_BLOCK_SHIFT(zap);
+
+	ASSERT(RW_WRITE_HELD(&zap->zap_rwlock));
+
+	if (tbl->zt_blk == 0)
+		return (0);	/* in the header, which is dirty already */
+
+	/* While the table grows, entries are also set in the next one. */
+	for (int next = 0; next <= (tbl->zt_nextblk != 0); next++) {
+		uint64_t start = next ? tbl->zt_nextblk : tbl->zt_blk;
+		uint64_t first = (idx << next) >> (bs - 3);
+		uint64_t last = (((idx + nptrs) << next) - 1) >> (bs - 3);
+
+		for (uint64_t b = start + first; b <= start + last; b++) {
+			dmu_buf_t *db;
+			int err = dmu_buf_hold_by_dnode(zap->zap_dnode, b << bs,
+			    FTAG, &db, DMU_READ_NO_PREFETCH);
+			if (err != 0)
+				return (err);
+			dmu_buf_will_dirty(db, tx);
+			dmu_buf_rele(db, FTAG);
+		}
+	}
+	return (0);
+}
+
+/*
+ * Point a range of ptrtbl entries to a leaf. Either all or none are changed.
+ */
 static int
 zap_set_idx_range_to_blk(zap_t *zap, uint64_t idx, uint64_t nptrs, uint64_t blk,
     dmu_tx_t *tx)
 {
-	int bs = FZAP_BLOCK_SHIFT(zap);
-	int epb = bs >> 3; /* entries per block */
-	int err = 0;
+	int err = zap_dirty_idx_range(zap, idx, nptrs, tx);
+	if (err != 0)
+		return (err);
 
-	ASSERT(tx != NULL);
-	ASSERT(RW_WRITE_HELD(&zap->zap_rwlock));
+	for (uint64_t i = 0; i < nptrs; i++)
+		VERIFY0(zap_set_idx_to_blk(zap, idx + i, blk, tx));
 
-	/*
-	 * Check for i/o errors
-	 */
-	for (int i = 0; i < nptrs; i += epb) {
-		uint64_t blk;
-		err = zap_idx_to_blk(zap, idx + i, &blk);
-		if (err != 0) {
-			return (err);
-		}
-	}
-
-	for (int i = 0; i < nptrs; i++) {
-		err = zap_set_idx_to_blk(zap, idx + i, blk, tx);
-		ASSERT0(err); /* we checked for i/o errors above */
-		if (err != 0)
-			break;
-	}
-
-	return (err);
+	return (0);
 }
 
 #define	ZAP_PREFIX_HASH(pref, pref_len)	((pref) << (64 - (pref_len)))
@@ -746,23 +766,25 @@ zap_expand_leaf(zap_name_t *zn, zap_leaf_t *l, dmu_tx_t *tx, zap_leaf_t **lp)
 	uint64_t sibling =
 	    (ZAP_HASH_IDX(hash, old_prefix_len + 1) | 1) << prefix_diff;
 
-	/* check for i/o errors before doing zap_leaf_split */
+	/* handle i/o errors before doing zap_leaf_split */
+	err = zap_dirty_idx_range(zap, sibling, 1ULL << prefix_diff, tx);
+	if (err != 0)
+		return (err);
+
+#ifdef ZFS_DEBUG
 	for (int i = 0; i < (1ULL << prefix_diff); i++) {
 		uint64_t blk;
-		err = zap_idx_to_blk(zap, sibling + i, &blk);
-		if (err != 0)
-			return (err);
+		ASSERT0(zap_idx_to_blk(zap, sibling + i, &blk));
 		ASSERT3U(blk, ==, l->l_blkid);
 	}
+#endif
 
 	zap_leaf_t *nl = zap_create_leaf(zap, tx);
 	zap_leaf_split(l, nl, zap->zap_normflags != 0);
 
 	/* set sibling pointers */
-	for (int i = 0; i < (1ULL << prefix_diff); i++) {
-		err = zap_set_idx_to_blk(zap, sibling + i, nl->l_blkid, tx);
-		ASSERT0(err); /* we checked for i/o errors above */
-	}
+	VERIFY0(zap_set_idx_range_to_blk(zap, sibling, 1ULL << prefix_diff,
+	    nl->l_blkid, tx));
 
 	ASSERT3U(zap_leaf_phys(l)->l_hdr.lh_prefix_len, >, 0);
 
