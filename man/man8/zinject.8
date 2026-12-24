@@ -260,6 +260,16 @@ A thread paused at
 where a receive or a property change marks a dataset as having received
 properties, or clears that mark, holds nothing, not even the pool, so the
 pool can be exported while it is paused.
+A ZIL commit paused at
+.Sy zil:commit_list
+has taken its list of log records but has not yet fetched the data of any
+write record in it.
+Each commit on the pool stops there.
+It holds the issuer lock of its dataset's ZIL, so other commits on that
+dataset wait, including namespace operations with
+.Sy sync Ns = Ns Sy always
+and an unmount or export.
+Txgs keep syncing.
 .It Fl A Sy pause Fl D Ar msecs
 Pause as above, but let each thread go on after at most
 .Ar msecs

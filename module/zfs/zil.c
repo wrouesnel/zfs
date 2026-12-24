@@ -38,6 +38,7 @@
 #include <sys/abd.h>
 #include <sys/brt.h>
 #include <sys/wmsum.h>
+#include <sys/zinject.h>
 
 /*
  * The ZFS Intent Log (ZIL) saves "transaction records" (itxs) of system
@@ -3543,6 +3544,15 @@ zil_commit_writer(zilog_t *zilog, zil_commit_waiter_t *zcw)
 	ZIL_STAT_BUMP(zilog, zil_commit_writer_count);
 
 	wtxg = zil_get_commit_list(zilog);
+	/*
+	 * Injection point for tests: the commit list is taken, but no write
+	 * record's data has been fetched yet (zl_get_data()).  Each commit on
+	 * the pool stops here.  zl_issuer_lock is held, so other commits on
+	 * this ZIL wait, including namespace operations with sync=always and
+	 * an unmount or export (zil_close()); txgs keep syncing.
+	 */
+	(void) ZINJECT_POINT(zilog->zl_spa, "zil:commit_list", "objset %llu",
+	    (u_longlong_t)dmu_objset_id(zilog->zl_os));
 	zil_prune_commit_list(zilog);
 	zil_process_commit_list(zilog, zcw, &ilwbs);
 
