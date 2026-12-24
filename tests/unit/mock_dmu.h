@@ -43,6 +43,21 @@ const void *mock_dnode_block_data(mock_dnode_t *mdn, uint64_t blkid);
 /* Returns the current dnode ref (hold) count. */
 uint64_t mock_dnode_refcount(mock_dnode_t *mdn);
 
+/* Returns the number of holds on this dnode's buffers. */
+uint64_t mock_dnode_buf_holds(mock_dnode_t *mdn);
+
+/*
+ * Make reads fail. The function is called when a buffer is held that nobody
+ * else holds and that isn't dirty, as such a buffer may have to be read from
+ * disk again. If it returns an error, the hold fails with it.
+ */
+typedef int (mock_read_func_t)(uint64_t blkid, void *arg);
+void mock_dnode_set_read_func(mock_dnode_t *mdn, mock_read_func_t *func,
+    void *arg);
+
+/* Mark all buffers clean, as if all transactions so far had been synced. */
+void mock_dnode_sync(mock_dnode_t *mdn);
+
 /* Create/destroy a mock transaction handle. */
 mock_dmu_tx_t *mock_tx_create(void);
 void mock_tx_destroy(mock_dmu_tx_t *tx);

@@ -42,6 +42,8 @@ struct mock_dbuf {
 	dmu_buf_user_t		*mdb_user;
 	mock_dnode_t		*mdb_owner;
 	void			*mdb_data;
+	uint64_t		mdb_holds;
+	boolean_t		mdb_dirty;
 };
 typedef struct mock_dbuf mock_dbuf_t;
 
@@ -55,6 +57,8 @@ struct mock_dnode {
 	size_t			mdn_blksize;
 	size_t			mdn_nblocks;
 	mock_dbuf_t		**mdn_blocks;
+	mock_read_func_t	*mdn_read_func;
+	void			*mdn_read_arg;
 };
 
 /*
@@ -167,6 +171,34 @@ mock_dnode_refcount(mock_dnode_t *mdn)
 	return (mdn->mdn_refcount);
 }
 
+uint64_t
+mock_dnode_buf_holds(mock_dnode_t *mdn)
+{
+	uint64_t holds = 0;
+
+	for (size_t i = 0; i < mdn->mdn_nblocks; i++) {
+		if (mdn->mdn_blocks[i] != NULL)
+			holds += mdn->mdn_blocks[i]->mdb_holds;
+	}
+	return (holds);
+}
+
+void
+mock_dnode_set_read_func(mock_dnode_t *mdn, mock_read_func_t *func, void *arg)
+{
+	mdn->mdn_read_func = func;
+	mdn->mdn_read_arg = arg;
+}
+
+void
+mock_dnode_sync(mock_dnode_t *mdn)
+{
+	for (size_t i = 0; i < mdn->mdn_nblocks; i++) {
+		if (mdn->mdn_blocks[i] != NULL)
+			mdn->mdn_blocks[i]->mdb_dirty = B_FALSE;
+	}
+}
+
 /* Mock transaction */
 
 mock_dmu_tx_t *
@@ -193,6 +225,15 @@ dmu_buf_hold_by_dnode(dnode_t *dn, uint64_t offset, const void *tag,
 	uint64_t blkid = offset / mdn->mdn_blksize;
 	mock_dbuf_t *mdb = mock_dnode_block_get(mdn, blkid);
 
+	/* A buffer that is held or dirty stays cached, so it can't fail. */
+	if (mdn->mdn_read_func != NULL && mdb->mdb_holds == 0 &&
+	    !mdb->mdb_dirty) {
+		int err = mdn->mdn_read_func(blkid, mdn->mdn_read_arg);
+		if (err != 0)
+			return (err);
+	}
+
+	mdb->mdb_holds++;
 	*dbp = &mdb->mdb_db;
 	return (0);
 }
@@ -200,7 +241,11 @@ dmu_buf_hold_by_dnode(dnode_t *dn, uint64_t offset, const void *tag,
 void
 dmu_buf_rele(dmu_buf_t *db, const void *tag)
 {
-	(void) db; (void) tag;
+	(void) tag;
+
+	mock_dbuf_t *mdb = (mock_dbuf_t *)db;
+	unit_gt(mdb->mdb_holds, 0);
+	mdb->mdb_holds--;
 }
 
 void *
@@ -223,7 +268,11 @@ dmu_buf_set_user(dmu_buf_t *db, dmu_buf_user_t *new_user)
 void
 dmu_buf_will_dirty(dmu_buf_t *db, dmu_tx_t *tx)
 {
-	(void) db; (void) tx;
+	(void) tx;
+
+	mock_dbuf_t *mdb = (mock_dbuf_t *)db;
+	unit_gt(mdb->mdb_holds, 0);
+	mdb->mdb_dirty = B_TRUE;
 }
 
 objset_t *
@@ -298,11 +347,29 @@ dmu_objset_spa(objset_t *os)
 	return (NULL);
 }
 
+/*
+ * A freed block reads as zeros, also through a buffer that is still held. It
+ * is a hole, so reading it can't fail.
+ */
 int
 dmu_free_range(objset_t *os, uint64_t object, uint64_t offset,
     uint64_t size, dmu_tx_t *tx)
 {
-	(void) os; (void) object; (void) offset; (void) size; (void) tx;
+	(void) object; (void) tx;
+
+	/* os is a mock_dnode_t (see dmu_buf_get_objset() above). */
+	mock_dnode_t *mdn = (mock_dnode_t *)os;
+	uint64_t first = offset / mdn->mdn_blksize;
+	uint64_t nblks = size / mdn->mdn_blksize;
+
+	for (uint64_t i = first;
+	    i < mdn->mdn_nblocks && i - first < nblks; i++) {
+		mock_dbuf_t *mdb = mdn->mdn_blocks[i];
+		if (mdb == NULL)
+			continue;
+		memset(mdb->mdb_data, 0, mdb->mdb_db.db_size);
+		mdb->mdb_dirty = B_TRUE;
+	}
 	return (0);
 }
 

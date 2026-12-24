@@ -1857,6 +1857,68 @@ test_zap_uint64_keys(const MunitParameter params[], void *data)
 
 /* ========== */
 
+/* Fail all reads, and count them. */
+static int
+mock_read_error(uint64_t blkid, void *arg)
+{
+	(void) blkid;
+	(*(uint64_t *)arg)++;
+	return (EIO);
+}
+
+/*
+ * Reads of the mock dnode can be made to fail, but not for buffers that are
+ * dirty or held, and a failed operation leaves no holds behind.
+ */
+static MunitResult
+test_mock_read_error(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+
+	dnode_t *dn = mock_zap_create_fatzap();
+	mock_dnode_t *mdn = (mock_dnode_t *)dn;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	uint64_t val = 1, out = 0, nreads = 0;
+
+	unit_ok(zap_add_by_dnode(dn, "a", sizeof (uint64_t), 1, &val, tx));
+	mock_dnode_set_read_func(mdn, mock_read_error, &nreads);
+
+	/* All buffers in use are dirty, so nothing is read. */
+	unit_ok(zap_lookup_by_dnode(dn, "a", sizeof (uint64_t), 1, &out));
+	unit_eq(out, 1);
+	unit_zero(nreads);
+
+	/* Once they are clean, the first read fails. */
+	mock_dnode_sync(mdn);
+	unit_err(zap_lookup_by_dnode(dn, "a", sizeof (uint64_t), 1, &out), EIO);
+	unit_eq(nreads, 1);
+	unit_zero(mock_dnode_buf_holds(mdn));
+
+	/* A buffer that is held isn't read again. */
+	dmu_buf_t *db;
+	mock_dnode_set_read_func(mdn, NULL, NULL);
+	unit_ok(dmu_buf_hold_by_dnode(dn, 0, FTAG, &db, 0));
+	mock_dnode_set_read_func(mdn, mock_read_error, &nreads);
+	uint64_t count;
+	unit_ok(zap_count_by_dnode(dn, &count));
+	unit_eq(count, 1);
+	unit_eq(nreads, 1);
+	unit_eq(mock_dnode_buf_holds(mdn), 1);
+	dmu_buf_rele(db, FTAG);
+
+	/* It all works again when reads do. */
+	mock_dnode_set_read_func(mdn, NULL, NULL);
+	unit_ok(zap_lookup_by_dnode(dn, "a", sizeof (uint64_t), 1, &out));
+	unit_zero(mock_dnode_buf_holds(mdn));
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	mock_zap_destroy(dn);
+
+	return (MUNIT_OK);
+}
+
+/* ========== */
+
 /* Test suite definition and boilerplate. */
 
 #define	UNIT_PARAM_ZAP_TYPES(p)	\
@@ -1874,6 +1936,7 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("mock_microzap_sanity",	test_mock_microzap_sanity),
 	UNIT_TEST("mock_tinyzap_sanity",	test_mock_tinyzap_sanity),
 	UNIT_TEST("mock_fatzap_sanity",		test_mock_fatzap_sanity),
+	UNIT_TEST("mock_read_error",		test_mock_read_error),
 
 	UNIT_TEST_ZAP_TYPES("zap_basic",	test_zap_basic),
 
