@@ -464,6 +464,7 @@ ZTS_DATA_FILES = \
 	functional/user_namespace/user_namespace_common.kshlib \
 	functional/userquota/13709_reproducer.bz2 \
 	functional/userquota/userquota.cfg \
+	functional/userquota/userspace_negative.dat.bz2 \
 	functional/userquota/userquota_common.kshlib \
 	functional/vdev_zaps/vdev_zaps.kshlib \
 	functional/xattr/xattr.cfg \
@@ -2725,7 +2726,9 @@ ZTS_SCRIPT_FILES = \
 	functional/userquota/userspace_send_encrypted_changes.ksh \
 	functional/userquota/userspace_encrypted_13709.ksh \
 	functional/userquota/userspace_encrypted_unmounted.ksh \
+	functional/userquota/userspace_lost_delta.ksh \
 	functional/userquota/userspace_many_errors.ksh \
+	functional/userquota/userspace_negative.ksh \
 	functional/userquota/userspace_read_error.ksh \
 	functional/vdev_zaps/cleanup.ksh \
 	functional/vdev_zaps/setup.ksh \
