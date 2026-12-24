@@ -2185,6 +2185,7 @@ ZTS_SCRIPT_FILES = \
 	functional/projectquota/projectid_003_pos.ksh \
 	functional/projectquota/projectid_004_pos.ksh \
 	functional/projectquota/projectid_005_pos.ksh \
+	functional/projectquota/projectid_006_pos.ksh \
 	functional/projectquota/projectid_009_pos.ksh \
 	functional/projectquota/projectquota_001_pos.ksh \
 	functional/projectquota/projectquota_002_pos.ksh \

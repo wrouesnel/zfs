@@ -3113,6 +3113,18 @@ top:
 	}
 
 	/*
+	 * An exchange moves the target into the source directory as well.
+	 * Older versions didn't check that direction, so an exchange from the
+	 * log is replayed as it was done.
+	 */
+	if ((rflags & RENAME_EXCHANGE) && tzp != NULL && !zfsvfs->z_replay &&
+	    sdzp != tdzp && sdzp->z_pflags & ZFS_PROJINHERIT &&
+	    sdzp->z_projid != tzp->z_projid) {
+		error = SET_ERROR(EXDEV);
+		goto out;
+	}
+
+	/*
 	 * Must have write access at the source to remove the old entry
 	 * and write access at the target to create the new entry.
 	 * Note that if target and source are the same, this can be
