@@ -2167,6 +2167,95 @@ test_ptrtbl_split_unreadable(const MunitParameter params[], void *data)
 	return (MUNIT_OK);
 }
 
+/*
+ * Split a leaf while a block of the pointer table can only be read a few times.
+ * The pointer table must not be left half changed.
+ */
+static MunitResult
+test_ptrtbl_split_read_error(const MunitParameter params[], void *data)
+{
+	(void) params, (void) data;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	uint64_t failed = 0, split = 0;
+
+	for (uint64_t blk = 0; blk < PTRTBL_BLKS; blk++) {
+		ptrtbl_read_error_t pre = { .pre_failed = 1 };
+
+		for (uint64_t good = 0; pre.pre_failed != 0; good++) {
+			pre.pre_good = good;
+			pre.pre_failed = 0;
+			int err = ptrtbl_split_one(blk, &pre, tx);
+			if (err != 0) {
+				unit_eq(err, EIO);
+				failed++;
+			} else {
+				split++;
+			}
+		}
+	}
+	unit_gt(failed, 0);
+	unit_gt(split, 0);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	return (MUNIT_OK);
+}
+
+/*
+ * Remove the last entry, so that the two leaves are collapsed into one, while a
+ * block of the pointer table can't be read, or can only be read a few times.
+ * The removal must succeed, and the pointer table must not be left half
+ * changed.
+ */
+static MunitResult
+test_ptrtbl_shrink_read_error(const MunitParameter params[], void *data)
+{
+	(void) data;
+	bool growing =
+	    strcmp(munit_parameters_get(params, "table"), "growing") == 0;
+	uint64_t nblks = growing ? 3 * PTRTBL_BLKS : PTRTBL_BLKS;
+	dmu_tx_t *tx = (dmu_tx_t *)mock_tx_create();
+	uint64_t shrunk = 0, unshrunk = 0;
+
+	for (uint64_t blk = 0; blk < nblks; blk++) {
+		ptrtbl_read_error_t pre = { .pre_failed = 1 };
+
+		for (uint64_t good = 0; pre.pre_failed != 0; good++) {
+			dnode_t *dn = ptrtbl_create(growing, tx);
+			zap_stats_t zs = ptrtbl_stats(dn);
+			pre.pre_blkid = blk < PTRTBL_BLKS ?
+			    zs.zs_ptrtbl_zt_blk + blk :
+			    zs.zs_ptrtbl_nextblk + blk - PTRTBL_BLKS;
+			pre.pre_good = good;
+			pre.pre_failed = 0;
+			mock_dnode_set_read_func((mock_dnode_t *)dn,
+			    ptrtbl_read, &pre);
+
+			int err = ptrtbl_remove(dn, PTRTBL_KEY(128), tx);
+			mock_dnode_set_read_func((mock_dnode_t *)dn, NULL,
+			    NULL);
+			if (err != 0) {
+				/* The leaf wasn't found: nothing happened. */
+				unit_eq(err, EIO);
+				unit_eq(good, 0);
+				uint64_t key = PTRTBL_KEY(128);
+				ptrtbl_check(dn, &key, 1, tx);
+			} else {
+				if (ptrtbl_stats(dn).zs_num_leafs == 1)
+					shrunk++;
+				else
+					unshrunk++;
+				ptrtbl_check(dn, NULL, 0, tx);
+			}
+			mock_zap_destroy(dn);
+		}
+	}
+	unit_gt(shrunk, 0);
+	unit_gt(unshrunk, 0);
+
+	mock_tx_destroy((mock_dmu_tx_t *)tx);
+	return (MUNIT_OK);
+}
+
 /* ========== */
 
 /* Test suite definition and boilerplate. */
@@ -2176,6 +2265,11 @@ test_ptrtbl_split_unreadable(const MunitParameter params[], void *data)
 
 static const MunitParameterEnum zap_type_params[] = {
 	UNIT_PARAM_ZAP_TYPES("type"),
+	{ 0 },
+};
+
+static const MunitParameterEnum ptrtbl_table_params[] = {
+	UNIT_PARAM("table", "grown", "growing"),
 	{ 0 },
 };
 
@@ -2209,6 +2303,9 @@ static const MunitTest zap_tests[] = {
 	UNIT_TEST("uint64_keys",		test_zap_uint64_keys),
 
 	UNIT_TEST("ptrtbl_split_unreadable",	test_ptrtbl_split_unreadable),
+	UNIT_TEST("ptrtbl_split_read_error",	test_ptrtbl_split_read_error),
+	UNIT_TEST("ptrtbl_shrink_read_error",	test_ptrtbl_shrink_read_error,
+	    ptrtbl_table_params),
 
 	UNIT_TEST("tinyzap_reencode",		test_tinyzap_reencode),
 	UNIT_TEST("tinyzap_chunk_upgrade",	test_tinyzap_chunk_upgrade),
