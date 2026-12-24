@@ -30,6 +30,8 @@
 #include <sys/string.h>
 #include <sys/misc.h>
 #include <linux/kthread_compat.h>
+#include <linux/freezer.h>
+#include <sys/callb.h>
 
 /*
  * Thread interfaces
@@ -212,3 +214,68 @@ current_is_reclaim_thread(void)
 	return (current_is_kswapd());
 }
 EXPORT_SYMBOL(current_is_reclaim_thread);
+
+/*
+ * System freezer state for suspend and hibernation.
+ *
+ * freezing() tells a freezable task that the freezer wants it.  For a
+ * kernel thread that holds exactly from freeze_kernel_threads() until the
+ * thaw (pm_nosig_freezing); a cgroup v1 freezer can't freeze a kernel
+ * thread.  The ZFS threads are not freezable, so freezing() on them is
+ * always false.  This idle freezable thread is the task we ask instead.
+ * It freezes as soon as the freezer wakes it, so it never holds up a
+ * suspend.  It runs until kthread_stop() at module unload, so the pointer
+ * stays valid while it is set.  Without CONFIG_FREEZER, freezing() is
+ * always false.
+ */
+static struct task_struct *spl_cpr_task;
+
+static int
+spl_cpr_thread(void *arg)
+{
+	(void) arg;
+	(void) set_freezable();
+
+	while (!kthread_should_stop()) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (!kthread_should_stop())
+			schedule();
+		__set_current_state(TASK_RUNNING);
+		(void) try_to_freeze();
+	}
+
+	return (0);
+}
+
+boolean_t
+spl_cpr_freezing(void)
+{
+	struct task_struct *tsk = READ_ONCE(spl_cpr_task);
+
+	return (tsk != NULL && freezing(tsk));
+}
+EXPORT_SYMBOL(spl_cpr_freezing);
+
+int
+spl_cpr_init(void)
+{
+	struct task_struct *tsk;
+
+	tsk = kthread_run(spl_cpr_thread, NULL, "spl_cpr");
+	if (IS_ERR(tsk))
+		return (-PTR_ERR(tsk));
+	WRITE_ONCE(spl_cpr_task, tsk);
+
+	return (0);
+}
+
+void
+spl_cpr_fini(void)
+{
+	struct task_struct *tsk = spl_cpr_task;
+
+	if (tsk == NULL)
+		return;
+	WRITE_ONCE(spl_cpr_task, NULL);
+	(void) kthread_stop(tsk);
+}

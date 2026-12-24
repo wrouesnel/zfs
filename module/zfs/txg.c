@@ -723,6 +723,7 @@ txg_wait_synced_flags(dsl_pool_t *dp, uint64_t txg, txg_wait_flag_t flags)
 	 * Keep pushing util the pool gets to the wanted txg. If something
 	 * else interesting happens, we'll set an error and break out.
 	 */
+	tx->tx_sync_waiters++;
 	while (tx->tx_synced_txg < txg) {
 		if ((flags & TXG_WAIT_SUSPEND) && spa_suspended(dp->dp_spa)) {
 			/*
@@ -755,6 +756,7 @@ txg_wait_synced_flags(dsl_pool_t *dp, uint64_t txg, txg_wait_flag_t flags)
 			cv_wait_io(&tx->tx_sync_done_cv, &tx->tx_sync_lock);
 		}
 	}
+	tx->tx_sync_waiters--;
 
 	mutex_exit(&tx->tx_sync_lock);
 	return (error);
@@ -795,6 +797,7 @@ txg_wait_open(dsl_pool_t *dp, uint64_t txg, boolean_t should_quiesce)
 	dprintf("txg=%llu quiesce_txg=%llu sync_txg=%llu\n",
 	    (u_longlong_t)txg, (u_longlong_t)tx->tx_quiesce_txg_waiting,
 	    (u_longlong_t)tx->tx_sync_txg_waiting);
+	tx->tx_open_waiters++;
 	while (tx->tx_open_txg < txg) {
 		cv_broadcast(&tx->tx_quiesce_more_cv);
 		/*
@@ -810,6 +813,7 @@ txg_wait_open(dsl_pool_t *dp, uint64_t txg, boolean_t should_quiesce)
 			    &tx->tx_sync_lock);
 		}
 	}
+	tx->tx_open_waiters--;
 	mutex_exit(&tx->tx_sync_lock);
 }
 
@@ -839,6 +843,24 @@ txg_stalled(dsl_pool_t *dp)
 {
 	tx_state_t *tx = &dp->dp_tx;
 	return (tx->tx_quiesce_txg_waiting > tx->tx_open_txg);
+}
+
+/*
+ * Is any thread blocked until a txg syncs or opens, or waiting or being
+ * delayed until dirty data drains (dmu_tx_wait(), dmu_tx_delay())?
+ */
+boolean_t
+txg_has_waiters(dsl_pool_t *dp)
+{
+	tx_state_t *tx = &dp->dp_tx;
+	boolean_t waiters;
+
+	mutex_enter(&tx->tx_sync_lock);
+	waiters = (tx->tx_sync_waiters != 0 || tx->tx_open_waiters != 0);
+	mutex_exit(&tx->tx_sync_lock);
+
+	return (waiters || dp->dp_dirty_waiters != 0 ||
+	    dp->dp_dirty_delayed != 0);
 }
 
 boolean_t

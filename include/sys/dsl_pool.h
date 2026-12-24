@@ -113,6 +113,7 @@ typedef struct dsl_pool {
 	kmutex_t dp_lock;
 	kcondvar_t dp_spaceavail_cv;
 	uint64_t dp_dirty_waiters;	/* also read unlocked */
+	uint64_t dp_dirty_delayed;	/* in dmu_tx_delay(); read unlocked */
 	uint64_t dp_long_free_dirty_pertxg[TXG_SIZE];
 
 	aggsum_t dp_wrlog_pertxg[TXG_SIZE];

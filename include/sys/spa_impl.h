@@ -463,6 +463,7 @@ struct spa {
 	taskqid_t	spa_deadman_tqid;	/* Task id */
 	uint64_t	spa_deadman_calls;	/* number of deadman calls */
 	hrtime_t	spa_sync_starttime;	/* starting time of spa_sync */
+	boolean_t	spa_cpr_gave_way;	/* see spa_cpr_hold() */
 	uint64_t	spa_deadman_synctime;	/* deadman sync expiration */
 	uint64_t	spa_deadman_ziotime;	/* deadman zio expiration */
 	uint64_t	spa_all_vdev_zaps;	/* ZAP of per-vd ZAP obj #s */
@@ -534,6 +535,7 @@ extern void spa_set_deadman_ziotime(hrtime_t ns);
 extern const char *spa_history_zone(void);
 extern const char *zfs_active_allocator;
 extern int param_set_active_allocator_common(const char *val);
+extern void spa_cpr_hold(spa_t *spa, uint64_t txg, const char *what);
 
 #ifdef	__cplusplus
 }
