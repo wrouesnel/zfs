@@ -2725,6 +2725,8 @@ ZTS_SCRIPT_FILES = \
 	functional/userquota/userspace_send_encrypted_changes.ksh \
 	functional/userquota/userspace_encrypted_13709.ksh \
 	functional/userquota/userspace_encrypted_unmounted.ksh \
+	functional/userquota/userspace_many_errors.ksh \
+	functional/userquota/userspace_read_error.ksh \
 	functional/vdev_zaps/cleanup.ksh \
 	functional/vdev_zaps/setup.ksh \
 	functional/vdev_zaps/vdev_zaps_001_pos.ksh \
