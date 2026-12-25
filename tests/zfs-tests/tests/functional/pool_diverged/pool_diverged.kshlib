@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Will Rouesnel. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+#
+# The sides of a pool are files.  A side is unplugged by moving it out of
+# DV_IN: the import would find it through its recorded path otherwise.
+#
+DV_DIR=$TEST_BASE_DIR/pool_diverged
+DV_IN=$DV_DIR/in
+DV_AWAY=$DV_DIR/away
+DV_KEEP=$DV_DIR/keep
+DV_POOL=$TESTPOOL1
+
+function dv_cleanup
+{
+	poolexists $DV_POOL && destroy_pool $DV_POOL
+	poolexists ${DV_POOL}_other && destroy_pool ${DV_POOL}_other
+	log_must rm -rf $DV_DIR
+}
+
+# Create DV_POOL from files; every argument that starts with "f:" is a file.
+# Options (-o) come first.
+function dv_create # args...
+{
+	typeset arg
+	typeset -a args opts
+
+	log_must mkdir -p $DV_IN $DV_AWAY $DV_KEEP
+	while [[ $1 == -o ]]; do
+		opts+=("$1" "$2")
+		shift 2
+	done
+	for arg in "$@"; do
+		if [[ $arg == f:* ]]; then
+			log_must truncate -s ${DV_SIZE:-$MINVDEVSIZE} \
+			    $DV_IN/${arg#f:}
+			arg=$DV_IN/${arg#f:}
+		fi
+		args+=("$arg")
+	done
+	log_must zpool create -f -O compression=off \
+	    -o cachefile=${DV_CACHE:-none} \
+	    -o failmode=continue "${opts[@]}" $DV_POOL "${args[@]}"
+}
+
+function dv_unplug # sides...
+{
+	typeset s
+	for s in "$@"; do log_must mv $DV_IN/$s $DV_AWAY/; done
+}
+
+function dv_plug # sides...
+{
+	typeset s
+	for s in "$@"; do log_must mv $DV_AWAY/$s $DV_IN/; done
+}
+
+function dv_write # name mib
+{
+	log_must dd if=/dev/urandom of=/$DV_POOL/$1 bs=1M count=$2
+	sync_pool $DV_POOL
+	xxh128digest /$DV_POOL/$1 >$DV_KEEP/$1.sum
+}
+
+function dv_syncs # count
+{
+	typeset -i i
+	for ((i = 0; i < $1; i++)); do sync_pool $DV_POOL true; done
+}
+
+# Succeeds if the file is there and holds what was written to it.
+function dv_file_ok # name [mountpoint]
+{
+	typeset f=${2:-/$DV_POOL}/$1
+	[[ -f $f && $(xxh128digest $f) == $(<$DV_KEEP/$1.sum) ]]
+}
+
+# Give the pool a life of its own without some of its sides.
+function dv_live_without # "sides" file mib [syncs]
+{
+	dv_unplug $1
+	log_must zpool import -d $DV_IN $DV_POOL
+	[[ $2 != "-" ]] && dv_write $2 $3
+	dv_syncs ${4:-0}
+	log_must zpool export $DV_POOL
+	dv_plug $1
+}
+
+# A scrub that starts while a device still needs a resilver only covers the txgs
+# which that device has missed.  Repeat it until one covers everything.
+function dv_scrub
+{
+	typeset -i i
+	for ((i = 0; i < 10; i++)); do
+		log_must zpool wait -t resilver $DV_POOL
+		log_must zpool events -c
+		log_must zpool scrub -w $DV_POOL
+		zpool events | grep -q "sysevent.fs.zfs.scrub_start" && return
+	done
+	log_fail "ERROR: no full scrub after $i tries"
+}
+
+function dv_image # side
+{
+	xxh128digest $DV_IN/$1
+}
+
+# What 'zpool status' says about a side.
+function dv_state # side
+{
+	zpool status -P $DV_POOL | awk -v d=$DV_IN/$1 '$1 == d {
+	    $1 = ""; print; exit }'
+}
+
+function dv_is_left_out # side
+{
+	[[ $(dv_state $1) == *UNAVAIL*"holds different data"* ]]
+}
+
+# The side is left out, and has been since its image was $2.
+function dv_verify_left_out # side image
+{
+	typeset image
+
+	sync_pool $DV_POOL true
+	image=$(dv_image $1)
+	[[ $image == $2 ]] || log_fail "ERROR: $1 was written to"
+	dv_is_left_out $1 ||
+	    log_fail "ERROR: $1 isn't left out: $(dv_state $1)"
+}
+
+# The sides are a working pool of their own and hold the file.
+function dv_verify_alone # "other sides" file
+{
+	dv_unplug $1
+	log_must zpool import -d $DV_IN $DV_POOL
+	log_must dv_file_ok common
+	log_must dv_file_ok $2
+	log_must zpool export $DV_POOL
+	dv_plug $1
+}

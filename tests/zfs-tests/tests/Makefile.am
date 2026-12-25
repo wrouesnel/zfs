@@ -401,6 +401,7 @@ ZTS_DATA_FILES = \
 	functional/no_space/enospc.cfg \
 	functional/online_offline/online_offline.cfg \
 	functional/pool_checkpoint/pool_checkpoint.kshlib \
+	functional/pool_diverged/pool_diverged.kshlib \
 	functional/projectquota/projectquota.cfg \
 	functional/projectquota/projectquota_common.kshlib \
 	functional/quota/quota.cfg \
@@ -2161,6 +2162,18 @@ ZTS_SCRIPT_FILES = \
 	functional/pool_checkpoint/checkpoint_zhack_feat.ksh \
 	functional/pool_checkpoint/cleanup.ksh \
 	functional/pool_checkpoint/setup.ksh \
+	functional/pool_diverged/cleanup.ksh \
+	functional/pool_diverged/diverged_checkpoint.ksh \
+	functional/pool_diverged/diverged_discard.ksh \
+	functional/pool_diverged/diverged_import.ksh \
+	functional/pool_diverged/diverged_import_cachefile.ksh \
+	functional/pool_diverged/diverged_layouts.ksh \
+	functional/pool_diverged/diverged_multihost.ksh \
+	functional/pool_diverged/diverged_not.ksh \
+	functional/pool_diverged/diverged_online.ksh \
+	functional/pool_diverged/diverged_readonly.ksh \
+	functional/pool_diverged/diverged_short.ksh \
+	functional/pool_diverged/setup.ksh \
 	functional/pool_names/pool_names_001_pos.ksh \
 	functional/pool_names/pool_names_002_neg.ksh \
 	functional/poolversion/cleanup.ksh \

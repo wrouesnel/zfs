@@ -969,6 +969,13 @@ tests = ['checkpoint_after_rewind', 'checkpoint_bclone',
 tags = ['functional', 'pool_checkpoint']
 timeout = 1800
 
+[tests/functional/pool_diverged]
+tests = ['diverged_checkpoint', 'diverged_discard', 'diverged_import',
+    'diverged_import_cachefile', 'diverged_layouts', 'diverged_not',
+    'diverged_online', 'diverged_readonly', 'diverged_short']
+tags = ['functional', 'pool_diverged']
+timeout = 1200
+
 [tests/functional/pool_names]
 tests = ['pool_names_001_pos', 'pool_names_002_neg']
 pre =
