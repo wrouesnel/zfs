@@ -81,6 +81,11 @@ install() {
 		inst_simple "${systemdsystemunitdir}/zfs-import.target"
 		systemctl -q --root "${initdir}" add-wants initrd.target zfs-import.target
 
+		# Waits for the root pool, needs sleep
+		inst_multiple sleep "@zfsexecdir@/zfs-import-pool"
+		inst_simple "${moddir}/zfs-import-root.service" "${systemdsystemunitdir}/zfs-import-root.service"
+		systemctl -q --root "${initdir}" add-wants zfs-import.target zfs-import-root.service
+
 		inst_simple "${moddir}/zfs-env-bootfs.service" "${systemdsystemunitdir}/zfs-env-bootfs.service"
 		systemctl -q --root "${initdir}" add-wants zfs-import.target zfs-env-bootfs.service
 
