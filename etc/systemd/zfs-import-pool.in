@@ -378,6 +378,18 @@ wait_scan() {
 	done
 }
 
+# The initramfs may have imported the root pool with the default cache file.
+# The next import would write that file, with only the root pool in it, and
+# then zfs-import-scan.service would be skipped on the next boot.
+keep_no_cache() {
+	[ ! -s "${CACHE}" ] || return
+	"${ZPOOL}" list -Ho name,cachefile |
+	    while IFS="${TAB}" read -r pool file; do
+		[ "${file}" != "-" ] ||
+		    "${ZPOOL}" set cachefile=none "${pool}"
+	done
+}
+
 import_root() {
 	# shellcheck disable=SC1091
 	. /lib/dracut-zfs-lib.sh
@@ -765,6 +777,7 @@ case "$1${2:+ POOL}" in
 	case "$1" in
 	--wait-cache) wait_cache ;;
 	--wait-scan)
+		keep_no_cache
 		wait_scan
 		;;
 	esac
