@@ -22,6 +22,15 @@
 #    internal error or an assertion failure.
 # 3. Check that log_must_retry retries a command while it fails with the
 #    retry keyword, and stops at a failure without it.
+# 4. Check that an internal error is still noticed when a command in the
+#    main shell ends while the one that reports it is in the background,
+#    and when log_fail is called in a subshell, a pipeline or the
+#    background.
+# 5. Check that a failure inside a function shows the function's stderr.
+# 6. Alternate between commands in functions that log_must runs, in a
+#    command substitution and in the loop of a pipeline.  Some versions
+#    of ksh crash there if logapi changes an array in a subshell.
+# 7. Check that no temporary files are left behind.
 
 . $STF_SUITE/include/libtest.shlib
 
@@ -95,5 +104,122 @@ expect_status 1 log_must_retry "busy" 5 fail_n_times 9 "resource busy"
 echo 0 > $COUNT
 expect_status 1 log_must_retry "busy" 5 fail_n_times 2 "no such file"
 [[ $(calls) == 1 ]] || log_fail "failed command ran $(calls) times, expected 1"
+
+function wait_for # <file>
+{
+	typeset -i i
+
+	for ((i = 0; i < 600; i++)); do
+		[[ -e $1 ]] && return 0
+		command sleep 0.1
+	done
+	return 1
+}
+
+# The command in the background starts second, reports an internal error, and
+# ends after the one in the main shell.
+function fg_command
+{
+	touch $WORKDIR/fg_started
+	wait_for $WORKDIR/bg_started
+}
+
+function bg_command
+{
+	echo "internal error: x" >&2
+	touch $WORKDIR/bg_started
+	wait_for $WORKDIR/fg_done
+}
+
+(wait_for $WORKDIR/fg_started; log_pos bg_command) >$WORKDIR/bg_out 2>&1 &
+typeset bg_pid=$!
+log_must fg_command
+touch $WORKDIR/fg_done
+wait $bg_pid
+log_note "Output of the background job: $(<$WORKDIR/bg_out)"
+grep -q "ERROR: bg_command internal error" $WORKDIR/bg_out || \
+    log_fail "the internal error of a command in the background was lost"
+
+# log_fail in a subshell, without this test's cleanup and callbacks.
+function subshell_fail
+{
+	log_onexit true
+	TESTFAIL_CALLBACKS=""
+	log_fail "$@"
+}
+
+function fail_in_subshell
+{
+	echo "internal error: x" >&2
+	typeset out=$(subshell_fail "x")
+	return 0
+}
+expect_status 1 log_pos fail_in_subshell
+
+function fail_in_pipeline
+{
+	echo "internal error: x" >&2
+	subshell_fail "x" | cat
+	return 0
+}
+expect_status 1 log_pos fail_in_pipeline
+
+function fail_in_background
+{
+	echo "internal error: x" >&2
+	subshell_fail "x" &
+	wait $!
+	return 0
+}
+expect_status 1 log_pos fail_in_background
+
+# A failure inside a function that log_must runs shows what the function
+# wrote to stderr before.
+function fail_nested
+{
+	echo "outer message" >&2
+	log_must false
+}
+typeset out=$(log_onexit true; TESTFAIL_CALLBACKS=""; log_must fail_nested 2>&1)
+[[ $out == *"outer message"* ]] || \
+    log_fail "the stderr of a function that called log_fail was lost: $out"
+
+function nested
+{
+	log_must true
+	log_must true
+}
+
+function subst
+{
+	typeset x=$(echo x)
+	log_must true
+	echo done
+}
+
+function in_subshells
+{
+	typeset -i i
+	typeset line got
+
+	for ((i = 0; i < 10; i++)); do
+		log_must nested
+		got=$(subst)
+		[[ $got == *done ]] || log_fail "unexpected output: $got"
+		log_must nested
+		echo "$got" | while read -r line; do
+			log_must true
+		done
+	done
+	echo finished
+}
+# In a process of its own, as it may crash.
+in_subshells >$WORKDIR/sub_out 2>&1 &
+wait $! || log_fail "commands in subshells: exit status $?"
+[[ $(tail -n 1 $WORKDIR/sub_out) == finished ]] || \
+    log_fail "commands in subshells: $(tail -n 3 $WORKDIR/sub_out)"
+
+typeset left=$(ls /tmp | grep "^log\.$$")
+[[ -z $left ]] || log_fail "logapi left temporary files behind:" $left
 
 log_pass "logapi reports the status of the commands it runs"
