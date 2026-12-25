@@ -25,8 +25,8 @@
 # Strategy:
 # 1. Write heavily duplicated data to a filesystem and create a compressed
 #    full stream.
-# 2. Verify that the stream can be received correctly into a dedup=verify
-#    filesystem.
+# 2. Verify that the stream is compressed, and that it can be received
+#    correctly into a dedup=verify filesystem, which dedups the data.
 #
 
 verify_runnable "both"
@@ -37,20 +37,33 @@ log_onexit cleanup_pool $POOL2
 typeset sendfs=$POOL2/sendfs
 typeset recvfs=$POOL2/recvfs
 typeset stream0=$BACKDIR/stream.0
-typeset stream1=$BACKDIR/stream.1
-typeset inc=$BACKDIR/stream.inc
+typeset data=$BACKDIR/data
 
 log_must zfs create -o compress=lz4 $sendfs
 log_must zfs create -o compress=lz4 -o dedup=verify $recvfs
 typeset dir=$(get_prop mountpoint $sendfs)
+# Each record is half random data and half zeros, and all files are the same.
+for i in {1..32}; do
+	dd if=/dev/urandom bs=64k count=1
+	dd if=/dev/zero bs=64k count=1
+done >$data 2>/dev/null
+log_must test $(stat_size $data) -eq $((32 * 128 * 1024))
 for i in {0..10}; do
-    log_must file_write -o overwrite -f $dir/file.$i -d R -b 4096 -c 1000
+	log_must dd if=$data of=$dir/file.$i bs=128k
 done
 log_must zfs snapshot $sendfs@snap0
 log_must eval "zfs send -c $sendfs@snap0 >$stream0"
+log_must stream_has_features $stream0 compressed lz4
+verify_stream_size $stream0 $sendfs
 
 # Finally, make sure the receive works correctly.
 log_must eval "zfs recv -d $recvfs <$stream0"
 log_must cmp_ds_cont $sendfs $recvfs/sendfs
+
+# The 11 files are stored once, and compressed.
+sync_pool $POOL2
+typeset ratio=$(get_pool_prop dedupratio $POOL2)
+log_must test ${ratio%%.*} -ge 10
+log_mustnot test $(get_prop compressratio $recvfs/sendfs) = "1.00"
 
 log_pass "The compressed stream could be received into a deduped filesystem"
