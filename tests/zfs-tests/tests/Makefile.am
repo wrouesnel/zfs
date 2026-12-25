@@ -1996,6 +1996,7 @@ ZTS_SCRIPT_FILES = \
 	functional/io/setup.ksh \
 	functional/io/sync.ksh \
 	functional/io/write_fault_retry.ksh \
+	functional/io/write_source_fault.ksh \
 	functional/lease/cleanup.ksh \
 	functional/lease/lease_setlease.ksh \
 	functional/lease/setup.ksh \
