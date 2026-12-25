@@ -350,6 +350,22 @@ zfs_process_add(zpool_handle_t *zhp, nvlist_t *vdev, boolean_t labeled)
 	}
 
 	/*
+	 * A disk that was written without the rest of the pool is left out to
+	 * keep its data.  Never relabel or replace it.
+	 */
+	zpool_handle_t *now = zpool_open_canfail(g_zfshdl, zpool_get_name(zhp));
+	boolean_t diverged = (now != NULL &&
+	    zpool_vdev_is_diverged(now, fullpath));
+	if (now != NULL)
+		zpool_close(now);
+	if (diverged) {
+		zed_log_msg(LOG_WARNING, "  '%s' holds different data than "
+		    "pool '%s' and was left out", fullpath,
+		    zpool_get_name(zhp));
+		return;
+	}
+
+	/*
 	 * vdev_id alias rule for using scsi_debug devices (FMA automated
 	 * testing)
 	 */

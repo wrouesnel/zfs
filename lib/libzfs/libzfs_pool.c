@@ -3587,6 +3587,23 @@ zpool_vdev_path_to_guid(zpool_handle_t *zhp, const char *path)
 }
 
 /*
+ * Was this device left out of the pool because it holds different data?
+ */
+boolean_t
+zpool_vdev_is_diverged(zpool_handle_t *zhp, const char *path)
+{
+	boolean_t avail_spare, l2cache;
+	vdev_stat_t *vs;
+	uint_t vsc;
+	nvlist_t *nv = zpool_find_vdev(zhp, path, &avail_spare, &l2cache, NULL);
+
+	return (nv != NULL && nvlist_lookup_uint64_array(nv,
+	    ZPOOL_CONFIG_VDEV_STATS, (uint64_t **)&vs, &vsc) == 0 &&
+	    vs->vs_state == VDEV_STATE_CANT_OPEN &&
+	    vs->vs_aux == VDEV_AUX_DIVERGED);
+}
+
+/*
  * Bring the specified vdev online.   The 'flags' parameter is a set of the
  * ZFS_ONLINE_* flags.
  */
@@ -3635,6 +3652,21 @@ zpool_vdev_online(zpool_handle_t *zhp, const char *path, int flags,
 			zfs_error_aux(hdl,
 			    "cannot expand cache devices");
 			return (zfs_error(hdl, EZFS_VDEVNOTSUP, errbuf));
+		}
+
+		/*
+		 * The disk may turn out to hold different data than the pool.
+		 * Only change its label once it has been taken back.
+		 */
+		if (wholedisk) {
+			zc.zc_cookie = VDEV_STATE_ONLINE;
+			zc.zc_obj = flags & ~ZFS_ONLINE_EXPAND;
+			if (zfs_ioctl(hdl, ZFS_IOC_VDEV_SET_STATE, &zc) != 0) {
+				wholedisk = 0;
+			} else if (zc.zc_cookie < VDEV_STATE_DEGRADED) {
+				*newstate = zc.zc_cookie;
+				return (0);
+			}
 		}
 
 		if (wholedisk) {

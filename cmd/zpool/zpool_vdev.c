@@ -102,6 +102,32 @@ vdev_error(const char *fmt, ...)
  * Check that a file is valid.  All we can do in this case is check that it's
  * not in use by another pool, and not in use by swap.
  */
+/*
+ * Is this a device that its pool left out because it holds different data, and
+ * that hasn't been given up since by clearing its label?
+ */
+static boolean_t
+is_diverged(int fd, const char *name)
+{
+	nvlist_t *label = NULL;
+	zpool_handle_t *zhp;
+	uint64_t guid;
+	char buf[32];
+	boolean_t ret = B_FALSE;
+
+	if (zpool_read_label(fd, &label, NULL) != 0 || label == NULL)
+		return (B_FALSE);
+	if (nvlist_lookup_uint64(label, ZPOOL_CONFIG_GUID, &guid) == 0 &&
+	    (zhp = zpool_open_canfail(g_zfs, name)) != NULL) {
+		(void) snprintf(buf, sizeof (buf), "%llu", (u_longlong_t)guid);
+		ret = zpool_vdev_is_diverged(zhp, buf);
+		zpool_close(zhp);
+	}
+	nvlist_free(label);
+
+	return (ret);
+}
+
 int
 check_file_generic(const char *file, boolean_t force, boolean_t isspare)
 {
@@ -144,7 +170,12 @@ check_file_generic(const char *file, boolean_t force, boolean_t isspare)
 			return (0);
 		}
 
-		if (state == POOL_STATE_ACTIVE ||
+		if (state != POOL_STATE_SPARE && is_diverged(fd, name)) {
+			vdev_error("%s was left out of pool '%s' because it "
+			    "holds different data;\nto give that data up, run "
+			    "'zpool labelclear -f' on it first\n", file, name);
+			ret = -1;
+		} else if (state == POOL_STATE_ACTIVE ||
 		    state == POOL_STATE_SPARE || !force) {
 			switch (state) {
 			case POOL_STATE_SPARE:
