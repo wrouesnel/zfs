@@ -1272,7 +1272,7 @@ extern void spa_upgrade_errlog(spa_t *spa, dmu_tx_t *tx);
 extern int find_top_affected_fs(spa_t *spa, uint64_t head_ds,
     zbookmark_err_phys_t *zep, uint64_t *top_affected_fs);
 extern int find_birth_txg(struct dsl_dataset *ds, zbookmark_err_phys_t *zep,
-    uint64_t *birth_txg);
+    uint64_t *birth_txg, uint64_t *write_txg);
 extern void zep_to_zb(uint64_t dataset, zbookmark_err_phys_t *zep,
     zbookmark_phys_t *zb);
 extern void name_to_errphys(char *buf, zbookmark_err_phys_t *zep);
