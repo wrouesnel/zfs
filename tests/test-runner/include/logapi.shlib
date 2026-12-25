@@ -81,16 +81,15 @@ function log_must_nostderr
 #
 function log_must_retry
 {
-	typeset logfile="/tmp/log.$$"
+	typeset logfile
 	typeset status=1
 	typeset expect=$1
 	typeset retry=$2
 	typeset delay=1
 	shift 2
 
-	while [[ -e $logfile ]]; do
-		logfile="$logfile.$$"
-	done
+	_open_log
+	logfile=$_LOGFILE
 
 	while (( $retry > 0 )); do
 		"$@" 2>$logfile
@@ -126,7 +125,7 @@ function log_must_retry
 		_printerror "$@" "exited $status"
 	fi
 
-	_recursive_output $logfile "false"
+	_close_log $logfile
 	return $status
 }
 
@@ -190,14 +189,13 @@ EXIT_SIGSEGV=$((EXIT_SIGNAL + SIGSEGV))
 
 function log_neg_expect
 {
-	typeset logfile="/tmp/log.$$"
+	typeset logfile
 	typeset ret=1
 	typeset expect=$1
 	shift
 
-	while [[ -e $logfile ]]; do
-		logfile="$logfile.$$"
-	done
+	_open_log
+	logfile=$_LOGFILE
 
 	"$@" 2>$logfile
 	typeset status=$?
@@ -255,7 +253,7 @@ function log_neg_expect
 			_printsuccess "$@" "exited $status"
 		fi
 	fi
-	_recursive_output $logfile "false"
+	_close_log $logfile
 	return $ret
 }
 
@@ -267,11 +265,10 @@ function log_neg_expect
 
 function log_pos
 {
-	typeset logfile="/tmp/log.$$"
+	typeset logfile
 
-	while [[ -e $logfile ]]; do
-		logfile="$logfile.$$"
-	done
+	_open_log
+	logfile=$_LOGFILE
 
 	"$@" 2>$logfile
 	typeset status=$?
@@ -290,7 +287,7 @@ function log_pos
 			_printsuccess "$@"
 		fi
 	fi
-	_recursive_output $logfile "false"
+	_close_log $logfile
 	return $status
 }
 
@@ -304,11 +301,10 @@ function log_pos
 
 function log_pos_nostderr
 {
-	typeset logfile="/tmp/log.$$"
+	typeset logfile
 
-	while [[ -e $logfile ]]; do
-		logfile="$logfile.$$"
-	done
+	_open_log
+	logfile=$_LOGFILE
 
 	"$@" 2>$logfile
 	typeset status=$?
@@ -327,7 +323,7 @@ function log_pos_nostderr
 			_printsuccess "$@"
 		fi
 	fi
-	_recursive_output $logfile "false"
+	_close_log $logfile
 	return $status
 }
 
@@ -437,8 +433,7 @@ function _execute_testfail_callbacks
 
 function _endlog
 {
-	typeset logfile="/tmp/log.$$"
-	_recursive_output $logfile
+	_flush_logs
 
 	typeset exitcode=$1
 	shift
@@ -500,20 +495,67 @@ function _printsuccess
 	_printline SUCCESS: "$@"
 }
 
-# Output logfiles recursively
+# The stderr of each command that logapi runs goes to a file, until the command
+# is done.  A command can be a function that runs others, so there can be
+# several files.  _LOGFILES has an entry SHELL-ID:NAME for each, innermost
+# first, separated by spaces.  It isn't an array, as ksh93u+ and early
+# versions of ksh 93u+m can corrupt it when a subshell changes it.
 #
-# $1 - start file
-# $2 - indicate whether output the start file itself, default as yes.
+# $$ is the same in a subshell, a pipeline or a background job.  They must not
+# share files with the shell that started them, so the names are unique.
+_LOGFILES=
 
-function _recursive_output #logfile
+# Set _SHELLID to a string that tells this shell from those that started it.
+# The level of the subshell does, except in ksh93u+ (2012), which doesn't count
+# background jobs and parts of a pipeline.  They have their own process there.
+# It also lacks .sh.pid, which is how to recognize it.
+
+function _get_shellid
 {
-	typeset logfile=$1
+	typeset pid=
 
-	while [[ -e $logfile ]]; do
-		if [[ -z $2 || $logfile != $1 ]]; then
-			cat $logfile
-		fi
-		rm -f $logfile
-		logfile="$logfile.$$"
+	if [[ -z ${.sh.pid} && -r /proc/self/stat ]]; then
+		read -r pid _ </proc/self/stat
+	fi
+	_SHELLID=$pid.${.sh.subshell}
+}
+
+# Make a file for the next command, and set _LOGFILE to its name
+
+function _open_log
+{
+	_get_shellid
+	_LOGFILE=$(mktemp /tmp/log.$$.XXXXXX)
+	_LOGFILES="$_SHELLID:$_LOGFILE $_LOGFILES"
+}
+
+# Remove the file of the last command
+#
+# $1 - its name
+
+function _close_log
+{
+	rm -f "$1"
+	_LOGFILES=${_LOGFILES#* }
+}
+
+# Output and remove the files of all commands that are running in this shell.
+# A subshell leaves those of its parents, which are still in use, alone.
+
+function _flush_logs
+{
+	typeset entry files=
+
+	_get_shellid
+	while [[ -n $_LOGFILES ]]; do
+		entry=${_LOGFILES%% *}
+		_LOGFILES=${_LOGFILES#* }
+		[[ ${entry%%:*} == "$_SHELLID" ]] && files="${entry#*:} $files"
+	done
+	while [[ -n $files ]]; do
+		entry=${files%% *}
+		files=${files#* }
+		cat "$entry"
+		rm -f "$entry"
 	done
 }
