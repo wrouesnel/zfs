@@ -48,7 +48,7 @@ function check_remove
         typeset dev
 
         for dev in $devs; do
-                log_mustnot zpool remove $dev
+                log_mustnot zpool remove $pool $dev
         done
 
         destroy_pool $pool
