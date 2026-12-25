@@ -1,0 +1,202 @@
+#!/bin/sh
+# shellcheck disable=SC2249
+#
+# Wait for pools at boot whose devices aren't there yet.
+#
+# zfs-import-pool --root
+#	For zfs-import-root.service, in the initramfs: import the root pool.
+#
+# None of this waits for udev to settle.  What counts is whether the pool can
+# be imported with all its devices.  It isn't imported as soon as that is
+# possible: the first side of a mirror to appear may be out of date, and once
+# such a side was imported alone, the changes on the other one can be lost.
+
+ZPOOL="@sbindir@/zpool"
+CACHE="@sysconfdir@/zfs/zpool.cache"
+
+# In the initramfs, "GUID NAME" for each pool in the cache file.  Another pool
+# may have the name of the root pool, such as the one on an old disk.
+CACHE_GUIDS="@sysconfdir@/zfs/zpool.cache.guids"
+
+# In seconds
+ROOT_TIMEOUT=90
+TAB="	"
+
+# To the journal, and to whoever watches the boot
+say() {
+	echo "$*"
+	{ echo "ZFS: $*" >/dev/console; } 2>/dev/null
+}
+
+uptime_s() {
+	read -r up _ </proc/uptime
+	echo "${up%%.*}"
+}
+
+imported() {
+	"${ZPOOL}" list "$1" >/dev/null 2>&1
+}
+
+# The directories of ZPOOL_IMPORT_OPTS.  Its other options are for the import.
+search_dirs() {
+	# shellcheck disable=SC2086,SC2154
+	set -- ${ZPOOL_IMPORT_OPTS}
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-d) printf '%s %s ' "$1" "$2"; shift ;;
+		-d*) printf '%s ' "$1" ;;
+		esac
+		shift
+	done
+}
+
+# "NAME<tab>GUID<tab>STATE<tab>MISSING" for every pool that "zpool import"
+# finds.
+# STATE is
+#	whole	 all devices are there, except those that the pool was already
+#		 imported without: zpool shows them by their GUID only
+#	degraded MISSING aren't there, but it can be imported
+#	unusable it can't be imported without MISSING
+#	faulted	 its metadata can't be read.  Either it is damaged, or a special
+#		 vdev is missing.  zpool doesn't know which, because the list of
+#		 the top-level vdevs is part of that metadata.
+#	refused	 it can't be imported, and waiting doesn't change that
+pool_states() {
+	# shellcheck disable=SC2046
+	LC_ALL=C "${ZPOOL}" import $(search_dirs) 2>/dev/null | awk '
+		function out() {
+			if (name == "")
+				return
+			if (refused)
+				state = "refused"
+			else if (state == "FAULTED")
+				state = "faulted"
+			else if (state == "UNAVAIL")
+				state = "unusable"
+			else
+				state = (missing == "") ? "whole" : "degraded"
+			print name "\t" guid "\t" state "\t" missing
+		}
+		/^ +pool: / {
+			out()
+			sub(/^ +pool: /, "")
+			name = $0
+			guid = state = missing = ""
+			refused = 0
+		}
+		/^ +id: /	{ guid = $2 }
+		/^ +state: /	{ state = $2 }
+		# Not every missing device has a reason after its state.  The
+		# pool itself has no space in front, and mirror-0 and the like
+		# are UNAVAIL only because of their devices.
+		/^\t +[^ ]+ +UNAVAIL/ && $1 !~ /^[0-9]+$/ &&
+		    $1 !~ /^(mirror|raidz[1-3]?|draid[^ ]*|replacing|spare)-[0-9]+$/ {
+			missing = missing (missing == "" ? "" : " ") $1
+		}
+		/ (currently in use|newer version|unsupported feature\(s\))$/ {
+			refused = 1
+		}
+		END { out() }'
+}
+
+# Set "state" and "missing" for the pool with this name or GUID, from the output
+# of pool_states.
+pool_state() {
+	state='absent' missing=''
+	while IFS="${TAB}" read -r _name _guid _state _missing; do
+		if [ "${_name}" = "$1" ] || [ "${_guid}" = "$1" ]; then
+			state="${_state}" missing="${_missing}"
+			[ "${state}" != "whole" ] || break
+		fi
+	done <<EOF
+$2
+EOF
+}
+
+import_root() {
+	# shellcheck disable=SC1091
+	. /lib/dracut-zfs-lib.sh
+	# shellcheck disable=SC2154
+	decode_root_args || return 0
+	# It may be built into the kernel
+	modprobe zfs || [ -e /sys/module/zfs ] || return
+
+	timeout="$(getarg rd.timeout=)"
+	[ "${timeout:-0}" -gt 0 ] 2>/dev/null || timeout="${ROOT_TIMEOUT}"
+	start="$(uptime_s)" told=-10
+	# shellcheck disable=SC2154
+	pool="${root%%/*}"
+	[ "${root}" != "zfs:AUTO" ] || pool=''
+	guid="$(awk -v "pool=${pool}" '
+		substr($0, index($0, " ") + 1) == pool { print $1; exit }
+		' "${CACHE_GUIDS}" 2>/dev/null)"
+	what="root pool${pool:+ ${pool}}${guid:+ (GUID ${guid})}"
+	# By name if there is no cache file, or if it doesn't have the pool
+	target="${guid:-${pool}}"
+
+	while :; do
+		waited=$(($(uptime_s) - start))
+		last=''
+		[ "${waited}" -lt "${timeout}" ] || last=1
+		states="$(pool_states)"
+		if [ -n "${pool}" ]; then
+			! imported "${pool}" || return 0
+			pool_state "${target}" "${states}"
+			why="${missing:+, missing: ${missing}}"
+			[ "${state}" != "faulted" ] ||
+			    why=", a device is missing or the pool is damaged"
+			case "${state}${last}" in
+			whole* | refused* | degraded1 | faulted1)
+				[ "${state}${last}" != "degraded1" ] ||
+				    say "importing ${what} without: ${missing}"
+				[ "${state}" != "faulted" ] ||
+				    say "${what} can't be read after ${waited} s${why}"
+				# If this fails, it says why
+				import_early "${target}"
+				return
+				;;
+			esac
+		else
+			# Only an imported pool tells whether it has a bootfs.
+			# With a cache file, only the pools in it count.
+			for state in whole ${last:+degraded}; do
+				for guid in $(echo "${states}" |
+				    awk -F '\t' -v "s=${state}" '$3 == s { print $2 }'); do
+					[ ! -s "${CACHE_GUIDS}" ] ||
+					    grep -q "^${guid} " "${CACHE_GUIDS}" ||
+					    continue
+					import_early "${guid}"
+				done
+				"${ZPOOL}" list -Ho bootfs | grep -qvFx -- - &&
+				    return 0
+			done
+			why=''
+		fi
+		if [ -n "${last}" ]; then
+			say "${what} not found after ${waited} s${why}"
+			return 1
+		fi
+		if [ $((waited - told)) -ge 10 ]; then
+			say "waiting for ${what}, ${waited} of ${timeout} s${why}"
+			told="${waited}"
+		fi
+		sleep 1
+	done
+}
+
+# With a cache file in the initramfs, the real root has one, too, and the root
+# pool has to stay in it.  Without one, don't create one.
+import_early() {
+	[ -s "${CACHE}" ] && nocache='' || nocache=1
+	# shellcheck disable=SC2086
+	"${ZPOOL}" import -N ${nocache:+-o cachefile=none} \
+	    ${ZPOOL_IMPORT_OPTS} "$1"
+}
+
+case "$1" in
+--root) import_root ;;
+*)
+	echo "usage: $0 --root" >&2
+	exit 2
+	;;
+esac

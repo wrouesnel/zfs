@@ -81,6 +81,20 @@ install() {
 		inst_simple "${systemdsystemunitdir}/zfs-import.target"
 		systemctl -q --root "${initdir}" add-wants initrd.target zfs-import.target
 
+		# Waits for the root pool, needs sleep
+		inst_multiple sleep "@zfsexecdir@/zfs-import-pool"
+		# It finds the root pool by its GUID, and there is no zdb in
+		# the initramfs to read the cache file
+		if [[ -s "${initdir}@sysconfdir@/zfs/zpool.cache" ]]; then
+			zdb -C -U "${initdir}@sysconfdir@/zfs/zpool.cache" 2>/dev/null | awk '
+				/^[^ ].*:$/ { name = substr($0, 1, length($0) - 1) }
+				/^ +pool_guid: / { print $2, name }
+				' > "${initdir}@sysconfdir@/zfs/zpool.cache.guids"
+			mark_hostonly @sysconfdir@/zfs/zpool.cache.guids
+		fi
+		inst_simple "${moddir}/zfs-import-root.service" "${systemdsystemunitdir}/zfs-import-root.service"
+		systemctl -q --root "${initdir}" add-wants zfs-import.target zfs-import-root.service
+
 		inst_simple "${moddir}/zfs-env-bootfs.service" "${systemdsystemunitdir}/zfs-env-bootfs.service"
 		systemctl -q --root "${initdir}" add-wants zfs-import.target zfs-env-bootfs.service
 
