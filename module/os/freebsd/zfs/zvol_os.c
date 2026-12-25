@@ -1333,14 +1333,27 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 
 		dev = zsd->zsd_cdev;
 		if (dev != NULL) {
+			zsd->zsd_cdev = NULL;
+			/*
+			 * destroy_dev() waits for calls in progress, which
+			 * may need zv_state_lock.  They also use si_drv2, so
+			 * leave that alone.
+			 */
+			mutex_exit(&zv->zv_state_lock);
 			destroy_dev(dev);
-			dev = zsd->zsd_cdev = NULL;
+
+			/*
+			 * If it was open, nobody will close it any more.
+			 * zv_suspend_lock comes before zv_state_lock.
+			 */
+			rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+			mutex_enter(&zv->zv_state_lock);
 			if (zv->zv_open_count > 0) {
 				zv->zv_flags &= ~ZVOL_EXCL;
 				zv->zv_open_count = 0;
-				/* XXX  need suspend lock but lock order */
 				zvol_last_close(zv);
 			}
+			rw_exit(&zv->zv_suspend_lock);
 		}
 
 		make_dev_args_init(&args);
