@@ -6031,7 +6031,8 @@
       <enumerator name='ZPOOL_STATUS_NON_NATIVE_ASHIFT' value='30'/>
       <enumerator name='ZPOOL_STATUS_COMPATIBILITY_ERR' value='31'/>
       <enumerator name='ZPOOL_STATUS_INCOMPATIBLE_FEAT' value='32'/>
-      <enumerator name='ZPOOL_STATUS_OK' value='33'/>
+      <enumerator name='ZPOOL_STATUS_DIVERGED_DEV' value='33'/>
+      <enumerator name='ZPOOL_STATUS_OK' value='34'/>
     </enum-decl>
     <typedef-decl name='zpool_status_t' type-id='5e770b40' id='d3dd6294'/>
     <enum-decl name='zpool_compat_status_t' naming-typedef-id='901b78d1' id='20676925'>

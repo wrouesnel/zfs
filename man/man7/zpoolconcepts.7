@@ -375,6 +375,66 @@ ZFS attempts to bring the device online automatically.
 Device attachment detection is hardware-dependent
 and might not be supported on all platforms.
 .
+.Ss Devices That Were Used Separately
+The sides of a mirror can each be imported without the other, for example when
+one of them is a backup disk that is opened on another system, or when a system
+boots with one disk and then with the other.
+If both were imported read-write, each has its own version of the pool from then
+on, and ZFS can not merge them.
+.Pp
+Once they are together again, ZFS uses the version with the most transaction
+groups, which isn't necessarily the one that was used last.
+When a device is brought online in a pool that is already imported, the imported
+version is used.
+Devices that hold another version are left out.
+Their state is
+.Sy UNAVAIL ,
+with the note
+.Qq holds different data ,
+and ZFS doesn't change anything on them.
+This applies to all devices that can make up a pool without the others,
+including special, dedup and log mirrors, and raidz with as many parity as data
+disks.
+.Pp
+If the devices at hand only make up a pool by mixing two versions, the pool can
+only be imported read-only.
+.Pp
+To get at the data on a device that was left out:
+.Bl -enum -compact
+.It
+Export the pool and disconnect its other devices.
+.Nm zpool Cm import Fl d
+is not enough, as it finds them by the paths that are recorded in the pool.
+.It
+Import the device under a new name:
+.Nm zpool Cm import Ar pool Ar newpool .
+.It
+Detach each missing device from it with
+.Nm zpool Cm detach ,
+then give it an identity of its own with
+.Nm zpool Cm reguid .
+.It
+Connect the other devices and import the pool.
+Both can now be used at the same time.
+.El
+.Pp
+To give that data up and use the device in the pool again, run
+.Nm zpool Cm labelclear Fl f
+on the device, then
+.Nm zpool Cm replace .
+.Pp
+There are limits:
+.Bl -bullet -compact
+.It
+Older versions of ZFS overwrite the device when it is imported together with the
+rest of the pool.
+.It
+If the pool was rewound to a checkpoint or an earlier transaction group while
+the device was disconnected, or if a device failed with I/O errors while
+.Xr zed 8
+was not running, ZFS can not tell that it holds different data, and resilvers
+it.
+.El
 .Ss Hot Spares
 ZFS allows devices to be associated with pools as
 .Qq hot spares .

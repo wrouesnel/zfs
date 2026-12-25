@@ -2351,6 +2351,41 @@ zpool_collect_unsup_feat(nvlist_t *config, char *buf, size_t size)
 	}
 }
 
+static void
+print_device_paths(nvlist_t *nvinfo, const char *key)
+{
+	char **paths;
+	uint_t n;
+
+	if (nvlist_lookup_string_array(nvinfo, key, &paths, &n) != 0)
+		return;
+	for (uint_t i = 0; i < n; i++)
+		(void) printf("\t%s\n", paths[i]);
+}
+
+/*
+ * Say which devices belong together, after an import failed because the pool
+ * was used in parts.
+ */
+static void
+zpool_explain_diverged(nvlist_t *nvinfo, boolean_t rewind)
+{
+	(void) printf("These devices hold different data, as they were written "
+	    "to without the rest\nof the pool.  Nothing on them was "
+	    "changed:\n");
+	print_device_paths(nvinfo, ZPOOL_CONFIG_DIVERGED_DEVICES);
+	if (rewind) {
+		(void) printf("Disconnect them before a rewind to the "
+		    "checkpoint.\n");
+		return;
+	}
+	(void) printf("The other devices of the pool, connected or not, "
+	    "are:\n");
+	print_device_paths(nvinfo, ZPOOL_CONFIG_CURRENT_DEVICES);
+	(void) printf("Connect all devices of one of these sets and try "
+	    "again.\n");
+}
+
 /*
  * Import the given pool using the known configuration and a list of
  * properties to be set. The configuration should have come from
@@ -2555,6 +2590,13 @@ zpool_import_props(libzfs_handle_t *hdl, nvlist_t *config, const char *newname,
 			break;
 
 		case ENXIO:
+			if (nv != NULL && nvlist_lookup_nvlist(nv,
+			    ZPOOL_CONFIG_LOAD_INFO, &nvinfo) == 0 &&
+			    nvlist_exists(nvinfo,
+			    ZPOOL_CONFIG_DIVERGED_DEVICES)) {
+				zpool_explain_diverged(nvinfo,
+				    (flags & ZFS_IMPORT_CHECKPOINT) != 0);
+			}
 			if (nv && nvlist_lookup_nvlist(nv,
 			    ZPOOL_CONFIG_LOAD_INFO, &nvinfo) == 0 &&
 			    nvlist_lookup_nvlist(nvinfo,
@@ -4927,8 +4969,16 @@ zpool_vdev_name(libzfs_handle_t *hdl, zpool_handle_t *zhp, nvlist_t *nv,
 	if (libzfs_envvar_is_set("ZPOOL_VDEV_NAME_FOLLOW_LINKS"))
 		name_flags |= VDEV_NAME_FOLLOW_LINKS;
 
-	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_NOT_PRESENT, &value) == 0 ||
-	    name_flags & VDEV_NAME_GUID) {
+	/* A device that was left out is there, so name it by its path. */
+	boolean_t present = nvlist_lookup_uint64(nv, ZPOOL_CONFIG_NOT_PRESENT,
+	    &value) != 0;
+	vdev_stat_t *vs;
+	uint_t vsc;
+	if (!present && nvlist_lookup_uint64_array(nv, ZPOOL_CONFIG_VDEV_STATS,
+	    (uint64_t **)&vs, &vsc) == 0 && vs->vs_aux == VDEV_AUX_DIVERGED)
+		present = B_TRUE;
+
+	if (!present || name_flags & VDEV_NAME_GUID) {
 		(void) nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &value);
 		(void) snprintf(buf, sizeof (buf), "%llu", (u_longlong_t)value);
 		path = buf;

@@ -76,6 +76,11 @@ Upon reboot, the specified physical device reverts to its previous state.
 .Xc
 Brings the specified physical device online.
 This command is not applicable to spares.
+A device that was written to without the rest of the pool is not brought online;
+see
+.Sx Devices That Were Used Separately
+in
+.Xr zpoolconcepts 7 .
 .Bl -tag -width Ds
 .It Fl -power
 Power on the device's slot in the storage enclosure and wait for the device

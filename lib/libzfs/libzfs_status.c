@@ -81,6 +81,7 @@ static const char *const zfs_msgid_table[] = {
 	 *	ZPOOL_STATUS_REBUILD_SCRUB
 	 *	ZPOOL_STATUS_COMPATIBILITY_ERR
 	 *	ZPOOL_STATUS_INCOMPATIBLE_FEAT
+	 *	ZPOOL_STATUS_DIVERGED_DEV
 	 *	ZPOOL_STATUS_OK
 	 */
 };
@@ -93,6 +94,14 @@ vdev_missing(vdev_stat_t *vs, uint_t vsc, void *arg)
 	(void) vsc, (void) arg;
 	return (vs->vs_state == VDEV_STATE_CANT_OPEN &&
 	    vs->vs_aux == VDEV_AUX_OPEN_FAILED);
+}
+
+static int
+vdev_diverged(vdev_stat_t *vs, uint_t vsc, void *arg)
+{
+	(void) vsc, (void) arg;
+	return (vs->vs_state == VDEV_STATE_CANT_OPEN &&
+	    vs->vs_aux == VDEV_AUX_DIVERGED);
 }
 
 static int
@@ -383,6 +392,13 @@ check_status(nvlist_t *config, boolean_t isimport,
 	    vs->vs_aux == VDEV_AUX_BAD_LOG) {
 		return (ZPOOL_STATUS_BAD_LOG);
 	}
+
+	/*
+	 * A device was left out because it has data of its own.  Any other
+	 * advice (replace it, restore from backup) could lose that data.
+	 */
+	if (find_vdev_problem(nvroot, vdev_diverged, NULL, B_FALSE))
+		return (ZPOOL_STATUS_DIVERGED_DEV);
 
 	/*
 	 * Bad devices in non-replicated config.

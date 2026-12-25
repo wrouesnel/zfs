@@ -223,6 +223,12 @@ mounting option is enabled.
 In this case, the checkpointed state of the pool is opened and an
 administrator can see how the pool would look like if they were
 to fully rewind.
+The rewind is refused while a device that holds different data is connected.
+Such a device that is only connected after the rewind is not recognized and is
+resilvered, which destroys that data; see
+.Sx Devices That Were Used Separately
+in
+.Xr zpoolconcepts 7 .
 .It Fl s
 Scan using the default search path, the libblkid cache will not be
 consulted.
@@ -246,6 +252,11 @@ health of your pool and should only be used as a last resort.
 Specify the txg to use for rollback.
 Implies
 .Fl FX .
+A device that was used without the rest of the pool and is only connected after
+the rollback is resilvered, which destroys what it holds; see
+.Sx Devices That Were Used Separately
+in
+.Xr zpoolconcepts 7 .
 For more details
 about pool recovery mode, see the
 .Fl X
@@ -392,6 +403,11 @@ health of your pool and should only be used as a last resort.
 Specify the txg to use for rollback.
 Implies
 .Fl FX .
+A device that was used without the rest of the pool and is only connected after
+the rollback is resilvered, which destroys what it holds; see
+.Sx Devices That Were Used Separately
+in
+.Xr zpoolconcepts 7 .
 For more details
 about pool recovery mode, see the
 .Fl X
