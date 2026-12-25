@@ -1187,6 +1187,7 @@ typedef enum vdev_aux {
 	VDEV_AUX_ACTIVE,	/* vdev active on a different host	*/
 	VDEV_AUX_CHILDREN_OFFLINE, /* all children are offline		*/
 	VDEV_AUX_ASHIFT_TOO_BIG, /* vdev's min block size is too large   */
+	VDEV_AUX_DIVERGED,	/* written without the rest of the pool	*/
 } vdev_aux_t;
 
 /*

@@ -2237,6 +2237,10 @@ vdev_open(vdev_t *vd, cred_t *cred)
 	    vd->vdev_state == VDEV_STATE_CANT_OPEN ||
 	    vd->vdev_state == VDEV_STATE_OFFLINE);
 
+	/* Opening it clears these, but vdev_check_diverged() has to know. */
+	if (vd->vdev_not_present || vd->vdev_removed)
+		vd->vdev_was_absent = B_TRUE;
+
 	vd->vdev_stat.vs_aux = VDEV_AUX_NONE;
 	vd->vdev_cant_read = B_FALSE;
 	vd->vdev_cant_write = B_FALSE;
@@ -3697,15 +3701,16 @@ vdev_dtl_load(vdev_t *vd)
 		ASSERT(vdev_is_concrete(vd));
 
 		/*
-		 * If the dtl cannot be sync'd there is no need to open it.
+		 * If the dtl cannot be sync'd there is no need to keep it open,
+		 * nor to fail if it can't be read.
 		 */
-		if (spa->spa_mode == SPA_MODE_READ && !spa->spa_read_spacemaps)
-			return (0);
+		boolean_t readonly = (spa->spa_mode == SPA_MODE_READ &&
+		    !spa->spa_read_spacemaps);
 
 		error = space_map_open(&vd->vdev_dtl_sm, mos,
 		    vd->vdev_dtl_object, 0, -1ULL, 0);
 		if (error)
-			return (error);
+			return (readonly ? 0 : error);
 		ASSERT(vd->vdev_dtl_sm != NULL);
 
 		rt = zfs_range_tree_create_flags(
@@ -3721,6 +3726,12 @@ vdev_dtl_load(vdev_t *vd)
 
 		zfs_range_tree_vacate(rt, NULL, NULL);
 		zfs_range_tree_destroy(rt);
+
+		if (readonly) {
+			space_map_close(vd->vdev_dtl_sm);
+			vd->vdev_dtl_sm = NULL;
+			return (0);
+		}
 
 		return (error);
 	}
@@ -3955,6 +3966,206 @@ vdev_dtl_required(vdev_t *vd)
 	}
 
 	return (required);
+}
+
+/*
+ * By our own records, does this leaf have everything the pool wrote after txg?
+ */
+static boolean_t
+vdev_dtl_current(vdev_t *vd, uint64_t txg)
+{
+	boolean_t ret;
+
+	mutex_enter(&vd->vdev_dtl_lock);
+	ret = zfs_range_tree_is_empty(vd->vdev_dtl[DTL_MISSING]) ||
+	    vdev_dtl_max(vd) <= txg + 1;
+	mutex_exit(&vd->vdev_dtl_lock);
+
+	return (ret);
+}
+
+/*
+ * Walk the vdev tree of a leaf's label.  Count the devices in it that belong
+ * to the pool we are running, and those of them that the label marks as absent.
+ */
+static void
+vdev_label_count_absent(vdev_t *vd, nvlist_t *nv, uint64_t txg, uint_t *ours,
+    uint_t *absent)
+{
+	nvlist_t **child;
+	uint_t children;
+	uint64_t guid;
+
+	if (nvlist_lookup_nvlist_array(nv, ZPOOL_CONFIG_CHILDREN, &child,
+	    &children) == 0) {
+		for (uint_t c = 0; c < children; c++) {
+			vdev_label_count_absent(vd, child[c], txg, ours,
+			    absent);
+		}
+		return;
+	}
+
+	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &guid) != 0)
+		return;
+
+	vdev_t *cvd = vdev_lookup_by_guid(vd->vdev_spa->spa_root_vdev, guid);
+	if (cvd == NULL || cvd == vd || !cvd->vdev_ops->vdev_op_leaf ||
+	    !vdev_dtl_current(cvd, txg))
+		return;
+
+	(*ours)++;
+	if (nvlist_exists(nv, ZPOOL_CONFIG_NOT_PRESENT) ||
+	    nvlist_exists(nv, ZPOOL_CONFIG_OFFLINE) ||
+	    nvlist_exists(nv, ZPOOL_CONFIG_FAULTED) ||
+	    nvlist_exists(nv, ZPOOL_CONFIG_REMOVED))
+		(*absent)++;
+}
+
+/*
+ * Does the label of a leaf say that it last ran without any of the devices that
+ * belong to our pool?  One that ran together with any of them has our history,
+ * as far as it goes.
+ */
+static boolean_t
+vdev_label_ran_apart(vdev_t *vd, uint64_t txg)
+{
+	nvlist_t *label, *nvtop;
+	uint_t ours = 0, absent = 0;
+
+	label = vdev_label_read_config(vd, -1ULL, VDEV_TRUSTED_LABELS(vd));
+	if (label == NULL)
+		return (B_FALSE);
+	if (nvlist_lookup_nvlist(label, ZPOOL_CONFIG_VDEV_TREE, &nvtop) == 0)
+		vdev_label_count_absent(vd, nvtop, txg, &ours, &absent);
+	nvlist_free(label);
+
+	return (absent != 0 && absent == ours);
+}
+
+static boolean_t
+vdev_may_diverge(vdev_t *vd)
+{
+	return (vd->vdev_ops->vdev_op_leaf && vd->vdev_aux == NULL &&
+	    vd->vdev_ops != &vdev_draid_spare_ops && vdev_is_concrete(vd) &&
+	    vdev_readable(vd));
+}
+
+/*
+ * Close a leaf if it was written after txg without the rest of the pool.
+ */
+static void
+vdev_leave_out_if_diverged(vdev_t *vd, uint64_t txg)
+{
+	uberblock_t ub;
+
+	if (!vdev_label_ran_apart(vd, txg))
+		return;
+
+	vdev_uberblock_newest(vd, &ub);
+	if (ub.ub_txg <= txg)
+		return;
+
+	vdev_dbgmsg(vd, "written without the rest of the pool since txg %llu, "
+	    "up to txg %llu; leaving it out", (u_longlong_t)txg,
+	    (u_longlong_t)ub.ub_txg);
+	vdev_set_state(vd, B_FALSE, VDEV_STATE_CANT_OPEN, VDEV_AUX_DIVERGED);
+
+	/*
+	 * Our labels have to say that we ran without it, in case the other
+	 * side is the one that is used next time.
+	 */
+	vd->vdev_not_present = 1;
+}
+
+/*
+ * Check the leaves that we know missed something.
+ */
+static void
+vdev_check_diverged_dtl(vdev_t *vd)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_check_diverged_dtl(vd->vdev_child[c]);
+
+	if (!vdev_may_diverge(vd))
+		return;
+
+	mutex_enter(&vd->vdev_dtl_lock);
+	if (zfs_range_tree_is_empty(vd->vdev_dtl[DTL_MISSING])) {
+		mutex_exit(&vd->vdev_dtl_lock);
+		return;
+	}
+	uint64_t last_common = vdev_dtl_min(vd);
+	mutex_exit(&vd->vdev_dtl_lock);
+
+	vdev_leave_out_if_diverged(vd, last_common);
+}
+
+/*
+ * Find the first txg that a device which isn't here now has missed.
+ */
+static void
+vdev_first_outage(vdev_t *vd, uint64_t *txg)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_first_outage(vd->vdev_child[c], txg);
+
+	if (!vd->vdev_ops->vdev_op_leaf || vd->vdev_aux != NULL ||
+	    !vdev_is_concrete(vd) || vdev_readable(vd))
+		return;
+
+	mutex_enter(&vd->vdev_dtl_lock);
+	if (!zfs_range_tree_is_empty(vd->vdev_dtl[DTL_MISSING]))
+		*txg = MIN(*txg, vdev_dtl_min(vd));
+	mutex_exit(&vd->vdev_dtl_lock);
+}
+
+/*
+ * Check the leaves that the pool ran without, whether or not we know that they
+ * missed something.
+ */
+static void
+vdev_check_diverged_absent(vdev_t *vd, uint64_t txg)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_check_diverged_absent(vd->vdev_child[c], txg);
+
+	if (vd->vdev_was_absent && txg != UINT64_MAX && vdev_may_diverge(vd))
+		vdev_leave_out_if_diverged(vd, txg);
+	vd->vdev_was_absent = B_FALSE;
+}
+
+/*
+ * When the sides of a mirror are used separately, each goes on from the last
+ * common txg on its own.  Once they are together again only one of them can be
+ * the pool.  Resilvering the other one would destroy the only copy of what was
+ * written to it, so it is closed and left as it is.
+ *
+ * A device has a history of its own if both of these hold:
+ *
+ * - It has an uberblock newer than the last txg before the first one that we
+ *   know it missed.  A device that is only behind has none.  One whose writes
+ *   failed for a while may, as it can stay in the pool with a DTL.
+ *
+ * - Its label marks as absent every device in it that has been in our pool
+ *   since then.
+ *
+ * We may not have written to every top-level vdev while we ran without that
+ * side, and then have no DTL for its devices there.  So if any device is out,
+ * also check those that by our own config we ran without, against the first txg
+ * that one missed.
+ */
+void
+vdev_check_diverged(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+	uint64_t txg = UINT64_MAX;
+
+	ASSERT(spa_config_held(spa, SCL_STATE_ALL, RW_WRITER) == SCL_STATE_ALL);
+
+	vdev_check_diverged_dtl(vd);
+
+	vdev_first_outage(spa->spa_root_vdev, &txg);
+	vdev_check_diverged_absent(vd, txg);
 }
 
 /*

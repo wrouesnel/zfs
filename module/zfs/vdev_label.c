@@ -1781,6 +1781,33 @@ vdev_uberblock_load(vdev_t *rvd, uberblock_t *ub, nvlist_t **config)
 }
 
 /*
+ * Return the newest uberblock on a leaf vdev, whatever txg the pool is at.  Its
+ * txg is 0 if there is none.
+ */
+void
+vdev_uberblock_newest(vdev_t *vd, uberblock_t *ub)
+{
+	spa_t *spa = vd->vdev_spa;
+	uberblock_t best;
+	struct ubl_cbdata cb;
+	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL |
+	    ZIO_FLAG_SPECULATIVE | ZIO_FLAG_TRYHARD;
+
+	ASSERT(vd->vdev_ops->vdev_op_leaf);
+	ASSERT(spa_config_held(spa, SCL_STATE_ALL, RW_WRITER) == SCL_STATE_ALL);
+
+	memset(&best, 0, sizeof (best));
+	memset(&cb, 0, sizeof (cb));
+	cb.ubl_ubbest = &best;
+
+	zio_t *zio = zio_root(spa, NULL, &cb, flags);
+	vdev_uberblock_load_impl(zio, vd, flags, &cb);
+	(void) zio_wait(zio);
+
+	*ub = cb.ubl_latest;
+}
+
+/*
  * For use when a leaf vdev is expanded.
  * The location of labels 2 and 3 changed, and at the new location the
  * uberblock rings are either empty or contain garbage.  The sync will write
