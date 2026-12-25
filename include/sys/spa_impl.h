@@ -251,6 +251,10 @@ struct spa {
 	boolean_t	spa_indirect_vdevs_loaded; /* mappings loaded? */
 	boolean_t	spa_trust_config;	/* do we trust vdev tree? */
 	boolean_t	spa_load_unchecked;	/* may have diverged vdevs */
+	boolean_t	spa_load_mixed;		/* use diverged vdevs (r/o) */
+	boolean_t	spa_load_short;		/* diverged vdevs are needed */
+	uint64_t	*spa_load_excluded;	/* guids not to load from */
+	uint_t		spa_load_excluded_count;
 	boolean_t	spa_is_splitting;	/* in the middle of a split? */
 	spa_config_source_t spa_config_source;	/* where config comes from? */
 	uint64_t	spa_import_flags;	/* import specific flags */

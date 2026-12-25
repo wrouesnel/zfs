@@ -3700,6 +3700,10 @@ vdev_dtl_load(vdev_t *vd)
 	if (vd->vdev_ops->vdev_op_leaf && vd->vdev_dtl_object != 0) {
 		ASSERT(vdev_is_concrete(vd));
 
+		/* The check before the multihost claim has loaded it. */
+		if (vd->vdev_dtl_sm != NULL)
+			return (0);
+
 		/*
 		 * If the dtl cannot be sync'd there is no need to keep it open,
 		 * nor to fail if it can't be read.
@@ -4162,10 +4166,40 @@ vdev_check_diverged(vdev_t *vd)
 
 	ASSERT(spa_config_held(spa, SCL_STATE_ALL, RW_WRITER) == SCL_STATE_ALL);
 
+	if (spa->spa_load_mixed)
+		return;
+
 	vdev_check_diverged_dtl(vd);
 
 	vdev_first_outage(spa->spa_root_vdev, &txg);
 	vdev_check_diverged_absent(vd, txg);
+}
+
+uint_t
+vdev_count_diverged(vdev_t *vd)
+{
+	uint_t n = 0;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		n += vdev_count_diverged(vd->vdev_child[c]);
+
+	return (n + (vd->vdev_ops->vdev_op_leaf &&
+	    vd->vdev_stat.vs_aux == VDEV_AUX_DIVERGED));
+}
+
+/*
+ * Is this a device that this load must not take the uberblock from?
+ */
+boolean_t
+vdev_load_excluded(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+
+	for (uint_t i = 0; i < spa->spa_load_excluded_count; i++) {
+		if (spa->spa_load_excluded[i] == vd->vdev_guid)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
 }
 
 /*

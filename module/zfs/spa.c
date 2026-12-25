@@ -3791,6 +3791,11 @@ spa_try_repair(spa_t *spa, nvlist_t *config)
 	kmem_free(vd, gcount * sizeof (vdev_t *));
 }
 
+static void spa_ld_prepare_for_reload(spa_t *spa);
+static void spa_ld_clear_excluded(spa_t *spa);
+static void spa_ld_get_excluded(spa_t *spa);
+static int spa_ld_check_before_claim(spa_t *spa);
+
 static int
 spa_load(spa_t *spa, spa_load_state_t state, spa_import_type_t type)
 {
@@ -3804,7 +3809,38 @@ spa_load(spa_t *spa, spa_load_state_t state, spa_import_type_t type)
 
 	gethrestime(&spa->spa_loaded_ts);
 	spa->spa_load_unchecked = B_TRUE;
+	spa->spa_load_short = B_FALSE;
+	if (state == SPA_LOAD_IMPORT)
+		spa_ld_get_excluded(spa);
 	error = spa_load_impl(spa, type, &ereport);
+	if (error != 0 && spa->spa_load_short) {
+		/*
+		 * The best uberblock belongs to a side that isn't all here.
+		 * Another side may be, so try without the devices of this one.
+		 */
+		spa_ld_prepare_for_reload(spa);
+		spa_load_note(spa, "RELOADING from the other devices");
+		spa->spa_load_unchecked = B_TRUE;
+		error = spa_load_impl(spa, type, &ereport);
+	}
+	if (error != 0 && spa->spa_load_short && spa_mode(spa) ==
+	    SPA_MODE_READ && state != SPA_LOAD_TRYIMPORT) {
+		/*
+		 * Nothing is written in this mode, so let the administrator
+		 * read what can be read.
+		 */
+		spa_ld_clear_excluded(spa);
+		spa->spa_load_mixed = B_TRUE;
+		spa_ld_prepare_for_reload(spa);
+		spa_load_note(spa, "RELOADING read-only from all devices");
+		error = spa_load_impl(spa, type, &ereport);
+	}
+	if (state == SPA_LOAD_TRYIMPORT && spa->spa_load_excluded != NULL) {
+		fnvlist_add_uint64_array(spa->spa_load_info,
+		    ZPOOL_CONFIG_EXCLUDED_DEVICES, spa->spa_load_excluded,
+		    spa->spa_load_excluded_count);
+	}
+	spa_ld_clear_excluded(spa);
 	spa->spa_load_unchecked = B_FALSE;
 
 	/*
@@ -5277,6 +5313,10 @@ spa_ld_trusted_config(spa_t *spa, spa_import_type_t type,
 	if (spa->spa_load_state != SPA_LOAD_TRYIMPORT &&
 	    !spa->spa_extreme_rewind && spa->spa_activity_check) {
 
+		error = spa_ld_check_before_claim(spa);
+		if (error != 0)
+			return (error);
+
 		error = spa_activity_check_claim(spa);
 		error = spa_ld_activity_result(spa, error, "claim");
 
@@ -5307,6 +5347,10 @@ spa_ld_open_indirect_vdev_metadata(spa_t *spa)
 {
 	int error = 0;
 	vdev_t *rvd = spa->spa_root_vdev;
+
+	/* The check before the multihost claim has done this. */
+	if (spa->spa_indirect_vdevs_loaded)
+		return (0);
 
 	/*
 	 * Everything that we read before spa_remove_init() must be stored
@@ -5716,6 +5760,190 @@ spa_ld_open_aux_vdevs(spa_t *spa, spa_import_type_t type)
 	return (0);
 }
 
+/*
+ * Collect the names of the leaves that were left out, or of all others.
+ */
+static void
+spa_diverged_names(vdev_t *vd, boolean_t diverged, const char **names,
+    uint64_t *guids, uint_t *n)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		spa_diverged_names(vd->vdev_child[c], diverged, names, guids,
+		    n);
+
+	if (!vd->vdev_ops->vdev_op_leaf || !vdev_is_concrete(vd) ||
+	    vd->vdev_path == NULL ||
+	    diverged != (vd->vdev_stat.vs_aux == VDEV_AUX_DIVERGED))
+		return;
+
+	names[*n] = vd->vdev_path;
+	guids[*n] = vd->vdev_guid;
+	(*n)++;
+}
+
+/*
+ * The pool can't be loaded as asked because of devices with a history of their
+ * own.  Report them and the others for the message, and remember the others in
+ * case the load is to be tried without them.
+ */
+static void
+spa_ld_report_diverged(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+	int max = MAX(vdev_count_leaves(spa), 1);
+	const char **names = kmem_zalloc(max * sizeof (char *), KM_SLEEP);
+	uint64_t *guids = kmem_zalloc(max * sizeof (uint64_t), KM_SLEEP);
+	uint_t n = 0;
+
+	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+	spa_diverged_names(rvd, B_TRUE, names, guids, &n);
+	fnvlist_add_string_array(spa->spa_load_info,
+	    ZPOOL_CONFIG_DIVERGED_DEVICES, names, n);
+
+	n = 0;
+	spa_diverged_names(rvd, B_FALSE, names, guids, &n);
+	fnvlist_add_string_array(spa->spa_load_info,
+	    ZPOOL_CONFIG_CURRENT_DEVICES, names, n);
+	spa_config_exit(spa, SCL_VDEV, FTAG);
+
+	if (n != 0 && spa->spa_load_excluded == NULL) {
+		spa->spa_load_excluded = kmem_alloc(n * sizeof (uint64_t),
+		    KM_SLEEP);
+		memcpy(spa->spa_load_excluded, guids, n * sizeof (uint64_t));
+		spa->spa_load_excluded_count = n;
+	}
+
+	kmem_free(names, max * sizeof (char *));
+	kmem_free(guids, max * sizeof (uint64_t));
+}
+
+static void
+spa_ld_clear_excluded(spa_t *spa)
+{
+	if (spa->spa_load_excluded != NULL) {
+		kmem_free(spa->spa_load_excluded,
+		    spa->spa_load_excluded_count * sizeof (uint64_t));
+		spa->spa_load_excluded = NULL;
+		spa->spa_load_excluded_count = 0;
+	}
+}
+
+/*
+ * A tryimport has already found out which side is complete, and has checked
+ * that one for activity.  The import must start from the same uberblock, or it
+ * takes the difference for another host.
+ */
+static void
+spa_ld_get_excluded(spa_t *spa)
+{
+	nvlist_t *info;
+	uint64_t *guids;
+	uint_t n;
+
+	if (nvlist_lookup_nvlist(spa->spa_config, ZPOOL_CONFIG_LOAD_INFO,
+	    &info) != 0 || !nvlist_exists(info, ZPOOL_CONFIG_MMP_STATE) ||
+	    nvlist_lookup_uint64_array(info, ZPOOL_CONFIG_EXCLUDED_DEVICES,
+	    &guids, &n) != 0 || n == 0)
+		return;
+
+	spa_ld_clear_excluded(spa);
+	spa->spa_load_excluded = kmem_alloc(n * sizeof (uint64_t), KM_SLEEP);
+	memcpy(spa->spa_load_excluded, guids, n * sizeof (uint64_t));
+	spa->spa_load_excluded_count = n;
+}
+
+/*
+ * Leave out devices that were written without the rest of the pool.  Fails if
+ * the others aren't enough for a pool.
+ */
+static int
+spa_ld_check_diverged(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+
+	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
+	vdev_check_diverged(rvd);
+	spa_config_exit(spa, SCL_ALL, FTAG);
+
+	if (rvd->vdev_state <= VDEV_STATE_CANT_OPEN &&
+	    vdev_count_diverged(rvd) != 0) {
+		spa_ld_report_diverged(spa);
+		spa->spa_load_short = B_TRUE;
+		spa_load_failed(spa, "not enough devices with the same history "
+		    "of the pool");
+		return (SET_ERROR(ENXIO));
+	}
+
+	return (0);
+}
+
+/*
+ * The multihost claim must not be written to devices with a history of their
+ * own, nor to a side that isn't the one we will use.  So find them before it.
+ */
+static int
+spa_ld_check_before_claim(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+	int error;
+
+	if (!spa_writeable(spa))
+		return (0);
+
+	error = spa_ld_open_indirect_vdev_metadata(spa);
+	if (error == 0)
+		error = vdev_dtl_load(rvd);
+	if (error == 0)
+		return (spa_ld_check_diverged(spa));
+
+	spa_load_failed(spa, "can't check for diverged devices [error=%d]",
+	    error);
+	/*
+	 * If this state of the pool is about to be discarded, damage in it is
+	 * no reason not to rewind.
+	 */
+	if (spa->spa_import_flags & ZFS_IMPORT_CHECKPOINT)
+		return (0);
+	return (spa_vdev_err(rvd, VDEV_AUX_CORRUPT_DATA, error));
+}
+
+/*
+ * A rewind to the checkpoint goes back to a config that may be from before the
+ * sides of the pool were used separately, and starts by writing labels.  Don't
+ * do that while there is a device with a history of its own.
+ */
+static int
+spa_ld_check_rewind(spa_t *spa)
+{
+	vdev_t *rvd = spa->spa_root_vdev;
+	uint_t diverged;
+
+	if (!spa_writeable(spa))
+		return (0);
+
+	/*
+	 * This state of the pool is about to be discarded.  Damage in it is no
+	 * reason not to rewind.
+	 */
+	if (spa_ld_open_indirect_vdev_metadata(spa) != 0 ||
+	    vdev_dtl_load(rvd) != 0) {
+		spa_load_note(spa, "can't check for diverged devices");
+		return (0);
+	}
+
+	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
+	vdev_check_diverged(rvd);
+	diverged = vdev_count_diverged(rvd);
+	spa_config_exit(spa, SCL_ALL, FTAG);
+	if (diverged == 0)
+		return (0);
+
+	spa_ld_report_diverged(spa);
+	spa_load_failed(spa, "can't rewind: %u devices have a history of "
+	    "their own", diverged);
+	return (SET_ERROR(ENXIO));
+}
+
 static int
 spa_ld_load_vdev_metadata(spa_t *spa)
 {
@@ -5769,6 +5997,10 @@ spa_ld_load_vdev_metadata(spa_t *spa)
 		    error);
 		return (spa_vdev_err(rvd, VDEV_AUX_CORRUPT_DATA, error));
 	}
+
+	error = spa_ld_check_diverged(spa);
+	if (error != 0)
+		return (error);
 
 	/*
 	 * Propagate the leaf DTLs we just loaded all the way up the vdev tree.
@@ -6208,6 +6440,10 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 * the MOS.
 	 */
 	if (checkpoint_rewind) {
+		error = spa_ld_check_rewind(spa);
+		if (error != 0)
+			return (error);
+
 		/*
 		 * If we are rewinding to the checkpoint update config cache
 		 * anyway.
