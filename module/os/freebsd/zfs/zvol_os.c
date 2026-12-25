@@ -194,6 +194,28 @@ static int zvol_geom_bio_getattr(struct bio *bp);
 static void zvol_geom_bio_strategy(struct bio *bp, boolean_t sync);
 
 /*
+ * Wait a moment before an open tries again to get spa_namespace_lock.
+ *
+ * Don't spin: with a few openers, one of them would nearly always take the
+ * lock before a thread that sleeps on it, such as in zpool import.
+ *
+ * Don't wait for the lock itself either.  While it waits, an open holds up
+ * the removal of its device: destroy_dev() waits for it to return, and so
+ * does g_access() for any other open of the provider.  So it has to look
+ * again whether the zvol is still there.  Besides, the lock can't be kept
+ * once we have it, since zv_suspend_lock comes before it.
+ *
+ * Returns EINTR if the process is being killed.  Other signals don't end the
+ * wait, since callers don't expect that of open(2) on a disk.
+ */
+static int
+zvol_open_wait(void)
+{
+	(void) pause_sbt("zvolns", SBT_1MS, 0, 0);
+	return (curproc_sigkilled() ? SET_ERROR(EINTR) : 0);
+}
+
+/*
  * GEOM mode implementation
  */
 
@@ -278,8 +300,10 @@ retry:
 				mutex_exit(&zv->zv_state_lock);
 				rw_exit(&zv->zv_suspend_lock);
 				drop_suspend = B_FALSE;
-				kern_yield(PRI_USER);
+				err = zvol_open_wait();
 				g_topology_lock();
+				if (err)
+					return (err);
 				goto retry;
 			} else {
 				drop_namespace = B_TRUE;
@@ -981,7 +1005,9 @@ retry:
 				mutex_exit(&zv->zv_state_lock);
 				rw_exit(&zv->zv_suspend_lock);
 				drop_suspend = B_FALSE;
-				kern_yield(PRI_USER);
+				err = zvol_open_wait();
+				if (err)
+					return (err);
 				goto retry;
 			} else {
 				drop_namespace = B_TRUE;
