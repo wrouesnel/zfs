@@ -59,18 +59,21 @@ for PCT in 0 1 2 4 8 16 32 64 128 256 512 1024; do
 	log_must zpool create $TESTPOOL $VDEV log $SDEV
 
 	for i in {1..10}; do
-		log_must fio --rw write --sync 1 --directory "/$TESTPOOL" \
-		    --bs 8K --size 8K --name slog-test
+		log_pos fio --rw write --sync 1 --directory "/$TESTPOOL" \
+		    --bs 8K --size 8K --name slog-test || exit 1
 	done &
+	typeset fio_pid=$!
 
 	for i in {1..10}; do
-		log_must zpool offline $TESTPOOL $SDEV
-		log_must verify_slog_device $TESTPOOL $SDEV 'OFFLINE'
-		log_must zpool online $TESTPOOL $SDEV
-		log_must verify_slog_device $TESTPOOL $SDEV 'ONLINE'
+		log_pos zpool offline $TESTPOOL $SDEV || exit 1
+		log_pos verify_slog_device $TESTPOOL $SDEV 'OFFLINE' || exit 1
+		log_pos zpool online $TESTPOOL $SDEV || exit 1
+		log_pos verify_slog_device $TESTPOOL $SDEV 'ONLINE' || exit 1
 	done &
+	typeset zpool_pid=$!
 
-	wait
+	log_must wait $fio_pid
+	log_must wait $zpool_pid
 
 	log_must zpool destroy -f $TESTPOOL
 done
