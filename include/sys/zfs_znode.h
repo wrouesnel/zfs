@@ -117,15 +117,30 @@ extern "C" {
  * Persist zp->z_seq: mark z_has_seq and add SA_ZPL_SEQ to the caller's
  * bulk. No-op for legacy (non-SA-native) znodes. Chunked writers add
  * SA_ZPL_SEQ once before their loop and set z_has_seq per chunk instead.
+ *
+ * It is not added to a symlink. Boot loaders read the target from the bonus
+ * buffer only, and 8 more bytes there can move the target of a symlink with
+ * an xattr, such as an SELinux label, to the spill block. A symlink that
+ * already has the attribute keeps it. For the others, z_seq starts at
+ * ZFS_SYMLINK_SEQ() each time that the znode is loaded.
  */
 #define	ZFS_PERSIST_SEQ(zp, bulk, count) \
 { \
-	if ((zp)->z_is_sa) { \
+	if ((zp)->z_is_sa && ((zp)->z_has_seq || \
+	    ((zp)->z_mode & S_IFMT) != S_IFLNK)) { \
 		(zp)->z_has_seq = B_TRUE; \
 		SA_ADD_BULK_ATTR((bulk), (count), SA_ZPL_SEQ(ZTOZSB(zp)), \
 		    NULL, &(zp)->z_seq, 8); \
 	} \
 }
+
+/*
+ * The first z_seq of a symlink that has no SA_ZPL_SEQ: the time, so that it is
+ * above every value that was used before the znode was evicted, unless the
+ * clock was set back. An NFS client may see a change where there was none.
+ */
+#define	ZFS_SYMLINK_SEQ(now) \
+	((((uint64_t)(now).tv_sec + 1) << 32) + (now).tv_nsec)
 
 /*
  * Is ID ephemeral?

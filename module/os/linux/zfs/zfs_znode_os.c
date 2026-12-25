@@ -590,7 +590,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	 * is consumed). Absence means the file predates persistence: seed z_seq
 	 * above any cookie the pre-persistence code could have presented
 	 * ((ctime << 32) | low) so it stays monotonic across the upgrade; the
-	 * first modify migrates the file.
+	 * first modify migrates the file. Symlinks aren't migrated.
 	 */
 	if (zp->z_is_sa && sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
 	    &zp->z_seq, sizeof (zp->z_seq)) == 0) {
@@ -598,6 +598,10 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	} else {
 		zp->z_has_seq = B_FALSE;
 		zp->z_seq = (ctime[0] + 1) << 32;
+		if (S_ISLNK(mode)) {
+			gethrestime(&tmp_ts);
+			zp->z_seq = MAX(zp->z_seq, ZFS_SYMLINK_SEQ(tmp_ts));
+		}
 	}
 
 	zp->z_projid = projid;
