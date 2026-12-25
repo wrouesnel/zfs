@@ -4280,7 +4280,11 @@ function directory_diff # dir_a dir_b
 		filter=("grep" "-v" '^\..[.Tt]\+ ')
 	fi
 
-	diff="$(rsync "${args[@]}" "$dir_a/" "$dir_b/" | "${filter[@]}")"
+	if ! diff="$(rsync "${args[@]}" "$dir_a/" "$dir_b/")"; then
+		printf '%s\n' "$diff" "rsync failed"
+		return 2
+	fi
+	diff="$(printf '%s\n' "$diff" | "${filter[@]}")"
 	rv=0
 	if [ -n "$diff" ]; then
 		echo "$diff"
