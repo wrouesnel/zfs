@@ -3393,6 +3393,15 @@ livelist_delete_sync(void *arg, dmu_tx_t *tx)
 	if (spa_suspend_async_destroy(spa))
 		return;
 
+	/* What it still counts is the space of sublists that were lost. */
+	dsl_deadlist_t ll = { 0 };
+	uint64_t used, comp, uncomp;
+	VERIFY0(dsl_deadlist_open(&ll, mos, ll_obj));
+	dsl_deadlist_space(&ll, &used, &comp, &uncomp);
+	dsl_deadlist_close(&ll);
+	if (used != 0 || comp != 0 || uncomp != 0)
+		dsl_pool_leak_space(spa_get_dsl(spa), used, comp, uncomp, tx);
+
 	/* free the livelist and decrement the feature count */
 	VERIFY0(zap_remove_int(mos, zap_obj, ll_obj, tx));
 	dsl_deadlist_free(mos, ll_obj, tx);
@@ -3436,8 +3445,12 @@ spa_livelist_delete_cb(void *arg, zthr_t *z)
 		dle = dsl_deadlist_first(ll);
 		ASSERT3P(dle, !=, NULL);
 		bplist_create(&to_free);
-		int err = dsl_process_sub_livelist(&dle->dle_bpobj, &to_free,
-		    z, NULL);
+		int err = 0;
+		/* If the sublist was lost to damage, there is none to free. */
+		if (bpobj_is_open(&dle->dle_bpobj) && !ll->dl_lost) {
+			err = dsl_process_sub_livelist(&dle->dle_bpobj,
+			    &to_free, z, NULL);
+		}
 		if (err == 0) {
 			sublist_delete_arg_t sync_arg = {
 			    .spa = spa,

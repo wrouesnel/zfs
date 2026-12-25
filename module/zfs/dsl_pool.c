@@ -330,6 +330,8 @@ dsl_pool_open(dsl_pool_t *dp)
 	 */
 	(void) dsl_pool_open_special_dir(dp, LEAK_DIR_NAME,
 	    &dp->dp_leak_dir);
+	/* It may be, and dsl_deadlist_load_tree_sync() makes sure of this. */
+	dp->dp_space_inexact = (dp->dp_leak_dir != NULL);
 
 	if (spa_feature_is_active(dp->dp_spa, SPA_FEATURE_ASYNC_DESTROY)) {
 		err = zap_lookup(dp->dp_meta_objset, DMU_POOL_DIRECTORY_OBJECT,
@@ -457,6 +459,46 @@ dsl_pool_create_obsolete_bpobj(dsl_pool_t *dp, dmu_tx_t *tx)
 	VERIFY0(zap_add(dp->dp_meta_objset, DMU_POOL_DIRECTORY_OBJECT,
 	    DMU_POOL_OBSOLETE_BPOBJ, sizeof (uint64_t), 1, &obj, tx));
 	spa_feature_incr(dp->dp_spa, SPA_FEATURE_OBSOLETE_COUNTS, tx);
+}
+
+/*
+ * Create and open the pool's $LEAK dir, if it doesn't have one yet.
+ */
+void
+dsl_pool_open_leak_dir(dsl_pool_t *dp, dmu_tx_t *tx)
+{
+	ASSERT(dmu_tx_is_syncing(tx));
+	if (dp->dp_leak_dir != NULL)
+		return;
+
+	boolean_t held = dsl_pool_config_held_writer(dp);
+	if (!held)
+		rrw_enter(&dp->dp_config_rwlock, RW_WRITER, FTAG);
+	(void) dsl_dir_create_sync(dp, dp->dp_root_dir, LEAK_DIR_NAME, tx);
+	VERIFY0(dsl_pool_open_special_dir(dp, LEAK_DIR_NAME,
+	    &dp->dp_leak_dir));
+	/*
+	 * Keeping it open increases spa_minref, as for the free dir in
+	 * spa_sync_upgrades().  Otherwise the pool would be busy to export.
+	 */
+	dp->dp_spa->spa_minref += 3;
+	if (!held)
+		rrw_exit(&dp->dp_config_rwlock, FTAG);
+}
+
+/*
+ * Transfer space that was to be freed, but can't be, from the dp_free_dir to
+ * the dp_leak_dir.
+ */
+void
+dsl_pool_leak_space(dsl_pool_t *dp, uint64_t used, uint64_t comp,
+    uint64_t uncomp, dmu_tx_t *tx)
+{
+	dsl_pool_open_leak_dir(dp, tx);
+	dsl_dir_diduse_space(dp->dp_leak_dir, DD_USED_HEAD,
+	    used, comp, uncomp, tx);
+	dsl_dir_diduse_space(dp->dp_free_dir, DD_USED_HEAD,
+	    -used, -comp, -uncomp, tx);
 }
 
 void

@@ -280,7 +280,8 @@ bptree_iterate(objset_t *os, uint64_t obj, boolean_t free, bptree_itor_t func,
 
 	/* if all blocks are free there should be no used space */
 	if (ba.ba_phys->bt_begin == ba.ba_phys->bt_end) {
-		if (zfs_free_leak_on_eio) {
+		if (zfs_free_leak_on_eio ||
+		    dmu_objset_pool(os)->dp_space_inexact) {
 			ba.ba_phys->bt_bytes = 0;
 			ba.ba_phys->bt_comp = 0;
 			ba.ba_phys->bt_uncomp = 0;

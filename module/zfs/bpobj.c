@@ -84,6 +84,48 @@ bpobj_alloc(objset_t *os, int blocksize, dmu_tx_t *tx)
 	    DMU_OT_BPOBJ_HDR, size, tx));
 }
 
+/*
+ * Allocate a bpobj in place of one that was lost to damage (see
+ * dsl_deadlist_repair()).  It carries the space of the blocks that the lost
+ * one listed, but can't list them.  So that it isn't taken for an empty bpobj,
+ * it holds one embedded blkptr, which has no allocated space.
+ *
+ * When everything on the pool's free list has been freed, the space of such
+ * bpobjs is what remains (see dsl_process_async_destroys()).
+ */
+uint64_t
+bpobj_alloc_lost(objset_t *os, uint64_t used, uint64_t comp, uint64_t uncomp,
+    uint64_t birth, dmu_tx_t *tx)
+{
+	uint64_t obj = bpobj_alloc(os, SPA_OLD_MAXBLOCKSIZE, tx);
+	bpobj_t bpo;
+	blkptr_t bp;
+
+	BP_ZERO(&bp);
+	BP_SET_EMBEDDED(&bp, B_TRUE);
+	BPE_SET_ETYPE(&bp, BP_EMBEDDED_TYPE_DATA);
+	BPE_SET_LSIZE(&bp, 1);
+	BPE_SET_PSIZE(&bp, 1);
+	BP_SET_COMPRESS(&bp, ZIO_COMPRESS_OFF);
+	BP_SET_TYPE(&bp, DMU_OT_NONE);
+	BP_SET_BYTEORDER(&bp, ZFS_HOST_BYTEORDER);
+	BP_SET_LOGICAL_BIRTH(&bp, birth);
+
+	VERIFY0(bpobj_open(&bpo, os, obj));
+	bpobj_enqueue(&bpo, &bp, B_FALSE, tx);
+	mutex_enter(&bpo.bpo_lock);
+	ASSERT0(bpo.bpo_phys->bpo_bytes);
+	ASSERT0(bpo.bpo_phys->bpo_comp);
+	ASSERT0(bpo.bpo_phys->bpo_uncomp);
+	ASSERT(bpo.bpo_havecomp);
+	bpo.bpo_phys->bpo_bytes = used;
+	bpo.bpo_phys->bpo_comp = comp;
+	bpo.bpo_phys->bpo_uncomp = uncomp;
+	mutex_exit(&bpo.bpo_lock);
+	bpobj_close(&bpo);
+	return (obj);
+}
+
 void
 bpobj_free(objset_t *os, uint64_t obj, dmu_tx_t *tx)
 {
@@ -137,23 +179,28 @@ out:
 	VERIFY3U(0, ==, dmu_object_free(os, obj, tx));
 }
 
+/*
+ * Returns EINVAL if the object isn't a bpobj.
+ */
 int
 bpobj_open(bpobj_t *bpo, objset_t *os, uint64_t object)
 {
 	dmu_object_info_t doi;
 	int err;
 
+	if (object == 0)
+		return (SET_ERROR(EINVAL));
 	err = dmu_object_info(os, object, &doi);
 	if (err)
 		return (err);
+	if (doi.doi_type != DMU_OT_BPOBJ ||
+	    doi.doi_bonus_type != DMU_OT_BPOBJ_HDR)
+		return (SET_ERROR(EINVAL));
 
 	memset(bpo, 0, sizeof (*bpo));
 
 	ASSERT0P(bpo->bpo_dbuf);
 	ASSERT0P(bpo->bpo_phys);
-	ASSERT(object != 0);
-	ASSERT3U(doi.doi_type, ==, DMU_OT_BPOBJ);
-	ASSERT3U(doi.doi_bonus_type, ==, DMU_OT_BPOBJ_HDR);
 
 	err = dmu_bonus_hold(os, object, bpo, &bpo->bpo_dbuf);
 	if (err)
@@ -174,6 +221,17 @@ boolean_t
 bpobj_is_open(const bpobj_t *bpo)
 {
 	return (bpo->bpo_object != 0);
+}
+
+/*
+ * Does this error from bpobj_open() mean that the bpobj is gone for good?
+ * The object may be free, something else, or inside a multi-slot dnode
+ * (EEXIST).  Others, such as EIO, may be transient.
+ */
+boolean_t
+bpobj_error_is_lost(int error)
+{
+	return (error == ENOENT || error == EINVAL || error == EEXIST);
 }
 
 void
@@ -402,13 +460,14 @@ bpobj_iterate_impl(bpobj_t *initial_bpo, bpobj_itor_t func, void *arg,
 		 */
 		if (bpi->bpi_unprocessed_subobjs == 0) {
 			/*
-			 * If there are no entries, there should
-			 * be no bytes.
+			 * If there are no entries, there should be no
+			 * bytes, other than those of lost bpobjs (see
+			 * bpobj_alloc_lost()).
 			 */
 			if (bpobj_is_empty_impl(bpo)) {
-				ASSERT0(bpo->bpo_phys->bpo_bytes);
-				ASSERT0(bpo->bpo_phys->bpo_comp);
-				ASSERT0(bpo->bpo_phys->bpo_uncomp);
+				ASSERT3S(bpo->bpo_phys->bpo_bytes, >=, 0);
+				ASSERT3S(bpo->bpo_phys->bpo_comp, >=, 0);
+				ASSERT3S(bpo->bpo_phys->bpo_uncomp, >=, 0);
 			}
 
 			/* The initial_bpo has no parent and is not closed. */

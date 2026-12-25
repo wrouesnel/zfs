@@ -43,6 +43,8 @@ typedef struct dsl_deadlist {
 	avl_tree_t dl_cache; /* contains dsl_deadlist_cache_entry_t */
 	boolean_t dl_havetree;
 	boolean_t dl_havecache;
+	boolean_t dl_lost;	/* damaged: no entry can be trusted */
+	boolean_t dl_mismatch;	/* dl_lost, and nor can the entries' sizes */
 	struct dmu_buf *dl_dbuf;
 	dsl_deadlist_phys_t *dl_phys;
 	kmutex_t dl_lock;
@@ -64,7 +66,7 @@ typedef struct dsl_deadlist_cache_entry {
 typedef struct dsl_deadlist_entry {
 	avl_node_t dle_node;
 	uint64_t dle_mintxg;
-	bpobj_t dle_bpobj;
+	bpobj_t dle_bpobj;	/* not open if it was lost to damage */
 } dsl_deadlist_entry_t;
 
 typedef struct livelist_condense_entry {
@@ -111,6 +113,8 @@ int dsl_process_sub_livelist(bpobj_t *bpobj, struct bplist *to_free,
 void dsl_deadlist_clear_entry(dsl_deadlist_entry_t *dle, dsl_deadlist_t *dl,
     dmu_tx_t *tx);
 void dsl_deadlist_discard_tree(dsl_deadlist_t *dl);
+void dsl_deadlist_repair(dsl_deadlist_t *dl, dmu_tx_t *tx);
+boolean_t dsl_deadlist_has_lost(dsl_deadlist_t *dl);
 
 #ifdef	__cplusplus
 }

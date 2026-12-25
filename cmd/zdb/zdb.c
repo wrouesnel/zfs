@@ -257,6 +257,12 @@ sublivelist_verify_func(void *args, dsl_deadlist_entry_t *dle)
 	int err;
 	struct sublivelist_verify *sv = args;
 
+	if (!bpobj_is_open(&dle->dle_bpobj)) {
+		(void) printf("\tERROR: sublivelist %llu is missing\n",
+		    (longlong_t)dle->dle_mintxg);
+		corruption_found = B_TRUE;
+		return (0);
+	}
 	zfs_btree_create(&sv->sv_pair, sublivelist_block_refcnt_compare, NULL,
 	    sizeof (sublivelist_verify_block_refcnt_t));
 
@@ -3785,7 +3791,8 @@ dsl_deadlist_entry_count_refd(void *arg, dsl_deadlist_entry_t *dle)
 {
 	spa_t *spa = arg;
 	uint64_t empty_bpobj = spa->spa_dsl_pool->dp_empty_bpobj;
-	if (dle->dle_bpobj.bpo_object != empty_bpobj)
+	if (bpobj_is_open(&dle->dle_bpobj) &&
+	    dle->dle_bpobj.bpo_object != empty_bpobj)
 		bpobj_count_refd(&dle->dle_bpobj);
 	return (0);
 }
@@ -3794,6 +3801,11 @@ static int
 dsl_deadlist_entry_dump(void *arg, dsl_deadlist_entry_t *dle)
 {
 	ASSERT0P(arg);
+	if (!bpobj_is_open(&dle->dle_bpobj)) {
+		(void) printf("mintxg %llu -> obj missing\n",
+		    (longlong_t)dle->dle_mintxg);
+		return (0);
+	}
 	if (dump_opt['d'] >= 5) {
 		char buf[128];
 		(void) snprintf(buf, sizeof (buf),
@@ -3848,6 +3860,10 @@ dump_blkptr_list(dsl_deadlist_t *dl, const char *name)
 	zdb_nicenum(avl_numnodes(&dl->dl_tree), entries, sizeof (entries));
 	(void) printf("\n    %s: %s (%s/%s comp), %s entries\n",
 	    name, bytes, comp, uncomp, entries);
+	if (dl->dl_mismatch) {
+		(void) printf("\tERROR: the entries don't add up to this\n");
+		corruption_found = B_TRUE;
+	}
 
 	if (dump_opt['d'] < 4)
 		return;
@@ -8058,6 +8074,8 @@ livelist_entry_count_blocks_cb(void *args, dsl_deadlist_entry_t *dle)
 {
 	zdb_cb_t *zbc = args;
 	bplist_t blks;
+	if (!bpobj_is_open(&dle->dle_bpobj))
+		return (0);
 	bplist_create(&blks);
 	/* determine which blocks have been alloc'd but not freed */
 	VERIFY0(dsl_process_sub_livelist(&dle->dle_bpobj, &blks, NULL, NULL));

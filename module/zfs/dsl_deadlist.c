@@ -42,6 +42,49 @@
  */
 
 /*
+ * Lost bpobjs
+ * ===========
+ *
+ * Damage can leave a deadlist entry that names an object which no longer
+ * exists, or isn't a bpobj.  The blocks that the bpobj listed are then
+ * unknown, but how much space they take isn't: it is what dl_phys counts
+ * beyond the entries that can be read.  That, and the entry's key, are all that
+ * snapshots, clones, promotes and destroys need until the blocks are to be
+ * freed.
+ *
+ * An entry can also name a bpobj that isn't its own: once the lost one's number
+ * is free, the pool can use it again, before anything loads the deadlist.
+ * Using that bpobj would free blocks that another dataset still needs.  But
+ * dl_phys then no longer agrees with the entries.  The two are always changed
+ * together, by the same amounts, so any difference is damage
+ * (dsl_deadlist_check_space()).  It can't be seen if nothing else is wrong with
+ * the deadlist and the wrong bpobj has exactly the lost one's space.
+ *
+ * Neither a difference nor a lost entry tells whether the other entries are
+ * right.  So the first tx that uses a damaged deadlist repairs all of it
+ * (dsl_deadlist_repair()): a new bpobj, which lists no blocks but carries their
+ * space, takes the place of each (bpobj_alloc_lost()).  The old ones are
+ * neither used nor freed.  From then on the entries are like any others.  When
+ * a destroy moves them to the pool's free list, nothing is freed for them, and
+ * their space goes to the pool's "leaked" property once the rest of the list
+ * has been freed (dsl_process_async_destroys()).
+ *
+ * ZFS versions without this code can use a repaired pool.  But if they destroy
+ * the snapshots that hold the lost blocks, the space stays on the free list,
+ * and dsl_scan_active() keeps their txg_sync busy until a version with this
+ * code imports the pool.
+ *
+ * If a deadlist has several lost entries, only their total is known, and the
+ * oldest one gets all of it.  If the entries hold more than dl_phys counts, the
+ * oldest one gets everything.  Which snapshots the space is counted for can
+ * then be wrong, but no block is freed for it.  dp_space_inexact says that this
+ * may be so; space that is left over in the end is leaked.
+ *
+ * A livelist isn't repaired but dropped, since it only makes destroying the
+ * clone faster (dsl_dir_drop_lost_livelist()).
+ */
+
+/*
  * Livelist Overview
  * ================
  *
@@ -120,6 +163,78 @@ dsl_deadlist_cache_compare(const void *arg1, const void *arg2)
 	return (TREE_CMP(dlce1->dlce_mintxg, dlce2->dlce_mintxg));
 }
 
+static void dsl_deadlist_load_cache(dsl_deadlist_t *dl);
+
+/*
+ * Turn the space of dl's readable entries into the space that dl counts
+ * beyond them, which is that of the lost ones.
+ */
+static void
+dsl_deadlist_unlisted(const dsl_deadlist_t *dl, uint64_t *used, uint64_t *comp,
+    uint64_t *uncomp)
+{
+	const dsl_deadlist_phys_t *dlp = dl->dl_phys;
+
+	*used = dlp->dl_used - MIN(*used, dlp->dl_used);
+	*comp = dlp->dl_comp - MIN(*comp, dlp->dl_comp);
+	*uncomp = dlp->dl_uncomp - MIN(*uncomp, dlp->dl_uncomp);
+}
+
+/*
+ * Called when a deadlist entry's bpobj can't be opened.  Returns if it is lost
+ * (see "Lost bpobjs" above).
+ */
+static void
+dsl_deadlist_bpobj_lost(dsl_deadlist_t *dl, uint64_t mintxg, uint64_t obj,
+    int error)
+{
+	if (!bpobj_error_is_lost(error))
+		VERIFY0(error);
+	zfs_dbgmsg("pool %s: deadlist %llu entry %llu: bpobj %llu is lost "
+	    "(error %d)", spa_name(dmu_objset_spa(dl->dl_os)),
+	    (u_longlong_t)dl->dl_object, (u_longlong_t)mintxg,
+	    (u_longlong_t)obj, error);
+	if (dl->dl_lost)	/* not the first one */
+		dmu_objset_pool(dl->dl_os)->dp_space_inexact = B_TRUE;
+	dl->dl_lost = B_TRUE;
+}
+
+/*
+ * Compare the space of the entries that could be opened with what dl counts
+ * (see "Lost bpobjs" above).
+ */
+static void
+dsl_deadlist_check_space(dsl_deadlist_t *dl, uint64_t used, uint64_t comp,
+    uint64_t uncomp)
+{
+	const dsl_deadlist_phys_t *dlp = dl->dl_phys;
+
+	if (used == dlp->dl_used && comp == dlp->dl_comp &&
+	    uncomp == dlp->dl_uncomp)
+		return;
+	if (!dl->dl_lost || used != 0) {
+		/*
+		 * Even if a lost entry explains the difference, the size of
+		 * each of the others may be wrong.
+		 */
+		dmu_objset_pool(dl->dl_os)->dp_space_inexact = B_TRUE;
+	}
+	if (dl->dl_lost && used <= dlp->dl_used && comp <= dlp->dl_comp &&
+	    uncomp <= dlp->dl_uncomp)
+		return;
+	zfs_dbgmsg("pool %s: deadlist %llu counts %llu/%llu/%llu bytes, but "
+	    "its entries have %llu/%llu/%llu; not using them",
+	    spa_name(dmu_objset_spa(dl->dl_os)), (u_longlong_t)dl->dl_object,
+	    (u_longlong_t)dlp->dl_used, (u_longlong_t)dlp->dl_comp,
+	    (u_longlong_t)dlp->dl_uncomp, (u_longlong_t)used,
+	    (u_longlong_t)comp, (u_longlong_t)uncomp);
+	dl->dl_lost = dl->dl_mismatch = B_TRUE;
+}
+
+/*
+ * The bpobjs of lost entries are left closed.  dsl_deadlist_load_tree_sync()
+ * replaces them.
+ */
 static void
 dsl_deadlist_load_tree(dsl_deadlist_t *dl)
 {
@@ -150,6 +265,7 @@ dsl_deadlist_load_tree(dsl_deadlist_t *dl)
 	if (dl->dl_havetree)
 		return;
 
+	dl->dl_lost = dl->dl_mismatch = B_FALSE;
 	za = zap_attribute_alloc();
 	avl_create(&dl->dl_tree, dsl_deadlist_compare,
 	    sizeof (dsl_deadlist_entry_t),
@@ -174,12 +290,157 @@ dsl_deadlist_load_tree(dsl_deadlist_t *dl)
 	zap_cursor_fini(&zc);
 	zap_attribute_free(za);
 
+	uint64_t used = 0, comp = 0, uncomp = 0;
 	for (dsl_deadlist_entry_t *dle = avl_first(&dl->dl_tree);
 	    dle != NULL; dle = AVL_NEXT(&dl->dl_tree, dle)) {
-		VERIFY0(bpobj_open(&dle->dle_bpobj, dl->dl_os,
-		    dle->dle_bpobj.bpo_object));
+		uint64_t obj = dle->dle_bpobj.bpo_object;
+		uint64_t u, c, uc;
+		error = bpobj_open(&dle->dle_bpobj, dl->dl_os, obj);
+		if (error != 0) {
+			dsl_deadlist_bpobj_lost(dl, dle->dle_mintxg, obj,
+			    error);
+			dle->dle_bpobj.bpo_object = 0;
+		} else {
+			VERIFY0(bpobj_space(&dle->dle_bpobj, &u, &c, &uc));
+			used += u;
+			comp += c;
+			uncomp += uc;
+		}
 	}
+	dsl_deadlist_check_space(dl, used, comp, uncomp);
 	dl->dl_havetree = B_TRUE;
+}
+
+/*
+ * Load the tree to modify the deadlist, and replace any lost bpobjs: the
+ * oldest lost entry gets one that carries all of the lost space.
+ */
+static void
+dsl_deadlist_load_tree_sync(dsl_deadlist_t *dl, dmu_tx_t *tx)
+{
+	dsl_deadlist_load_tree(dl);
+	if (!dl->dl_lost)
+		return;
+
+	spa_t *spa = dmu_objset_spa(dl->dl_os);
+	dsl_deadlist_entry_t *first = NULL;
+	uint64_t used = 0, comp = 0, uncomp = 0;
+	uint64_t total = dl->dl_phys->dl_used, mintxg = 0;
+	int replaced = 0;
+
+	ASSERT(dmu_tx_is_syncing(tx));
+	for (dsl_deadlist_entry_t *dle = avl_first(&dl->dl_tree);
+	    dle != NULL; dle = AVL_NEXT(&dl->dl_tree, dle)) {
+		uint64_t u, c, uc;
+		/* If their sizes are wrong too, the first gets all. */
+		if (dl->dl_mismatch && dle->dle_bpobj.bpo_object !=
+		    dmu_objset_pool(dl->dl_os)->dp_empty_bpobj) {
+			if (first != NULL)
+				spa_get_dsl(spa)->dp_space_inexact = B_TRUE;
+			first = dle;
+			bpobj_close(&dle->dle_bpobj);
+		}
+		if (bpobj_is_open(&dle->dle_bpobj)) {
+			VERIFY0(bpobj_space(&dle->dle_bpobj, &u, &c, &uc));
+			used += u;
+			comp += c;
+			uncomp += uc;
+		}
+	}
+	dsl_deadlist_unlisted(dl, &used, &comp, &uncomp);
+	if (dl->dl_mismatch && first == NULL &&
+	    avl_numnodes(&dl->dl_tree) != 0) {
+		/* All are the shared empty one: the space needs an entry. */
+		first = avl_first(&dl->dl_tree);
+		bpobj_close(&first->dle_bpobj);
+		bpobj_decr_empty(dl->dl_os, tx);
+	}
+	first = NULL;
+	/* Its $LEAK dir tells later imports that the pool may be inexact. */
+	if (spa_get_dsl(spa)->dp_space_inexact)
+		dsl_pool_open_leak_dir(spa_get_dsl(spa), tx);
+
+	for (dsl_deadlist_entry_t *dle = avl_first(&dl->dl_tree);
+	    dle != NULL; dle = AVL_NEXT(&dl->dl_tree, dle)) {
+		uint64_t obj;
+		uint64_t u = 0, c = 0, uc = 0;
+		if (bpobj_is_open(&dle->dle_bpobj)) {
+			if (dle->dle_bpobj.bpo_object ==
+			    dmu_objset_pool(dl->dl_os)->dp_empty_bpobj)
+				continue;
+			/* It may be another dataset's, so it isn't freed. */
+			VERIFY0(bpobj_space(&dle->dle_bpobj, &u, &c, &uc));
+			bpobj_close(&dle->dle_bpobj);
+		} else if (first == NULL) {
+			first = dle;
+			u = used;
+			c = comp;
+			uc = uncomp;
+		}
+		if (u != 0 || c != 0 || uc != 0) {
+			obj = bpobj_alloc_lost(dl->dl_os, u, c, uc,
+			    dle->dle_mintxg + 1, tx);
+		} else {
+			obj = bpobj_alloc_empty(dl->dl_os,
+			    SPA_OLD_MAXBLOCKSIZE, tx);
+		}
+		VERIFY0(bpobj_open(&dle->dle_bpobj, dl->dl_os, obj));
+		VERIFY0(zap_update_int_key(dl->dl_os, dl->dl_object,
+		    dle->dle_mintxg, obj, tx));
+		if (replaced++ == 0)
+			mintxg = dle->dle_mintxg;
+	}
+	spa_history_log_internal(spa, "deadlist repaired", tx,
+	    "deadlist=%llu mintxg=%llu entries=%d bytes=%llu%s",
+	    (u_longlong_t)dl->dl_object, (u_longlong_t)mintxg, replaced,
+	    (u_longlong_t)total, dl->dl_mismatch ? " mismatch" : "");
+	dl->dl_lost = dl->dl_mismatch = B_FALSE;
+	if (total == 0)
+		return;
+
+	/* The kernel log cuts messages at 255 characters. */
+	cmn_err(CE_WARN, "pool '%s': repaired deadlist %llu: its list of %llu "
+	    "bytes of dead blocks was damaged. They count as leaked once the "
+	    "snapshots after txg %llu that hold them are destroyed.",
+	    spa_name(spa), (u_longlong_t)dl->dl_object, (u_longlong_t)total,
+	    (u_longlong_t)mintxg);
+	cmn_err(CE_WARN, "pool '%s': DON'T destroy those snapshots on a ZFS "
+	    "version without this repair: the pool would then write "
+	    "continuously, even when idle, until a version with it imports "
+	    "the pool. See \"leaked\" in zpoolprops(7).", spa_name(spa));
+}
+
+/*
+ * Replace any lost bpobjs now.  A caller that uses the space of ranges of a
+ * deadlist (dsl_deadlist_space_range()), or merges it into another by its
+ * object number, does this first.
+ */
+void
+dsl_deadlist_repair(dsl_deadlist_t *dl, dmu_tx_t *tx)
+{
+	ASSERT(dsl_deadlist_is_open(dl));
+	if (dl->dl_oldfmt)
+		return;
+	mutex_enter(&dl->dl_lock);
+	/* The cache is faster to load, and enough to see if any is lost. */
+	if (!dl->dl_havetree)
+		dsl_deadlist_load_cache(dl);
+	if (dl->dl_lost)
+		dsl_deadlist_load_tree_sync(dl, tx);
+	mutex_exit(&dl->dl_lock);
+}
+
+boolean_t
+dsl_deadlist_has_lost(dsl_deadlist_t *dl)
+{
+	ASSERT(dsl_deadlist_is_open(dl));
+	if (dl->dl_oldfmt)
+		return (B_FALSE);
+	mutex_enter(&dl->dl_lock);
+	dsl_deadlist_load_tree(dl);
+	boolean_t lost = dl->dl_lost;
+	mutex_exit(&dl->dl_lock);
+	return (lost);
 }
 
 /*
@@ -211,6 +472,7 @@ dsl_deadlist_load_cache(dsl_deadlist_t *dl)
 
 	uint64_t empty_bpobj = dmu_objset_pool(dl->dl_os)->dp_empty_bpobj;
 
+	dl->dl_lost = dl->dl_mismatch = B_FALSE;
 	avl_create(&dl->dl_cache, dsl_deadlist_cache_compare,
 	    sizeof (dsl_deadlist_cache_entry_t),
 	    offsetof(dsl_deadlist_cache_entry_t, dlce_node));
@@ -218,7 +480,8 @@ dsl_deadlist_load_cache(dsl_deadlist_t *dl)
 	for (zap_cursor_init(&zc, dl->dl_os, dl->dl_object);
 	    (error = zap_cursor_retrieve(&zc, za)) == 0;
 	    zap_cursor_advance(&zc)) {
-		if (za->za_first_integer == empty_bpobj)
+		/* empty_bpobj is 0 if the pool has none; 0 is a lost entry. */
+		if (za->za_first_integer == empty_bpobj && empty_bpobj != 0)
 			continue;
 		dsl_deadlist_cache_entry_t *dlce =
 		    kmem_zalloc(sizeof (*dlce), KM_SLEEP);
@@ -237,14 +500,44 @@ dsl_deadlist_load_cache(dsl_deadlist_t *dl)
 	zap_cursor_fini(&zc);
 	zap_attribute_free(za);
 
+	dsl_deadlist_cache_entry_t *first_lost = NULL;
+	uint64_t used = 0, comp = 0, uncomp = 0;
 	for (dsl_deadlist_cache_entry_t *dlce = avl_first(&dl->dl_cache);
 	    dlce != NULL; dlce = AVL_NEXT(&dl->dl_cache, dlce)) {
 		bpobj_t bpo;
-		VERIFY0(bpobj_open(&bpo, dl->dl_os, dlce->dlce_bpobj));
+		error = bpobj_open(&bpo, dl->dl_os, dlce->dlce_bpobj);
+		if (error != 0) {
+			dsl_deadlist_bpobj_lost(dl, dlce->dlce_mintxg,
+			    dlce->dlce_bpobj, error);
+			if (first_lost == NULL)
+				first_lost = dlce;
+			continue;
+		}
 
 		VERIFY0(bpobj_space(&bpo,
 		    &dlce->dlce_bytes, &dlce->dlce_comp, &dlce->dlce_uncomp));
 		bpobj_close(&bpo);
+		used += dlce->dlce_bytes;
+		comp += dlce->dlce_comp;
+		uncomp += dlce->dlce_uncomp;
+	}
+	dsl_deadlist_check_space(dl, used, comp, uncomp);
+	if (dl->dl_mismatch) {
+		used = comp = uncomp = 0;
+		first_lost = avl_first(&dl->dl_cache);
+		for (dsl_deadlist_cache_entry_t *dlce = first_lost;
+		    dlce != NULL; dlce = AVL_NEXT(&dl->dl_cache, dlce)) {
+			dlce->dlce_bytes = 0;
+			dlce->dlce_comp = 0;
+			dlce->dlce_uncomp = 0;
+		}
+	}
+	if (first_lost != NULL) {
+		/* As dsl_deadlist_load_tree_sync() will record it. */
+		dsl_deadlist_unlisted(dl, &used, &comp, &uncomp);
+		first_lost->dlce_bytes = used;
+		first_lost->dlce_comp = comp;
+		first_lost->dlce_uncomp = uncomp;
 	}
 	dl->dl_havecache = B_TRUE;
 }
@@ -270,6 +563,7 @@ dsl_deadlist_discard_tree(dsl_deadlist_t *dl)
 	avl_destroy(&dl->dl_tree);
 
 	dl->dl_havetree = B_FALSE;
+	dl->dl_lost = dl->dl_mismatch = B_FALSE;
 	mutex_exit(&dl->dl_lock);
 }
 
@@ -318,6 +612,7 @@ dsl_deadlist_open(dsl_deadlist_t *dl, objset_t *os, uint64_t object)
 		dl->dl_phys = dl->dl_dbuf->db_data;
 		dl->dl_havetree = B_FALSE;
 		dl->dl_havecache = B_FALSE;
+		dl->dl_lost = dl->dl_mismatch = B_FALSE;
 	}
 
 	mutex_init(&dl->dl_lock, NULL, MUTEX_DEFAULT, NULL);
@@ -395,15 +690,33 @@ dsl_deadlist_free(objset_t *os, uint64_t dlobj, dmu_tx_t *tx)
 		return;
 	}
 
+	/* If it's damaged, a bpobj may be another dataset's. */
+	dsl_deadlist_t dl = { 0 };
+	VERIFY0(dsl_deadlist_open(&dl, os, dlobj));
+	mutex_enter(&dl.dl_lock);
+	dsl_deadlist_load_cache(&dl);
+	boolean_t lost = dl.dl_lost;
+	mutex_exit(&dl.dl_lock);
+	dsl_deadlist_close(&dl);
+
 	za = zap_attribute_alloc();
 	for (zap_cursor_init(&zc, os, dlobj);
 	    (error = zap_cursor_retrieve(&zc, za)) == 0;
 	    zap_cursor_advance(&zc)) {
 		uint64_t obj = za->za_first_integer;
-		if (obj == dmu_objset_pool(os)->dp_empty_bpobj)
+		bpobj_t bpo;
+		int err;
+		if (obj == dmu_objset_pool(os)->dp_empty_bpobj && obj != 0) {
 			bpobj_decr_empty(os, tx);
-		else
+		} else if (lost) {
+			continue;
+		} else if ((err = bpobj_open(&bpo, os, obj)) == 0) {
+			bpobj_close(&bpo);
 			bpobj_free(os, obj, tx);
+		} else {
+			/* If the bpobj was lost, there is nothing to free. */
+			VERIFY(bpobj_error_is_lost(err));
+		}
 	}
 	VERIFY3U(error, ==, ENOENT);
 	zap_cursor_fini(&zc);
@@ -471,7 +784,7 @@ dsl_deadlist_insert(dsl_deadlist_t *dl, const blkptr_t *bp, boolean_t bp_freed,
 	}
 
 	mutex_enter(&dl->dl_lock);
-	dsl_deadlist_load_tree(dl);
+	dsl_deadlist_load_tree_sync(dl, tx);
 
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 
@@ -532,7 +845,7 @@ dsl_deadlist_add_key(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 	dle->dle_mintxg = mintxg;
 
 	mutex_enter(&dl->dl_lock);
-	dsl_deadlist_load_tree(dl);
+	dsl_deadlist_load_tree_sync(dl, tx);
 
 	obj = bpobj_alloc_empty(dl->dl_os, SPA_OLD_MAXBLOCKSIZE, tx);
 	VERIFY0(bpobj_open(&dle->dle_bpobj, dl->dl_os, obj));
@@ -555,7 +868,7 @@ dsl_deadlist_remove_key(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 	if (dl->dl_oldfmt)
 		return;
 	mutex_enter(&dl->dl_lock);
-	dsl_deadlist_load_tree(dl);
+	dsl_deadlist_load_tree_sync(dl, tx);
 
 	dle_tofind.dle_mintxg = mintxg;
 	dle = avl_find(&dl->dl_tree, &dle_tofind, NULL);
@@ -598,6 +911,14 @@ dsl_deadlist_remove_entry(dsl_deadlist_t *dl, uint64_t mintxg, dmu_tx_t *tx)
 
 	avl_remove(&dl->dl_tree, dle);
 	VERIFY0(zap_remove_int(os, dl->dl_object, mintxg, tx));
+	if (!bpobj_is_open(&dle->dle_bpobj) || (dl->dl_lost &&
+	    dle->dle_bpobj.bpo_object != dmu_objset_pool(os)->dp_empty_bpobj)) {
+		/* It can't be trusted.  dl keeps the space of its blocks. */
+		bpobj_close(&dle->dle_bpobj);
+		kmem_free(dle, sizeof (*dle));
+		mutex_exit(&dl->dl_lock);
+		return;
+	}
 	VERIFY0(bpobj_space(&dle->dle_bpobj, &used, &comp, &uncomp));
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 	dl->dl_phys->dl_used -= used;
@@ -719,7 +1040,7 @@ dsl_deadlist_clone(dsl_deadlist_t *dl, uint64_t maxtxg,
 	}
 
 	mutex_enter(&dl->dl_lock);
-	dsl_deadlist_load_tree(dl);
+	dsl_deadlist_load_tree_sync(dl, tx);
 
 	for (dle = avl_first(&dl->dl_tree); dle;
 	    dle = AVL_NEXT(&dl->dl_tree, dle)) {
@@ -815,7 +1136,7 @@ dsl_deadlist_insert_bpobj(dsl_deadlist_t *dl, uint64_t obj, uint64_t birth,
 	VERIFY0(bpobj_space(&bpo, &used, &comp, &uncomp));
 	bpobj_close(&bpo);
 
-	dsl_deadlist_load_tree(dl);
+	dsl_deadlist_load_tree_sync(dl, tx);
 
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
 	dl->dl_phys->dl_used += used;
@@ -861,7 +1182,7 @@ dsl_deadlist_insert_cb(void *arg, const blkptr_t *bp, boolean_t bp_freed,
 
 /*
  * Merge the deadlist pointed to by 'obj' into dl.  obj will be left as
- * an empty deadlist.
+ * an empty deadlist.  The caller has repaired it (dsl_deadlist_repair()).
  */
 void
 dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, dmu_tx_t *tx)
@@ -886,6 +1207,7 @@ dsl_deadlist_merge(dsl_deadlist_t *dl, uint64_t obj, dmu_tx_t *tx)
 	pza = zap_attribute_alloc();
 
 	mutex_enter(&dl->dl_lock);
+	dsl_deadlist_load_tree_sync(dl, tx);
 	/*
 	 * Prefetch up to 128 deadlists first and then more as we progress.
 	 * The limit is a balance between ARC use and diminishing returns.
@@ -940,7 +1262,7 @@ dsl_deadlist_move_bpobj(dsl_deadlist_t *dl, bpobj_t *bpo, uint64_t mintxg,
 
 	mutex_enter(&dl->dl_lock);
 	dmu_buf_will_dirty(dl->dl_dbuf, tx);
-	dsl_deadlist_load_tree(dl);
+	dsl_deadlist_load_tree_sync(dl, tx);
 
 	dle_tofind.dle_mintxg = mintxg;
 	dle = avl_find(&dl->dl_tree, &dle_tofind, &where);

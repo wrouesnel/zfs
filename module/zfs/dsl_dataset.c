@@ -1419,7 +1419,8 @@ dsl_dataset_recalc_head_uniq(dsl_dataset_t *ds)
 
 	dsl_deadlist_space(&ds->ds_deadlist, &dlused, &dlcomp, &dluncomp);
 
-	ASSERT3U(dlused, <=, mrs_used);
+	ASSERT(dlused <= mrs_used || ds->ds_dir->dd_pool->dp_space_inexact);
+	dlused = MIN(dlused, mrs_used);
 	dsl_dataset_phys(ds)->ds_unique_bytes =
 	    dsl_dataset_phys(ds)->ds_referenced_bytes - (mrs_used - dlused);
 
@@ -2361,7 +2362,8 @@ dsl_dataset_apply_deltas(dsl_dataset_t *ds, dmu_tx_t *tx)
 	mutex_enter(&ds->ds_lock);
 	delta = parent_delta(ds, uniq);
 	ASSERT(uniq >= 0 || dsp->ds_unique_bytes >= (uint64_t)-uniq ||
-	    !DS_UNIQUE_IS_ACCURATE(ds));
+	    !DS_UNIQUE_IS_ACCURATE(ds) ||
+	    ds->ds_dir->dd_pool->dp_space_inexact);
 	ASSERT(ref >= 0 || dsp->ds_referenced_bytes >= (uint64_t)-ref);
 	ASSERT(rcomp >= 0 || dsp->ds_compressed_bytes >= (uint64_t)-rcomp);
 	ASSERT(runcomp >= 0 ||
@@ -2369,7 +2371,11 @@ dsl_dataset_apply_deltas(dsl_dataset_t *ds, dmu_tx_t *tx)
 	dsp->ds_referenced_bytes += ref;
 	dsp->ds_compressed_bytes += rcomp;
 	dsp->ds_uncompressed_bytes += runcomp;
-	dsp->ds_unique_bytes += uniq;
+	if (uniq < 0 && dsp->ds_unique_bytes < (uint64_t)-uniq &&
+	    ds->ds_dir->dd_pool->dp_space_inexact)
+		dsp->ds_unique_bytes = 0;
+	else
+		dsp->ds_unique_bytes += uniq;
 	mutex_exit(&ds->ds_lock);
 
 	if (prev_uniq != 0) {
@@ -2402,6 +2408,7 @@ dsl_dataset_sync_done(dsl_dataset_t *ds, dmu_tx_t *tx)
 	bplist_iterate(&ds->ds_pending_deadlist,
 	    dsl_deadlist_insert_alloc_cb, &ds->ds_deadlist, tx);
 
+	dsl_dir_drop_lost_livelist(ds->ds_dir, tx);
 	if (dsl_deadlist_is_open(&ds->ds_dir->dd_livelist)) {
 		dsl_flush_pending_livelist(ds, tx);
 		if (dsl_livelist_should_disable(ds)) {
@@ -4005,16 +4012,16 @@ dsl_dataset_promote_sync(void *arg, dmu_tx_t *tx)
 
 	delta = ddpa->cloneusedsnap -
 	    dsl_dir_phys(dd)->dd_used_breakdown[DD_USED_SNAP];
-	ASSERT3S(delta, >=, 0);
-	ASSERT3U(ddpa->used, >=, delta);
+	ASSERT(delta >= 0 || dp->dp_space_inexact);
+	ASSERT(ddpa->used >= delta || dp->dp_space_inexact);
 	dsl_dir_diduse_space(dd, DD_USED_SNAP, delta, 0, 0, tx);
 	dsl_dir_diduse_space(dd, DD_USED_HEAD,
 	    ddpa->used - delta, ddpa->comp, ddpa->uncomp, tx);
 
 	delta = ddpa->originusedsnap -
 	    dsl_dir_phys(odd)->dd_used_breakdown[DD_USED_SNAP];
-	ASSERT3S(delta, <=, 0);
-	ASSERT3U(ddpa->used, >=, -delta);
+	ASSERT(delta <= 0 || dp->dp_space_inexact);
+	ASSERT(ddpa->used >= -delta || dp->dp_space_inexact);
 	dsl_dir_diduse_space(odd, DD_USED_SNAP, delta, 0, 0, tx);
 	dsl_dir_diduse_space(odd, DD_USED_HEAD,
 	    -ddpa->used - delta, -ddpa->comp, -ddpa->uncomp, tx);

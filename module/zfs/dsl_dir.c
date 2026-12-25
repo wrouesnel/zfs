@@ -1566,6 +1566,39 @@ dsl_dir_lock_enter(dsl_dir_t *dd, boolean_t nested)
 	}
 }
 
+/*
+ * If dp_space_inexact, the entries of a damaged deadlist may have counted more
+ * than was in dd, or in one part of it.  Don't take more than there is, and
+ * take what is missing in one part from the others.
+ */
+static void
+dsl_dir_inexact_clamp(dsl_dir_t *dd, dd_used_t type, int64_t want,
+    int64_t *used, int64_t *compressed, int64_t *uncompressed)
+{
+	dsl_dir_phys_t *ddp = dsl_dir_phys(dd);
+
+	ASSERT(MUTEX_HELD(&dd->dd_lock));
+	if (!dd->dd_pool->dp_space_inexact)
+		return;
+	*used = MAX(*used, -(int64_t)ddp->dd_used_bytes);
+	*compressed = MAX(*compressed, -(int64_t)ddp->dd_compressed_bytes);
+	*uncompressed = MAX(*uncompressed,
+	    -(int64_t)ddp->dd_uncompressed_bytes);
+	if (!(ddp->dd_flags & DD_FLAG_USED_BREAKDOWN))
+		return;
+	want = MIN(want, (int64_t)ddp->dd_used_bytes);
+	for (dd_used_t t = 0; t < DD_USED_NUM; t++) {
+		int64_t need = want - (int64_t)ddp->dd_used_breakdown[type];
+		if (need <= 0)
+			break;
+		if (t == type)
+			continue;
+		need = MIN(need, (int64_t)ddp->dd_used_breakdown[t]);
+		ddp->dd_used_breakdown[t] -= need;
+		ddp->dd_used_breakdown[type] += need;
+	}
+}
+
 static void
 dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
     int64_t used, int64_t compressed, int64_t uncompressed,
@@ -1589,6 +1622,8 @@ dsl_dir_diduse_space_impl(dsl_dir_t *dd, dd_used_t type,
 	if (needlock)
 		dsl_dir_lock_enter(dd, nested);
 	dsl_dir_phys_t *ddp = dsl_dir_phys(dd);
+	dsl_dir_inexact_clamp(dd, type, -used, &used, &compressed,
+	    &uncompressed);
 	accounted_delta = parent_delta(dd, ddp->dd_used_bytes, used);
 	ASSERT(used >= 0 || ddp->dd_used_bytes >= -used);
 	ASSERT(compressed >= 0 || ddp->dd_compressed_bytes >= -compressed);
@@ -1644,6 +1679,12 @@ dsl_dir_transfer_space(dsl_dir_t *dd, int64_t delta,
 
 	dmu_buf_will_dirty(dd->dd_dbuf, tx);
 	mutex_enter(&dd->dd_lock);
+	if (dd->dd_pool->dp_space_inexact) {
+		/* A damaged deadlist may count more than there is. */
+		delta = delta > 0 ?
+		    MIN(delta, ddp->dd_used_breakdown[oldtype]) :
+		    -MIN(-delta, ddp->dd_used_breakdown[newtype]);
+	}
 	ASSERT(delta > 0 ?
 	    ddp->dd_used_breakdown[oldtype] >= delta :
 	    ddp->dd_used_breakdown[newtype] >= -delta);
@@ -1668,6 +1709,15 @@ dsl_dir_diduse_transfer_space_impl(dsl_dir_t *dd, int64_t used,
 
 	dsl_dir_lock_enter(dd, nested);
 	dsl_dir_phys_t *ddp = dsl_dir_phys(dd);
+	if (dd->dd_pool->dp_space_inexact) {
+		dsl_dir_inexact_clamp(dd, newtype, -tonew, &used, &compressed,
+		    &uncompressed);
+		tonew = MAX(tonew,
+		    -(int64_t)ddp->dd_used_breakdown[newtype]);
+		/* oldtype gets used - tonew */
+		dsl_dir_inexact_clamp(dd, oldtype, tonew - used, &used,
+		    &compressed, &uncompressed);
+	}
 	accounted_delta = parent_delta(dd, ddp->dd_used_bytes, used);
 	ASSERT(used >= 0 || ddp->dd_used_bytes >= -used);
 	ASSERT(compressed >= 0 || ddp->dd_compressed_bytes >= -compressed);
@@ -2445,6 +2495,26 @@ dsl_dir_remove_livelist(dsl_dir_t *dd, dmu_tx_t *tx, boolean_t total)
 		dsl_deadlist_free(dp->dp_meta_objset, obj, tx);
 		spa_feature_decr(spa, SPA_FEATURE_LIVELIST, tx);
 	}
+}
+
+/*
+ * If damage lost a part of the clone's livelist, drop the livelist.  The clone
+ * is then destroyed by traversing it.
+ */
+void
+dsl_dir_drop_lost_livelist(dsl_dir_t *dd, dmu_tx_t *tx)
+{
+	if (!dsl_deadlist_is_open(&dd->dd_livelist) ||
+	    !dsl_deadlist_has_lost(&dd->dd_livelist))
+		return;
+
+	char name[ZFS_MAX_DATASET_NAME_LEN];
+	dsl_dir_name(dd, name);
+	cmn_err(CE_WARN, "'%s': a part of the livelist was lost; destroying "
+	    "this clone will be slower", name);
+	bplist_clear(&dd->dd_pending_allocs);
+	bplist_clear(&dd->dd_pending_frees);
+	dsl_dir_remove_livelist(dd, tx, B_TRUE);
 }
 
 static int

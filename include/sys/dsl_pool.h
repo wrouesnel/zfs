@@ -88,6 +88,11 @@ typedef struct dsl_pool {
 	struct dsl_dir *dp_mos_dir;
 	struct dsl_dir *dp_free_dir;
 	struct dsl_dir *dp_leak_dir;
+	/*
+	 * A deadlist had several lost bpobjs, so space may be counted for the
+	 * wrong snapshots (see "Lost bpobjs" in dsl_deadlist.c).
+	 */
+	boolean_t dp_space_inexact;
 	struct dsl_dataset *dp_origin_snap;
 	uint64_t dp_root_dir_obj;
 	struct taskq *dp_zrele_taskq;
@@ -200,6 +205,9 @@ void dsl_pool_rele(dsl_pool_t *dp, const void *tag);
 
 void dsl_pool_create_obsolete_bpobj(dsl_pool_t *dp, dmu_tx_t *tx);
 void dsl_pool_destroy_obsolete_bpobj(dsl_pool_t *dp, dmu_tx_t *tx);
+void dsl_pool_open_leak_dir(dsl_pool_t *dp, dmu_tx_t *tx);
+void dsl_pool_leak_space(dsl_pool_t *dp, uint64_t used, uint64_t comp,
+    uint64_t uncomp, dmu_tx_t *tx);
 
 #ifdef	__cplusplus
 }

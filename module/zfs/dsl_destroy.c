@@ -279,6 +279,9 @@ dsl_destroy_snapshot_handle_remaps(dsl_dataset_t *ds, dsl_dataset_t *ds_next,
 {
 	dsl_pool_t *dp = ds->ds_dir->dd_pool;
 
+	if (dsl_dataset_remap_deadlist_exists(ds))
+		dsl_deadlist_repair(&ds->ds_remap_deadlist, tx);
+
 	/* Move blocks to be obsoleted to pool's obsolete list. */
 	if (dsl_dataset_remap_deadlist_exists(ds_next)) {
 		if (!bpobj_is_open(&dp->dp_obsolete_bpobj))
@@ -407,6 +410,9 @@ dsl_destroy_snapshot_sync_impl(dsl_dataset_t *ds, boolean_t defer, dmu_tx_t *tx)
 		process_old_deadlist(ds, ds_prev, ds_next,
 		    after_branch_point, tx);
 	} else {
+		dsl_deadlist_repair(&ds->ds_deadlist, tx);
+		dsl_deadlist_repair(&ds_next->ds_deadlist, tx);
+
 		/* Adjust prev's unique space. */
 		if (ds_prev && !after_branch_point) {
 			dsl_deadlist_space_range(&ds_next->ds_deadlist,
@@ -863,6 +869,7 @@ old_synchronous_dataset_destroy(dsl_dataset_t *ds, dmu_tx_t *tx)
 	dsl_dataset_apply_deltas(ds, tx);
 
 	ASSERT(!DS_UNIQUE_IS_ACCURATE(ds) ||
+	    ds->ds_dir->dd_pool->dp_space_inexact ||
 	    dsl_dataset_phys(ds)->ds_unique_bytes == 0);
 }
 
@@ -1100,7 +1107,7 @@ dsl_async_dataset_destroy(dsl_dataset_t *ds, dmu_tx_t *tx)
 	comp = dsl_dir_phys(ds->ds_dir)->dd_compressed_bytes;
 	uncomp = dsl_dir_phys(ds->ds_dir)->dd_uncompressed_bytes;
 
-	ASSERT(!DS_UNIQUE_IS_ACCURATE(ds) ||
+	ASSERT(!DS_UNIQUE_IS_ACCURATE(ds) || dp->dp_space_inexact ||
 	    dsl_dataset_phys(ds)->ds_unique_bytes == used);
 
 	rrw_enter(&ds->ds_bp_rwlock, RW_READER, FTAG);
@@ -1112,6 +1119,52 @@ dsl_async_dataset_destroy(dsl_dataset_t *ds, dmu_tx_t *tx)
 	dsl_dir_diduse_space(ds->ds_dir, DD_USED_HEAD,
 	    -used, -comp, -uncomp, tx);
 	dsl_dir_diduse_space(dp->dp_free_dir, DD_USED_HEAD,
+	    used, comp, uncomp, tx);
+}
+
+/*
+ * If dp_space_inexact, dd may count space that no longer belongs to any of its
+ * blocks.  Before its head is destroyed, move what is left in DD_USED_SNAP,
+ * which should be none, to DD_USED_HEAD.  If dd doesn't agree with its
+ * livelist, drop that, since it would only take its own share of dd's space.
+ * Traversing the head takes all of it, and dsl_process_async_destroys() leaks
+ * the rest.
+ */
+static void
+dsl_destroy_inexact_begin(dsl_dir_t *dd, dmu_tx_t *tx)
+{
+	dsl_dir_phys_t *ddp = dsl_dir_phys(dd);
+
+	if (!dd->dd_pool->dp_space_inexact)
+		return;
+	dsl_dir_transfer_space(dd, ddp->dd_used_breakdown[DD_USED_SNAP],
+	    DD_USED_SNAP, DD_USED_HEAD, tx);
+	if (dsl_deadlist_is_open(&dd->dd_livelist)) {
+		uint64_t used, comp, uncomp;
+		dsl_deadlist_space(&dd->dd_livelist, &used, &comp, &uncomp);
+		if (used != ddp->dd_used_bytes ||
+		    comp != ddp->dd_compressed_bytes)
+			dsl_dir_remove_livelist(dd, tx, B_TRUE);
+	}
+}
+
+/*
+ * Without async_destroy, the traversal has freed the blocks one by one, and
+ * dd still has the rest.
+ */
+static void
+dsl_destroy_inexact_end(dsl_dir_t *dd, dmu_tx_t *tx)
+{
+	dsl_pool_t *dp = dd->dd_pool;
+	uint64_t used = dsl_dir_phys(dd)->dd_used_bytes;
+	uint64_t comp = dsl_dir_phys(dd)->dd_compressed_bytes;
+	uint64_t uncomp = dsl_dir_phys(dd)->dd_uncompressed_bytes;
+
+	if (!dp->dp_space_inexact || (used == 0 && comp == 0 && uncomp == 0))
+		return;
+	dsl_dir_diduse_space(dd, DD_USED_HEAD, -used, -comp, -uncomp, tx);
+	dsl_pool_open_leak_dir(dp, tx);
+	dsl_dir_diduse_space(dp->dp_leak_dir, DD_USED_HEAD,
 	    used, comp, uncomp, tx);
 }
 
@@ -1196,6 +1249,8 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 	 * to be destroyed) the blkptrs comprising the dataset as well as
 	 * those belonging to the zil.
 	 */
+	dsl_dir_drop_lost_livelist(ds->ds_dir, tx);
+	dsl_destroy_inexact_begin(ds->ds_dir, tx);
 	if (dsl_deadlist_is_open(&ds->ds_dir->dd_livelist)) {
 		dsl_async_clone_destroy(ds, tx);
 	} else if (spa_feature_is_enabled(dp->dp_spa,
@@ -1203,6 +1258,7 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 		dsl_async_dataset_destroy(ds, tx);
 	} else {
 		old_synchronous_dataset_destroy(ds, tx);
+		dsl_destroy_inexact_end(ds->ds_dir, tx);
 	}
 
 	if (ds->ds_prev != NULL) {

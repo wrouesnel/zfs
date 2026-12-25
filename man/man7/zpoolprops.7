@@ -178,6 +178,34 @@ flag.
 Space not released while
 .Sy freeing
 due to corruption, now permanently leaked into the pool.
+.Pp
+If damage destroys part of the list of a dataset's dead blocks, ZFS doesn't use
+any of that list, repairs the pool
+so that it stays usable, and records
+.Qq deadlist repaired
+in
+.Nm zpool Cm history Fl i .
+The space of these blocks can't be freed.
+It counts as leaked once the snapshots that hold them are destroyed.
+.Pp
+.Sy Warning :
+don't destroy these snapshots with a ZFS version that lacks this repair
+.Pq 2.4.5, 2.3.10, 2.2.12 and older .
+Such a version can use the repaired pool, but once the snapshots are gone it
+never goes idle, and
+.Sy freeing
+stays above zero.
+It writes as fast as its disks allow: in tests, 23 to 297 GiB per hour while
+idle.
+Importing the pool with a version that has the repair stops this at once, and
+.Sy freeing
+moves to
+.Sy leaked .
+Until then, setting the
+.Sy zfs_free_bpobj_enabled
+module parameter to 0 stops the writes, but it keeps a CPU busy, and no space
+of destroyed snapshots is freed.
+Use it only in an emergency.
 .It Sy load_guid
 A unique identifier for the pool.
 Unlike the

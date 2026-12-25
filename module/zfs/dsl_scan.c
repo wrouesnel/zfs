@@ -4002,6 +4002,40 @@ dsl_scan_need_resilver(spa_t *spa, const dva_t *dva, size_t psize,
 	return (B_TRUE);
 }
 
+/*
+ * There is nothing left to free.  Space that remains belongs to blocks whose
+ * list was lost to damage (see "Lost bpobjs" in dsl_deadlist.c): it leaks.
+ * The free list's header holds it, or with dp_space_inexact, only the
+ * dp_free_dir.  Otherwise, any remaining space is a bug, and is left to be
+ * found below.
+ */
+static void
+dsl_free_lost_space(dsl_pool_t *dp, dmu_tx_t *tx)
+{
+	bpobj_phys_t *bpp = dp->dp_free_bpobj.bpo_phys;
+	dsl_dir_phys_t *ddp = dsl_dir_phys(dp->dp_free_dir);
+	uint64_t used = ddp->dd_used_bytes;
+
+	if (bpp->bpo_bytes != 0 || bpp->bpo_comp != 0 ||
+	    bpp->bpo_uncomp != 0) {
+		dmu_buf_will_dirty(dp->dp_free_bpobj.bpo_dbuf, tx);
+		bpp->bpo_bytes = bpp->bpo_comp = bpp->bpo_uncomp = 0;
+	} else if (!dp->dp_space_inexact) {
+		return;
+	}
+	if (used == 0 && ddp->dd_compressed_bytes == 0 &&
+	    ddp->dd_uncompressed_bytes == 0)
+		return;
+
+	dsl_pool_leak_space(dp, used, ddp->dd_compressed_bytes,
+	    ddp->dd_uncompressed_bytes, tx);
+	cmn_err(CE_NOTE, "pool '%s': %llu bytes, whose list of blocks was "
+	    "lost, are now counted as leaked", spa_name(dp->dp_spa),
+	    (u_longlong_t)used);
+	spa_history_log_internal(dp->dp_spa, "deadlist loss leaked", tx,
+	    "bytes=%llu", (u_longlong_t)used);
+}
+
 static int
 dsl_process_async_destroys(dsl_pool_t *dp, dmu_tx_t *tx)
 {
@@ -4091,6 +4125,13 @@ dsl_process_async_destroys(dsl_pool_t *dp, dmu_tx_t *tx)
 	if (err != 0)
 		return (err);
 	if (dp->dp_free_dir != NULL && !scn->scn_async_destroying &&
+	    zfs_free_bpobj_enabled &&
+	    bpobj_is_open(&dp->dp_free_bpobj) &&
+	    bpobj_is_empty(&dp->dp_free_bpobj) &&
+	    !spa_livelist_delete_check(spa)) {
+		dsl_free_lost_space(dp, tx);
+	}
+	if (dp->dp_free_dir != NULL && !scn->scn_async_destroying &&
 	    zfs_free_leak_on_eio &&
 	    (dsl_dir_phys(dp->dp_free_dir)->dd_used_bytes != 0 ||
 	    dsl_dir_phys(dp->dp_free_dir)->dd_compressed_bytes != 0 ||
@@ -4100,22 +4141,10 @@ dsl_process_async_destroys(dsl_pool_t *dp, dmu_tx_t *tx)
 		 * some space left in the dp_free_dir. Transfer this leaked
 		 * space to the dp_leak_dir.
 		 */
-		if (dp->dp_leak_dir == NULL) {
-			rrw_enter(&dp->dp_config_rwlock, RW_WRITER, FTAG);
-			(void) dsl_dir_create_sync(dp, dp->dp_root_dir,
-			    LEAK_DIR_NAME, tx);
-			VERIFY0(dsl_pool_open_special_dir(dp,
-			    LEAK_DIR_NAME, &dp->dp_leak_dir));
-			rrw_exit(&dp->dp_config_rwlock, FTAG);
-		}
-		dsl_dir_diduse_space(dp->dp_leak_dir, DD_USED_HEAD,
+		dsl_pool_leak_space(dp,
 		    dsl_dir_phys(dp->dp_free_dir)->dd_used_bytes,
 		    dsl_dir_phys(dp->dp_free_dir)->dd_compressed_bytes,
 		    dsl_dir_phys(dp->dp_free_dir)->dd_uncompressed_bytes, tx);
-		dsl_dir_diduse_space(dp->dp_free_dir, DD_USED_HEAD,
-		    -dsl_dir_phys(dp->dp_free_dir)->dd_used_bytes,
-		    -dsl_dir_phys(dp->dp_free_dir)->dd_compressed_bytes,
-		    -dsl_dir_phys(dp->dp_free_dir)->dd_uncompressed_bytes, tx);
 	}
 
 	if (dp->dp_free_dir != NULL && !scn->scn_async_destroying &&
