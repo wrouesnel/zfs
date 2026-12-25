@@ -48,6 +48,9 @@ function display_status
 {
 	typeset pool=$1
 
+	# Tests also use this to check that a pool wasn't created.
+	poolexists $pool || return 1
+
 	typeset -i ret=0
 	zpool status -xv $pool > /dev/null 2>&1
 	ret=$?
