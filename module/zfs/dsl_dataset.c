@@ -5318,7 +5318,7 @@ dsl_dataset_oldest_snapshot(spa_t *spa, uint64_t head_ds, uint64_t min_txg,
 	uint64_t prev_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
 	uint64_t prev_obj_txg = dsl_dataset_phys(ds)->ds_prev_snap_txg;
 
-	while (prev_obj != 0 && min_txg < prev_obj_txg) {
+	while (prev_obj != 0 && min_txg <= prev_obj_txg) {
 		dsl_dataset_rele(ds, FTAG);
 		if ((error = dsl_dataset_hold_obj(dp, prev_obj,
 		    FTAG, &ds)) != 0)

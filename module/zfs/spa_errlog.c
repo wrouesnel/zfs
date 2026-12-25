@@ -221,9 +221,18 @@ spa_log_error(spa_t *spa, const zbookmark_phys_t *zb, const uint64_t birth)
 	mutex_exit(&spa->spa_errlist_lock);
 }
 
+/*
+ * Look up the block of an error log entry in dataset ds.  *birth_txg is set
+ * to its physical birth, which is what the error log entry records, so an
+ * equal birth means ds still holds the damaged block.  If write_txg is not
+ * NULL, *write_txg is set to the txg in which ds got this block pointer: the
+ * later of its logical and physical birth.  For a cloned or deduplicated
+ * block the physical birth is that of the block it shares, older than the
+ * write, and for a 'zfs rewrite -P' the logical birth is the older one.
+ */
 int
 find_birth_txg(dsl_dataset_t *ds, zbookmark_err_phys_t *zep,
-    uint64_t *birth_txg)
+    uint64_t *birth_txg, uint64_t *write_txg)
 {
 	objset_t *os;
 	int error = dmu_objset_from_ds(ds, &os);
@@ -244,6 +253,8 @@ find_birth_txg(dsl_dataset_t *ds, zbookmark_err_phys_t *zep,
 		error = SET_ERROR(ENOENT);
 
 	*birth_txg = BP_GET_PHYSICAL_BIRTH(&bp);
+	if (write_txg != NULL)
+		*write_txg = MAX(BP_GET_LOGICAL_BIRTH(&bp), *birth_txg);
 	rw_exit(&dn->dn_struct_rwlock);
 	dnode_rele(dn, FTAG);
 	return (error);
@@ -315,10 +326,10 @@ check_filesystem(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 	if (error != 0)
 		return (error);
 
-	uint64_t latest_txg;
+	uint64_t latest_txg, write_txg;
 	uint64_t txg_to_consider = spa->spa_syncing_txg;
 	boolean_t check_snapshot = B_TRUE;
-	error = find_birth_txg(ds, zep, &latest_txg);
+	error = find_birth_txg(ds, zep, &latest_txg, &write_txg);
 
 	/*
 	 * If find_birth_txg() errors out otherwise, let txg_to_consider be
@@ -336,7 +347,7 @@ check_filesystem(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 		}
 		check_snapshot = B_FALSE;
 	} else if (error == 0) {
-		txg_to_consider = latest_txg;
+		txg_to_consider = write_txg;
 	}
 
 	/*
@@ -370,16 +381,21 @@ check_filesystem(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 
 	dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
 
-	/* Check only snapshots created from this file system. */
-	while (snap_obj != 0 && zep->zb_birth < snap_obj_txg &&
-	    snap_obj_txg <= txg_to_consider) {
+	/*
+	 * Check only snapshots created from this file system, newest first.
+	 * Skip the ones taken after the block was rewritten (they hold the
+	 * new block), but go on to the older ones, which may still hold it.
+	 * A snapshot holds the blocks born up to and including its own txg.
+	 */
+	while (snap_obj != 0 && zep->zb_birth <= snap_obj_txg) {
 
 		error = dsl_dataset_hold_obj_flags(dp, snap_obj,
 		    DS_HOLD_FLAG_DECRYPT, FTAG, &ds);
 		if (error != 0)
 			goto out;
 
-		if (dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj != head_ds) {
+		if (snap_obj_txg > txg_to_consider ||
+		    dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj != head_ds) {
 			snap_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
 			snap_obj_txg = dsl_dataset_phys(ds)->ds_prev_snap_txg;
 			dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
@@ -389,7 +405,7 @@ check_filesystem(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 		boolean_t affected = B_TRUE;
 		if (check_snapshot) {
 			uint64_t blk_txg;
-			error = find_birth_txg(ds, zep, &blk_txg);
+			error = find_birth_txg(ds, zep, &blk_txg, NULL);
 			affected = (error == 0 && zep->zb_birth == blk_txg);
 		}
 
@@ -1498,7 +1514,7 @@ swap_errlog(spa_t *spa, uint64_t spa_err_obj, uint64_t new_head, uint64_t
 
 		const char *name = "";
 		name_to_errphys(za->za_name, &err_block);
-		if (err_block.zb_birth < txg) {
+		if (err_block.zb_birth <= txg) {
 			(void) zap_update(spa->spa_meta_objset, new_head_errlog,
 			    za->za_name, 1, strlen(name) + 1, name, tx);
 

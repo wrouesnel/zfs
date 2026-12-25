@@ -4265,7 +4265,7 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 	uint64_t txg_to_consider = spa->spa_syncing_txg;
 	boolean_t check_snapshot = B_TRUE;
 
-	error = find_birth_txg(ds, zep, &latest_txg);
+	error = find_birth_txg(ds, zep, &latest_txg, NULL);
 
 	/*
 	 * If find_birth_txg() errors out, then err on the side of caution and
@@ -4343,7 +4343,7 @@ scrub_filesystem(spa_t *spa, uint64_t fs, zbookmark_err_phys_t *zep,
 		boolean_t affected = B_TRUE;
 		if (check_snapshot) {
 			uint64_t blk_txg;
-			error = find_birth_txg(ds, zep, &blk_txg);
+			error = find_birth_txg(ds, zep, &blk_txg, NULL);
 
 			/*
 			 * Scrub the snapshot also when zb_birth == 0 or when
