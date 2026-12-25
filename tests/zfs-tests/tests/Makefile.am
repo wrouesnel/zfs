@@ -189,6 +189,7 @@ ZTS_DATA_FILES = \
 	functional/crypto/aes_gcm_test.json \
 	functional/crypto/aes_gcm_test.txt \
 	functional/cli_root/cli_common.kshlib \
+	functional/bootfs/symlink_label.dat.bz2 \
 	functional/cli_root/zfs_change-key/blockfiles/key_mismatch.dat.bz2 \
 	functional/cli_root/zfs_copies/zfs_copies.cfg \
 	functional/cli_root/zfs_copies/zfs_copies.kshlib \
@@ -675,6 +676,7 @@ ZTS_SCRIPT_FILES = \
 	functional/bootfs/bootfs_006_pos.ksh \
 	functional/bootfs/bootfs_007_pos.ksh \
 	functional/bootfs/bootfs_008_pos.ksh \
+	functional/bootfs/bootfs_symlink_change.ksh \
 	functional/bootfs/cleanup.ksh \
 	functional/bootfs/setup.ksh \
 	functional/btree/btree_negative.ksh \
