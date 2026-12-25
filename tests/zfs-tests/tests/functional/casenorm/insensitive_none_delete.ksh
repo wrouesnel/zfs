@@ -50,7 +50,7 @@ for name1 in $NAMES_C ; do
 	for name2 in $NAMES_D ; do
 		log_must create_file $name1
 		log_mustnot delete_file $name2
-		delete_file $name1
+		log_must delete_file $name1
 	done
 done
 
@@ -63,7 +63,7 @@ for name1 in $NAMES_D ; do
 	for name2 in $NAMES_C ; do
 		log_must create_file $name1
 		log_mustnot delete_file $name2
-		delete_file $name1
+		log_must delete_file $name1
 	done
 done
 

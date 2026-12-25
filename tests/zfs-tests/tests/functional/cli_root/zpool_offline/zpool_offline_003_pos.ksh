@@ -67,33 +67,33 @@ disk=${DISKLIST%% *}
 for arg in f tf ; do
 	# Force fault disk, and clear the fault
 	log_must zpool offline -$arg $TESTPOOL $disk
-	check_state $TESTPOOL $disk "faulted"
+	log_must check_state $TESTPOOL $disk "faulted"
 	log_must zpool clear $TESTPOOL $disk
-	check_state $TESTPOOL $disk "online"
+	log_must check_state $TESTPOOL $disk "online"
 
 	# Offline a disk, force fault it, clear the fault, and online it
 	log_must zpool offline $TESTPOOL $disk
-	check_state $TESTPOOL $disk "offline"
+	log_must check_state $TESTPOOL $disk "offline"
 	log_must zpool offline -$arg $TESTPOOL $disk
-	check_state $TESTPOOL $disk "faulted"
+	log_must check_state $TESTPOOL $disk "faulted"
 	log_must zpool clear $TESTPOOL $disk
-	check_state $TESTPOOL $disk "offline"
+	log_must check_state $TESTPOOL $disk "offline"
 	log_must zpool online $TESTPOOL $disk
-	check_state $TESTPOOL $disk "online"
+	log_must check_state $TESTPOOL $disk "online"
 
 	# Test faults across imports
-	log_must zpool offline -tf $TESTPOOL $disk
-	check_state $TESTPOOL $disk "faulted"
+	log_must zpool offline -$arg $TESTPOOL $disk
+	log_must check_state $TESTPOOL $disk "faulted"
 	log_must zpool export $TESTPOOL
 	log_must zpool import $TESTPOOL
 	log_note "-$arg now imported"
 	if [[ "$arg" = "f" ]] ; then
 		# Persistent fault
-		check_state $TESTPOOL $disk "faulted"
+		log_must check_state $TESTPOOL $disk "faulted"
 		log_must zpool clear $TESTPOOL $disk
 	else
 		# Temporary faults get cleared by imports
-		check_state $TESTPOOL $disk "online"
+		log_must check_state $TESTPOOL $disk "online"
 	fi
 done
 log_pass "'zpool offline -f' with correct options succeeded"

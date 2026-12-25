@@ -45,7 +45,7 @@ for name1 in $NAMES_ALL; do
 		if [[ $name2 != $name1 ]]; then
 			log_mustnot lookup_file $name2
 		fi
-		delete_file $name1
+		log_must delete_file $name1
 	done
 done
 

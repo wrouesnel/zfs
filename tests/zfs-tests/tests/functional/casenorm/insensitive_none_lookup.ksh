@@ -48,7 +48,7 @@ for name1 in $NAMES_C ; do
 	for name2 in $NAMES_D; do
 		log_mustnot lookup_file $name2
 	done
-	delete_file $name1
+	log_must delete_file $name1
 done
 
 for name1 in $NAMES_D ; do
@@ -59,7 +59,7 @@ for name1 in $NAMES_D ; do
 	for name2 in $NAMES_C; do
 		log_mustnot lookup_file $name2
 	done
-	delete_file $name1
+	log_must delete_file $name1
 done
 
 destroy_testfs

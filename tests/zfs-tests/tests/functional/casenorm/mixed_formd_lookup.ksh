@@ -49,7 +49,7 @@ for name1 in $NAMES_ALL; do
 			log_mustnot lookup_file $name2
 		fi
 	done
-	delete_file $name1
+	log_must delete_file $name1
 done
 
 destroy_testfs

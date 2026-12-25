@@ -50,8 +50,8 @@ for name1 in $NAMES_ALL ; do
 			log_mustnot lookup_any
 		else
 			log_mustnot delete_file $name2
+			log_must delete_file $name1
 		fi
-		delete_file $name1
 	done
 done
 

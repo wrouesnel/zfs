@@ -59,7 +59,7 @@ log_must zfs set mountpoint=$TESTDIR1 $TESTPOOL1/$TESTFS1
 
 for i in 0 1 2; do
 	log_mustnot zpool offline $TESTPOOL1 ${disk[$i]}
-	check_state $TESTPOOL1 ${disk[$i]} "online"
+	log_must check_state $TESTPOOL1 ${disk[$i]} "online"
 done
 
 log_pass

@@ -107,7 +107,7 @@ pid2=$!
 log_must verify_zhack $pid1 $pid2
 
 mmp_clear_hostid
-mmp_set_hostid $HOSTID3
+log_must mmp_set_hostid $HOSTID3
 log_must import_activity_check $MMP_POOL "-f -d $MMP_DIR"
 log_must mmp_pool_set_hostid $MMP_POOL $HOSTID1
 log_must zpool export $MMP_POOL
@@ -123,7 +123,7 @@ pid2=$!
 log_must verify_zhack $pid1 $pid2
 
 mmp_clear_hostid
-mmp_set_hostid $HOSTID3
+log_must mmp_set_hostid $HOSTID3
 log_must import_activity_check $MMP_POOL "-d $MMP_DIR"
 log_must zpool export $MMP_POOL
 
