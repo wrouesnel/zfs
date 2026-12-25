@@ -1,0 +1,12 @@
+[Unit]
+Description=Look for ZFS pools that weren't imported
+Documentation=man:zpool-import(8)
+DefaultDependencies=no
+After=zfs-import.target
+After=zfs-mount.service
+ConditionPathIsDirectory=/sys/module/zfs
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=@zfsexecdir@/zfs-import-pool --late

@@ -15,6 +15,7 @@ Type=oneshot
 RemainAfterExit=yes
 EnvironmentFile=-@initconfdir@/zfs
 ExecStartPre=-/sbin/modprobe zfs
+ExecStartPre=-@zfsexecdir@/zfs-import-pool --wait-scan
 ExecStart=@sbindir@/zpool import -aN -o cachefile=none $ZPOOL_IMPORT_OPTS
 
 [Install]

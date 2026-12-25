@@ -12,6 +12,7 @@ dist_zedexec_SCRIPTS = \
 	%D%/data-notify.sh \
 	%D%/deadman-sync-slot_off.sh \
 	%D%/generic-notify.sh \
+	%D%/pool_export-zfs-import-late.sh \
 	%D%/pool_import-sync-led.sh \
 	%D%/resilver_finish-notify.sh \
 	%D%/resilver_finish-start-scrub.sh \
@@ -33,6 +34,7 @@ zedconfdefaults = \
 	data-notify.sh \
 	deadman-sync-slot_off.sh \
 	history_event-zfs-list-cacher.sh \
+	pool_export-zfs-import-late.sh \
 	pool_import-sync-led.sh \
 	resilver_finish-notify.sh \
 	resilver_finish-start-scrub.sh \
