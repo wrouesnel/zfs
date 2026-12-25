@@ -57,5 +57,6 @@ tests = ['dio_write_stable_pages']
 tags = ['functional', 'direct']
 
 [tests/functional/zvol/zvol_misc:FreeBSD]
-tests = ['zvol_misc_rename_dev']
+tests = ['zvol_misc_open_wait',
+    'zvol_misc_rename_dev']
 tags = ['functional', 'zvol', 'zvol_misc']
