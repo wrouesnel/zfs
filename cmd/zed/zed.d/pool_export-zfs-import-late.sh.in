@@ -1,0 +1,11 @@
+#!/bin/sh
+# shellcheck disable=SC2154
+#
+# The administrator exported a pool: don't import it when a device appears that
+# zfs-import-late@.service is still waiting for, nor on the next boot because it
+# was missing on this one.
+
+rm -f "@sysconfdir@/zfs/zpool.missed.d/${ZEVENT_POOL}"
+command -v systemctl >/dev/null 2>&1 || exit 0
+systemctl --no-block stop "$(systemd-escape \
+    --template=zfs-import-late@.service -- "${ZEVENT_POOL}")"

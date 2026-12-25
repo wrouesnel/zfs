@@ -1,0 +1,11 @@
+[Unit]
+Description=Import ZFS pools that appear shortly after the boot
+Documentation=man:zpool-import(8)
+
+# Started by zfs-import-late.service if zfs-import-scan.service has run.  Ends
+# two minutes after that one started.
+
+[Service]
+Type=simple
+EnvironmentFile=-@initconfdir@/zfs
+ExecStart=@zfsexecdir@/zfs-import-pool --late-scan

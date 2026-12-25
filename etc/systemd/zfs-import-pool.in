@@ -5,6 +5,20 @@
 #
 # zfs-import-pool --root
 #	For zfs-import-root.service, in the initramfs: import the root pool.
+# zfs-import-pool --wait-cache | --wait-scan
+#	For zfs-import-{cache,scan}.service, before the import: give the pools a
+#	few seconds to appear.
+# zfs-import-pool --late
+#	For zfs-import-late.service, when the boot has mounted what it can:
+#	start the units below for what is still missing.
+# zfs-import-pool --late POOL
+#	For zfs-import-late@.service: import the pool when its devices appear,
+#	or bring back the ones that it was imported without.
+# zfs-import-pool --late-scan
+#	For zfs-import-late-scan.service: import pools that appear shortly after
+#	zfs-import-scan.service.
+# zfs-import-pool --forget POOL
+#	For the administrator: the pool is gone for good, don't expect it.
 #
 # None of this waits for udev to settle.  What counts is whether the pool can
 # be imported with all its devices.  It isn't imported as soon as that is
@@ -12,14 +26,34 @@
 # such a side was imported alone, the changes on the other one can be lost.
 
 ZPOOL="@sbindir@/zpool"
+ZDB="@sbindir@/zdb"
 CACHE="@sysconfdir@/zfs/zpool.cache"
 
 # In the initramfs, "GUID NAME" for each pool in the cache file.  Another pool
 # may have the name of the root pool, such as the one on an old disk.
 CACHE_GUIDS="@sysconfdir@/zfs/zpool.cache.guids"
 
-# In seconds
+# The cache file this boot started with.  The kernel rewrites the real one at
+# every import, with only the pools that are imported by then.
+SAVED="@runstatedir@/zpool.cache.boot"
+
+# The real one has to be rewritten when all pools are imported
+REWRITE="@runstatedir@/zpool.cache.rewrite"
+
+# One file for each pool that was missing at the end of a boot: a copy of the
+# cache file that has it.  So the next boot expects the pool again.
+MISSED="@sysconfdir@/zfs/zpool.missed.d"
+
+# "GUID NAME" for each pool that a scan import finds only in part, and that the
+# administrator doesn't want to wait for
+FORGOTTEN="@sysconfdir@/zfs/zpool.forgotten"
+
+# In seconds, set in @initconfdir@/zfs
+WAIT="${ZFS_IMPORT_WAIT:-15}"
+LATE_TIMEOUT="${ZFS_IMPORT_LATE_TIMEOUT:-90}"
+
 ROOT_TIMEOUT=90
+SCAN_WINDOW=120
 TAB="	"
 
 # To the journal, and to whoever watches the boot
@@ -28,10 +62,17 @@ say() {
 	{ echo "ZFS: $*" >/dev/console; } 2>/dev/null
 }
 
+warn() {
+	echo "<4>$*"
+}
+
 uptime_s() {
 	read -r up _ </proc/uptime
 	echo "${up%%.*}"
 }
+
+# The limit of the wait counts from here, whatever it is spent on
+started="$(uptime_s)"
 
 imported() {
 	"${ZPOOL}" list "$1" >/dev/null 2>&1
@@ -111,6 +152,230 @@ pool_state() {
 	done <<EOF
 $2
 EOF
+}
+
+# "NAME<tab>GUID<tab>DEVICE" for every device in a cache file, except those that
+# the pool was already without.  This reads only the file, it needs neither the
+# module nor the pools.
+cached_devices() {
+	[ -s "$1" ] || return
+	"${ZDB}" -C -U "$1" 2>/dev/null | awk '
+		function out() {
+			if (path != "" && !gone)
+				print name "\t" guid "\t" path
+			path = ""
+			gone = 0
+		}
+		/^[^ ].*:$/ { out(); name = substr($0, 1, length($0) - 1) }
+		/^ +pool_guid: / { guid = $2 }
+		/^ +type: / { out() }
+		/^ +(not_present|offline|removed|faulted): 1$/ { gone = 1 }
+		/^ +path: / {
+			sub(/^ +path: ./, ""); sub(/.$/, "")
+			path = $0
+		}
+		END { out() }'
+}
+
+# Set "devices" to the same for the pools that this boot should import
+read_expected() {
+	devices="$(expected_devices)"
+}
+
+expected_devices() {
+	cached_devices "${SAVED}"
+	for file in "${MISSED}"/*; do
+		cached_devices "${file}" |
+		    awk -F '\t' -v "pool=${file##*/}" '$1 == pool'
+	done
+}
+
+expected_pools() {
+	echo "${devices}" | cut -f 1 | sort -u | grep .
+}
+
+# The cache file that has the pool
+cache_of() {
+	if cached_devices "${SAVED}" | cut -f 1 | grep -qxF "$1"; then
+		echo "${SAVED}"
+	elif [ -s "${MISSED}/$1" ]; then
+		echo "${MISSED}/$1"
+	fi
+}
+
+# Is it a crypttab device that the boot leaves locked?  With noauto somebody
+# unlocks it by hand, and with _netdev it needs the network, which comes later.
+stays_locked() {
+	case "$1" in
+	/dev/mapper/*) name="${1#/dev/mapper/}" ;;
+	/dev/disk/by-id/dm-name-*) name="${1#/dev/disk/by-id/dm-name-}" ;;
+	/dev/disk/by-id/dm-uuid-CRYPT-*)
+		name="${1#/dev/disk/by-id/dm-uuid-CRYPT-*-*-}" ;;
+	*) return 1 ;;
+	esac
+	awk -v "name=${name}" '
+		$1 == name && ("," $4 ",") ~ /,(noauto|_netdev),/ { found = 1 }
+		END { exit !found }' @sysconfdir@/crypttab 2>/dev/null
+}
+
+all_locked() {
+	for dev; do
+		stays_locked "${dev}" || return
+	done
+}
+
+# The devices of a pool that aren't at their last path, from the output of
+# cached_devices
+gone_devices() {
+	while IFS="${TAB}" read -r name _ dev; do
+		[ "${name}" != "$1" ] || [ -e "${dev}" ] || printf '%s ' "${dev}"
+	done
+}
+
+# "NAME<tab>MISSING" for every expected pool that isn't there, unless all that
+# is missing stays locked during the boot.  Devices may have new names, but
+# looking at all of them can take seconds.  So do that only with ${search}, and
+# only if a device isn't found where it was.
+not_there() {
+	states='' looked=''
+	[ -n "${search}" ] || looked=1
+	expected_pools | while read -r pool; do
+		! imported "${pool}" || continue
+		gone="$(echo "${devices}" | gone_devices "${pool}")"
+		# With no arguments this is true, too
+		# shellcheck disable=SC2086
+		! all_locked ${gone} || continue
+		[ -n "${looked}" ] || states="$(pool_states)"
+		looked=1
+		pool_state "${pool}" "${states}"
+		case "${state}" in
+		whole | refused) ;;
+		*) printf '%s\t%s\n' "${pool}" "${missing:-${gone% }}" ;;
+		esac
+	done
+}
+
+# Wait until COMMAND prints nothing, at most until ${WAIT} seconds after the
+# start.  It prints a "NAME<tab>MISSING" line for every pool that isn't there.
+# Every ${every} seconds it may search, unless that would take it past the
+# limit.
+wait_for() {
+	list='' told='' waited=0 search_at="${every}" took=1
+	while :; do
+		search=''
+		[ "${waited}" -lt "${search_at}" ] ||
+		    [ $((waited + took)) -ge "${WAIT}" ] || search=1
+		before="$(uptime_s)"
+		list="$("$@")"
+		now="$(uptime_s)"
+		waited=$((now - started))
+		if [ -n "${search}" ]; then
+			took=$((now - before + 1)) search_at=$((waited + every))
+		fi
+		[ -n "${list}" ] || break
+		[ "${waited}" -lt "${WAIT}" ] || break
+		if [ "${list}" != "${told}" ]; then
+			echo "${list}" | while IFS="${TAB}" read -r pool devs; do
+				say "waiting for pool '${pool}'," \
+				    "${waited} of ${WAIT} s, missing: ${devs}"
+			done
+			told="${list}"
+		fi
+		sleep 1
+	done
+	if [ -z "${list}" ]; then
+		[ -z "${told}" ] ||
+		    say "all pools are there after ${waited} s"
+		return
+	fi
+	echo "${list}" | while IFS="${TAB}" read -r pool devs; do
+		say "pool '${pool}' isn't complete after ${waited} s, the boot" \
+		    "goes on. Missing: ${devs}"
+	done
+}
+
+# Before the first import of this boot.  ln doesn't replace a copy that another
+# unit has made meanwhile.
+save_cache() {
+	[ -s "${CACHE}" ] && [ ! -e "${SAVED}" ] || return
+	cp -p "${CACHE}" "${SAVED}.$$" && ln "${SAVED}.$$" "${SAVED}" 2>/dev/null
+	rm -f "${SAVED}.$$"
+}
+
+# Have the kernel write the cache file again, with all the pools that use it
+rewrite_cache() {
+	"${ZPOOL}" list -Ho name,cachefile |
+	    while IFS="${TAB}" read -r pool file; do
+		[ "${file}" = "-" ] || continue
+		"${ZPOOL}" set cachefile="${CACHE}" "${pool}" &&
+		    "${ZPOOL}" set cachefile= "${pool}" && break
+	done
+}
+
+# zfs-import-cache.service only looks for the devices of a pool where they were.
+# Without all of them it can't import it, or does so without the others.  So if
+# the pool was found, but not all devices are at their last paths, import it
+# here by searching.  The same if it isn't in the cache file any more.
+import_moved() {
+	expected_pools | while read -r pool; do
+		! imported "${pool}" || continue
+		! echo "${list}" | cut -f 1 | grep -qxF "${pool}" || continue
+		gone="$(echo "${devices}" | gone_devices "${pool}")"
+		if [ -n "${gone}" ]; then
+			# shellcheck disable=SC2086
+			! all_locked ${gone} || continue
+		elif [ "$(cache_of "${pool}")" = "${SAVED}" ]; then
+			continue
+		fi
+		# shellcheck disable=SC2086
+		"${ZPOOL}" import -N ${ZPOOL_IMPORT_OPTS} "${pool}" || continue
+
+		# This has rewritten the cache file with only the pools that are
+		# imported.  Put the others back for zfs-import-cache.service,
+		# and rewrite it when that is done.
+		if [ -s "${SAVED}" ]; then
+			cp -p "${SAVED}" "${CACHE}.$$" &&
+			    mv "${CACHE}.$$" "${CACHE}"
+		fi
+		: >"${REWRITE}"
+	done
+}
+
+wait_cache() {
+	save_cache
+	read_expected
+	every=5
+	wait_for not_there
+	import_moved
+}
+
+# With no cache file, only a pool that is there in part is known to be missing.
+# Asking udev for the pools' devices would be faster, but it hasn't looked at
+# all of them by now.
+incomplete() {
+	if [ -n "${list}" ] && [ -z "${search}" ]; then
+		echo "${list}"
+		return
+	fi
+	forgotten="$(cut -d ' ' -f 1 "${FORGOTTEN}" 2>/dev/null | tr '\n' ' ')"
+	pool_states | awk -F '\t' -v "forgotten= ${forgotten}" '
+		index(forgotten, " " $2 " ") { next }
+		$3 == "faulted" {
+			print $1 "\tunknown, or the pool is damaged"
+		}
+		$3 == "degraded" || $3 == "unusable" {
+			print $1 "\t" ($4 == "" ? "some devices" : $4)
+		}'
+}
+
+wait_scan() {
+	every=1
+	wait_for incomplete
+	[ -n "${list}" ] || return 0
+	echo "${list}" | while IFS="${TAB}" read -r pool _; do
+		warn "If pool '${pool}' is only a leftover on some device, stop" \
+		    "waiting for it at every boot: $0 --forget '${pool}'"
+	done
 }
 
 import_root() {
@@ -193,10 +458,323 @@ import_early() {
 	    ${ZPOOL_IMPORT_OPTS} "$1"
 }
 
-case "$1" in
+start_late() {
+	systemctl --no-block start "$(systemd-escape \
+	    --template=zfs-import-late@.service -- "$1")"
+}
+
+late() {
+	if [ -e "${REWRITE}" ]; then
+		rewrite_cache
+		rm -f "${REWRITE}"
+	fi
+	read_expected
+	expected_pools | while read -r pool; do
+		health="$("${ZPOOL}" list -Ho health "${pool}" 2>/dev/null)"
+		if [ -n "${health}" ]; then
+			rm -f "${MISSED}/${pool}"
+			continue
+		fi
+		file="$(cache_of "${pool}")"
+		if [ "${file}" = "${SAVED}" ]; then
+			mkdir -p "${MISSED}" &&
+			    cp -p "${file}" "${MISSED}/${pool}.$$" &&
+			    mv "${MISSED}/${pool}.$$" "${MISSED}/${pool}"
+		fi
+		start_late "${pool}"
+		gone="$(echo "${devices}" | gone_devices "${pool}")"
+		# shellcheck disable=SC2086
+		if [ -n "${gone}" ] && all_locked ${gone}; then
+			echo "pool '${pool}' will be imported when these are" \
+			    "unlocked: ${gone}"
+			continue
+		fi
+		warn "pool '${pool}' was not found at boot. It will be imported" \
+		    "when its devices appear."
+		warn "To see what is missing: systemctl status '$(systemd-escape \
+		    --template=zfs-import-late@.service -- "${pool}")'; zpool import"
+		warn "If the pool is gone for good, stop waiting for it at every" \
+		    "boot: $0 --forget '${pool}'"
+	done
+	# Also those from the initramfs, and from zfs-import-scan.service
+	"${ZPOOL}" list -Ho name,health |
+	    while IFS="${TAB}" read -r pool health; do
+		[ "${health}" = "ONLINE" ] || start_late "${pool}"
+	done
+	# The scan import fails if only a part of some pool is there.  Without
+	# the copy of a cache file, a failure isn't one from the initramfs.
+	if systemctl -q is-active zfs-import-scan.service ||
+	    { [ ! -e "${SAVED}" ] &&
+	    systemctl -q is-failed zfs-import-scan.service; }; then
+		systemctl --no-block start zfs-import-late-scan.service
+	fi
+}
+
+forget() {
+	systemctl stop "$(systemd-escape \
+	    --template=zfs-import-late@.service -- "$1")" 2>/dev/null
+	if imported "$1"; then
+		echo "pool '$1' is imported, use zpool export" >&2
+		return 1
+	fi
+	rm -f "${MISSED}/$1"
+	if [ ! -s "${CACHE}" ]; then
+		guids="$(pool_states | awk -F '\t' -v "pool=$1" '
+			$1 == pool && $3 != "whole" { print $2, $1 }')"
+		if [ -z "${guids}" ]; then
+			echo "no pool '$1' with missing devices found" >&2
+			return 1
+		fi
+		echo "${guids}" >>"${FORGOTTEN}"
+		return
+	fi
+	cached_devices "${CACHE}" | cut -f 1 | grep -qxF "$1" || return 0
+
+	rewrite_cache
+	! cached_devices "${CACHE}" | cut -f 1 | grep -qxF "$1" ||
+	    mv "${CACHE}" "${CACHE}.old"
+}
+
+# Is the device a zvol, or on top of one?
+on_zvol() {
+	case "$1" in
+	zd[0-9]*) return 0 ;;
+	esac
+	for slave in "/sys/class/block/$1/slaves"/*; do
+		[ -e "${slave}" ] || continue
+		(on_zvol "${slave##*/}") && return 0
+	done
+	return 1
+}
+
+# Print "GUID DEVICE" for every device of a pool, from the properties that
+# "udevadm monitor" and "udevadm info" print.  A path of a multipath device
+# isn't one, nor is a zvol, which may belong to a virtual machine.
+members() {
+	dev='' guid='' member='' skip=''
+	while IFS= read -r line; do
+		case "${line#E: }" in
+		DEVNAME=*) dev="${line##*/}" ;;
+		ID_FS_TYPE=zfs_member) member=1 ;;
+		ID_FS_UUID=*) guid="${line#*=}" ;;
+		DM_MULTIPATH_DEVICE_PATH=1 | ACTION=remove) skip=1 ;;
+		"")
+			[ -z "${member}" ] || [ -z "${guid}" ] ||
+			    [ -n "${skip}" ] || on_zvol "${dev}" ||
+			    echo "${guid} ${dev}"
+			dev='' guid='' member='' skip=''
+			;;
+		esac
+	done
+}
+
+# Let fd 3 have a "GUID DEVICE" line for every pool device that udev has
+# finished with from now on, and the lines of "later".
+listen() {
+	fifo="$(mktemp -u "@runstatedir@/zfs-import-late.XXXXXX")"
+	mkfifo -m 600 "${fifo}" && exec 3<>"${fifo}" && rm -f "${fifo}" ||
+	    exit 1
+	udevadm monitor --udev --property --subsystem-match=block | {
+		# Printed when it listens
+		read -r _
+		echo listening >&3
+		members >&3
+	} &
+	read -r _ <&3
+}
+
+later() {
+	{ sleep "$1"; echo "$2" >&3; } &
+}
+
+# Was the device used without one that the pool has now?  Then both have changes
+# that the other one doesn't have, and bringing it online would overwrite those
+# on this one.  Its label says which devices were absent when it was last used.
+diverged() {
+	absent="$("${ZDB}" -l "$2" | awk '
+		/^ +guid: / { guid = $2 }
+		/^ +(not_present|offline|removed|faulted): 1$/ { print guid }')"
+	[ -n "${absent}" ] || return
+	LC_ALL=C "${ZPOOL}" status -g "$1" | awk '$2 == "ONLINE" { print $1 }' |
+	    grep -qxF "${absent}"
+}
+
+# Bring back the devices that the pool was imported without.  A device that the
+# administrator took offline stays offline.
+online_devices() {
+	LC_ALL=C "${ZPOOL}" status -P "$1" |
+	    awk '$2 == "UNAVAIL" && $6 == "was" { print $1, $7 }' |
+	    while read -r guid dev; do
+		[ -e "${dev}" ] || continue
+		if diverged "$1" "${dev}"; then
+			warn "device ${dev} of pool '$1' was used without the" \
+			    "others, and may have newer data. It isn't brought" \
+			    "online, because that would overwrite this data." \
+			    "So can the next import with it: disconnect it first."
+			continue
+		fi
+		"${ZPOOL}" online "$1" "${guid}"
+	done
+}
+
+status() {
+	[ "$*" != "${told}" ] || return
+	told="$*"
+	echo "$*"
+	systemd-notify --status="$*"
+}
+
+late_pool() {
+	pool="$1" told='' check=1 timer='' timeout='' came=''
+	file="$(cache_of "${pool}")"
+	pool_guid="$("${ZPOOL}" list -Ho guid "${pool}" 2>/dev/null)"
+	[ -n "${pool_guid}" ] || pool_guid="$(cached_devices "${file}" |
+	    awk -F '\t' -v "pool=${pool}" '$1 == pool { print $2; exit }')"
+	[ -n "${pool_guid}" ] || return 0
+	listen
+	echo check >&3
+	while read -r event dev <&3; do
+		case "${event}" in
+		check) check='' ;;
+		timeout) timeout=1 timer='' ;;
+		"${pool_guid}")
+			# More devices are likely to follow
+			[ -n "${check}" ] || later 1 check
+			check=1
+			came="${came} ${dev}"
+			continue
+			;;
+		*) continue ;;
+		esac
+		if ! imported "${pool}"; then
+			pool_state "${pool_guid}" "$(pool_states)"
+			# With all devices there the pool is damaged, or
+			# something else has the path of one now
+			if [ "${state}" = "faulted" ]; then
+				missing="$(cached_devices "${file}" |
+				    gone_devices "${pool}")"
+				[ -n "${missing}" ] || state='damaged'
+			fi
+			case "${state}${timeout}" in
+			whole* | refused* | damaged* | degraded1)
+				# This mounts and shares it, too
+				# shellcheck disable=SC2086
+				"${ZPOOL}" import ${ZPOOL_IMPORT_OPTS} "${pool}"
+				if ! imported "${pool}"; then
+					# It may need the missing device, such
+					# as a log.  Try again with the next one.
+					case "${state}" in
+					whole | refused) return 1 ;;
+					esac
+					status "can't be imported, waiting for" \
+					    "${missing:-other devices of ${pool}}"
+					continue
+				fi
+				say "pool '${pool}' appeared and is imported" \
+				    "now${missing:+, without: ${missing}}"
+				;;
+			degraded)
+				[ -n "${timer}" ] || later "${LATE_TIMEOUT}" timeout
+				timer=1
+				status "waiting ${LATE_TIMEOUT} s for ${missing}"
+				continue
+				;;
+			*)
+				timeout=''
+				# A device may be at its old path and hold
+				# something else now
+				[ -n "${missing}" ] || missing="$(
+				    cached_devices "${file}" |
+				    gone_devices "${pool}")"
+				status "waiting for" \
+				    "${missing:-the devices of ${pool}}"
+				continue
+				;;
+			esac
+		fi
+		# Also if the administrator has imported it
+		rm -f "${MISSED}/${pool}"
+		online_devices "${pool}"
+		still="$(LC_ALL=C "${ZPOOL}" status "${pool}" |
+		    awk '$2 == "UNAVAIL" && $6 == "was" { print $1 }')"
+		[ -n "${still}" ] || return 0
+		for dev in ${came}; do
+			guid="$("${ZDB}" -l "/dev/${dev}" |
+			    awk '$1 == "guid:" { print $2; exit }')"
+			echo "${still}" | grep -qxF "${guid:-none}" || continue
+			! diverged "${pool}" "/dev/${dev}" || continue
+			warn "device ${guid} of pool '${pool}' is back as" \
+			    "/dev/${dev}, but the pool looks for it under its" \
+			    "old name. Export and import the pool to use it."
+		done
+		came=''
+		status "imported, waiting for the missing devices"
+	done
+}
+
+late_scan() {
+	since="$(systemctl show --value -p InactiveExitTimestampMonotonic \
+	    zfs-import-scan.service)"
+	left=$((${since:-0} / 1000000 + SCAN_WINDOW - $(uptime_s)))
+	[ "${left}" -gt 0 ] || return 0
+
+	# Each pool is imported at most once, so that one can be exported
+	seen=" $("${ZPOOL}" list -Ho guid | tr '\n' ' ')" queue='' check=''
+	listen
+	later "${left}" end
+	udevadm info --export-db | members >&3
+	while read -r event _ <&3; do
+		case "${event}" in
+		check | end)
+			check=''
+			states="$(pool_states)"
+			for guid in ${queue}; do
+				pool_state "${guid}" "${states}"
+				case "${state}:${event}" in
+				whole:* | refused:* | degraded:end | faulted:end) ;;
+				*) continue ;;
+				esac
+				queue="$(echo " ${queue} " | sed "s/ ${guid} / /")"
+				seen="${seen}${guid} "
+				# shellcheck disable=SC2086
+				"${ZPOOL}" import -o cachefile=none \
+				    ${ZPOOL_IMPORT_OPTS} "${guid}" &&
+				    say "pool ${guid} appeared and is imported now"
+			done
+			[ "${event}" != "end" ] || return 0
+			;;
+		*)
+			case "${seen} ${queue} " in
+			*" ${event} "*) ;;
+			*) queue="${queue} ${event}" ;;
+			esac
+			[ -z "${queue}" ] || [ -n "${check}" ] || later 1 check
+			check="${queue:+1}"
+			;;
+		esac
+	done
+}
+
+case "$1${2:+ POOL}" in
 --root) import_root ;;
+--wait-cache | --wait-scan)
+	# Only the root pool is needed in the initramfs, and /run is kept
+	[ ! -e /etc/initrd-release ] || exit 0
+	# Without the module, such as in a container, nothing will appear
+	[ -e /sys/module/zfs ] || exit 0
+	case "$1" in
+	--wait-cache) wait_cache ;;
+	--wait-scan)
+		wait_scan
+		;;
+	esac
+	;;
+--late) late ;;
+"--late POOL") late_pool "$2" ;;
+--late-scan) late_scan ;;
+"--forget POOL") forget "$2" ;;
 *)
-	echo "usage: $0 --root" >&2
+	echo "usage: $0 --forget POOL" >&2
 	exit 2
 	;;
 esac
