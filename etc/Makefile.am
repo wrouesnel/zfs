@@ -67,6 +67,13 @@ systemdunit_DATA = \
 
 SUBSTFILES += $(systemdunit_DATA)
 
+nodist_zfsexec_SCRIPTS = \
+	%D%/systemd/zfs-import-pool
+
+SUBSTFILES        += $(nodist_zfsexec_SCRIPTS)
+SHELLCHECKSCRIPTS += $(nodist_zfsexec_SCRIPTS)
+$(call SHELLCHECK_OPTS,$(nodist_zfsexec_SCRIPTS)): SHELLCHECK_SHELL = sh
+
 INSTALL_DATA_HOOKS += systemd-install-data-hook
 systemd-install-data-hook:
 	$(MKDIR_P) "$(DESTDIR)$(systemdunitdir)"

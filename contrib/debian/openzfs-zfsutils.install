@@ -35,6 +35,7 @@ usr/bin/zvol_wait
 usr/lib/modules-load.d/
 usr/lib/zfs-linux/zpool.d/
 usr/lib/zfs-linux/zpool_influxdb
+usr/lib/zfs-linux/zfs-import-pool
 usr/lib/zfs-linux/zfs_prepare_disk
 usr/bin/zarcsummary
 usr/bin/zarcstat
