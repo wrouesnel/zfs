@@ -370,16 +370,20 @@ check_filesystem(spa_t *spa, uint64_t head_ds, zbookmark_err_phys_t *zep,
 
 	dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
 
-	/* Check only snapshots created from this file system. */
-	while (snap_obj != 0 && zep->zb_birth < snap_obj_txg &&
-	    snap_obj_txg <= txg_to_consider) {
+	/*
+	 * Check only snapshots created from this file system, newest first.
+	 * Skip the ones taken after the block was rewritten (they hold the
+	 * new block), but go on to the older ones, which may still hold it.
+	 */
+	while (snap_obj != 0 && zep->zb_birth < snap_obj_txg) {
 
 		error = dsl_dataset_hold_obj_flags(dp, snap_obj,
 		    DS_HOLD_FLAG_DECRYPT, FTAG, &ds);
 		if (error != 0)
 			goto out;
 
-		if (dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj != head_ds) {
+		if (snap_obj_txg > txg_to_consider ||
+		    dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj != head_ds) {
 			snap_obj = dsl_dataset_phys(ds)->ds_prev_snap_obj;
 			snap_obj_txg = dsl_dataset_phys(ds)->ds_prev_snap_txg;
 			dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
