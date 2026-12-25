@@ -3372,6 +3372,7 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 	const char	*snm = scnp->cn_nameptr;
 	const char	*tnm = tcnp->cn_nameptr;
 	boolean_t	exchange = B_FALSE;
+	uint64_t	wait_txg = 0;
 	int		error;
 
 	tdzp = VTOZ(tdvp);
@@ -3665,6 +3666,8 @@ zfs_do_rename_impl(vnode_t *sdvp, vnode_t **svpp, struct componentname *scnp,
 			cache_vop_rename(sdvp, *svpp, tdvp, *tvpp, scnp, tcnp);
 		}
 	}
+	if (error == 0)
+		wait_txg = zfs_rename_unreplayable_txg(tdzp, szp, tx);
 
 	dmu_tx_commit(tx);
 
@@ -3677,6 +3680,7 @@ out_seq:
 		vn_seqc_write_end(tdvp);
 
 out:
+	zfs_rename_wait_synced(tdzp, wait_txg);
 	if (error == 0 && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 		error = zil_commit(zilog, 0);
 	zfs_exit(zfsvfs, FTAG);
@@ -3801,7 +3805,8 @@ zfs_symlink(znode_t *dzp, const char *name, vattr_t *vap,
 		return (error);
 	}
 
-	if (zfs_acl_ids_overquota(zfsvfs, &acl_ids, zfs_inherit_projid(dzp))) {
+	/* Symlinks have no project ID, see SA_SYMLINK_OFFSET. */
+	if (zfs_acl_ids_overquota(zfsvfs, &acl_ids, ZFS_DEFAULT_PROJID)) {
 		zfs_acl_ids_free(&acl_ids);
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EDQUOT));
