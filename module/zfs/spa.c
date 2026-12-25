@@ -3803,7 +3803,9 @@ spa_load(spa_t *spa, spa_load_state_t state, spa_import_type_t type)
 	spa_import_progress_set_notes(spa, "spa_load()");
 
 	gethrestime(&spa->spa_loaded_ts);
+	spa->spa_load_unchecked = B_TRUE;
 	error = spa_load_impl(spa, type, &ereport);
+	spa->spa_load_unchecked = B_FALSE;
 
 	/*
 	 * Don't count references from objsets that are already closed
@@ -5772,6 +5774,7 @@ spa_ld_load_vdev_metadata(spa_t *spa)
 	 * Propagate the leaf DTLs we just loaded all the way up the vdev tree.
 	 */
 	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
+	spa->spa_load_unchecked = B_FALSE;
 	vdev_dtl_reassess(rvd, 0, 0, B_FALSE, B_FALSE);
 	spa_config_exit(spa, SCL_ALL, FTAG);
 

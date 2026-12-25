@@ -5269,6 +5269,17 @@ zio_vdev_io_start(zio_t *zio)
 	VERIFY(zio->io_type != ZIO_TYPE_WRITE || spa_writeable(spa));
 
 	/*
+	 * Until the load has found and closed the devices that were written
+	 * without the rest of the pool, their blocks look damaged, and a
+	 * repair would destroy the only copy of what they hold.
+	 */
+	if ((zio->io_flags & ZIO_FLAG_IO_REPAIR) && spa->spa_load_unchecked) {
+		ASSERT(zio->io_type == ZIO_TYPE_WRITE);
+		zio_vdev_io_bypass(zio);
+		return (zio);
+	}
+
+	/*
 	 * If this is a repair I/O, and there's no self-healing involved --
 	 * that is, we're just resilvering what we expect to resilver --
 	 * then don't do the I/O unless zio's txg is actually in vd's DTL.
