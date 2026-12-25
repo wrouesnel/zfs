@@ -634,6 +634,9 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	uint64_t clear_setid_bits_txg = 0;
 	boolean_t o_direct_defer = B_FALSE;
 	boolean_t refault = B_FALSE;
+#ifdef __linux__
+	offset_t retried = -1;	/* block whose copy was started again */
+#endif
 
 	/*
 	 * Fasttrack empty write
@@ -859,12 +862,33 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 			    blksz);
 			ASSERT(abuf != NULL);
 			ASSERT(arc_buf_size(abuf) == blksz);
-			if ((error = zfs_uiocopy(abuf->b_data, blksz,
-			    UIO_WRITE, uio, &nbytes))) {
+			error = zfs_uiocopy(abuf->b_data, blksz, UIO_WRITE,
+			    uio, &nbytes);
+			/* On Linux the copy can stop early without an error. */
+			if (error == 0 && nbytes != blksz)
+				error = SET_ERROR(EFAULT);
+			if (error != 0) {
 				dmu_return_arcbuf(abuf);
+#ifdef __linux__
+				/*
+				 * The uio is still at the start of the block.
+				 * Fault its source in and start the block
+				 * again, but only once: this copy may take
+				 * page faults, so if it fails again the source
+				 * can't be read.
+				 */
+				if (error == EFAULT && retried != woff) {
+					retried = woff;
+					error = zfs_uio_prefaultpages(blksz,
+					    uio);
+					if (error == 0) {
+						pfbytes = blksz;
+						continue;
+					}
+				}
+#endif
 				break;
 			}
-			ASSERT3S(nbytes, ==, blksz);
 		} else {
 			nbytes = MIN(n, (DMU_MAX_ACCESS >> 1) -
 			    P2PHASE(woff, blksz));
