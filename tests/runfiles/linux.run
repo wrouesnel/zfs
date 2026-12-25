@@ -181,7 +181,7 @@ tests = ['getfsuuid_001_pos', 'getfsuuid_002_pos', 'getfsuuid_003_pos']
 tags = ['functional', 'getfsuuid']
 
 [tests/functional/io:Linux]
-tests = ['libaio', 'io_uring']
+tests = ['libaio', 'io_uring', 'write_source_fault']
 tags = ['functional', 'io']
 
 [tests/functional/largest_pool:Linux]
