@@ -101,6 +101,33 @@ static uint64_t zfs_vnops_read_chunk_size = 1024 * 1024;
 static uint64_t zfs_vnops_read_chunk_size = DMU_MAX_ACCESS / 2;
 #endif
 
+/*
+ * Give a symlink that has just been loaded, or loaded again by a receive or a
+ * rollback, a z_seq that no NFS client has seen. SA_ZPL_SEQ isn't added to
+ * symlinks, see ZFS_PERSIST_SEQ(), and the object can have changed since the
+ * last value was shown. If it has the attribute, don't go below it.
+ * z_zfsvfs may not be set yet.
+ */
+void
+zfs_symlink_seq_init(objset_t *os, znode_t *zp)
+{
+	zp->z_seq = MAX(zp->z_seq, spa_symlink_seq_next(dmu_objset_spa(os)));
+}
+
+/*
+ * The value that tells an NFS client whether a file has changed.
+ */
+uint64_t
+zfs_change_cookie(znode_t *zp)
+{
+	uint64_t seq = atomic_load_64(&zp->z_seq);
+
+	if ((zp->z_mode & S_IFMT) == S_IFLNK)
+		spa_symlink_seq_shown(dmu_objset_spa(ZTOZSB(zp)->z_os), seq);
+
+	return (seq);
+}
+
 int
 zfs_fsync(znode_t *zp, int syncflag, cred_t *cr)
 {

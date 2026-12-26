@@ -117,10 +117,16 @@ extern "C" {
  * Persist zp->z_seq: mark z_has_seq and add SA_ZPL_SEQ to the caller's
  * bulk. No-op for legacy (non-SA-native) znodes. Chunked writers add
  * SA_ZPL_SEQ once before their loop and set z_has_seq per chunk instead.
+ *
+ * It is not added to a symlink. Boot loaders read the target from the bonus
+ * buffer only, and 8 more bytes there can move the target of a symlink with
+ * an xattr, such as an SELinux label, to the spill block. A symlink that
+ * already has the attribute keeps it. See zfs_symlink_seq_init().
  */
 #define	ZFS_PERSIST_SEQ(zp, bulk, count) \
 { \
-	if ((zp)->z_is_sa) { \
+	if ((zp)->z_is_sa && ((zp)->z_has_seq || \
+	    ((zp)->z_mode & S_IFMT) != S_IFLNK)) { \
 		(zp)->z_has_seq = B_TRUE; \
 		SA_ADD_BULK_ATTR((bulk), (count), SA_ZPL_SEQ(ZTOZSB(zp)), \
 		    NULL, &(zp)->z_seq, 8); \

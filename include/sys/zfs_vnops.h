@@ -21,6 +21,8 @@
 
 extern int zfs_bclone_enabled;
 
+extern void zfs_symlink_seq_init(objset_t *, znode_t *);
+extern uint64_t zfs_change_cookie(znode_t *);
 extern int zfs_fsync(znode_t *, int, cred_t *);
 extern int zfs_read(znode_t *, zfs_uio_t *, int, cred_t *);
 extern int zfs_write(znode_t *, zfs_uio_t *, int, cred_t *);

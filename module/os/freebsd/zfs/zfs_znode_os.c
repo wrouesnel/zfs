@@ -52,6 +52,7 @@
 #include <sys/sa.h>
 #include <sys/zfs_sa.h>
 #include <sys/zfs_stat.h>
+#include <sys/zfs_vnops.h>
 
 #include "zfs_prop.h"
 #include "zfs_comutil.h"
@@ -503,13 +504,15 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	 * Restore z_seq from SA_ZPL_SEQ when present, marking the file migrated
 	 * via the in-core z_has_seq (never persisted). Absence keeps the
 	 * default z_seq; FreeBSD's va_filerev never folded ctime in, so no
-	 * seed is needed across the upgrade.
+	 * seed is needed across the upgrade. Symlinks aren't migrated.
 	 */
 	if (zp->z_is_sa && sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
 	    &zp->z_seq, sizeof (zp->z_seq)) == 0)
 		zp->z_has_seq = B_TRUE;
 	else
 		zp->z_has_seq = B_FALSE;
+	if (S_ISLNK(mode))
+		zfs_symlink_seq_init(zfsvfs->z_os, zp);
 
 	zp->z_projid = projid;
 	zp->z_mode = mode;
@@ -1215,6 +1218,8 @@ zfs_rezget(znode_t *zp)
 	zp->z_has_seq = (zp->z_is_sa &&
 	    sa_lookup(zp->z_sa_hdl, SA_ZPL_SEQ(zfsvfs),
 	    &zp->z_seq, sizeof (zp->z_seq)) == 0);
+	if (S_ISLNK(mode))
+		zfs_symlink_seq_init(zfsvfs->z_os, zp);
 
 	zp->z_mode = mode;
 

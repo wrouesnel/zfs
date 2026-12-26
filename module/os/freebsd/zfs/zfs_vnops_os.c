@@ -2006,7 +2006,7 @@ zfs_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr)
 		vap->va_rdev = NODEV;
 	vap->va_gen = zp->z_gen;
 	vap->va_flags = 0;	/* FreeBSD: Reset chflags(2) flags. */
-	vap->va_filerev = atomic_load_64(&zp->z_seq);
+	vap->va_filerev = zfs_change_cookie(zp);
 
 	/*
 	 * Add in any requested optional attributes and the create time.

@@ -1813,7 +1813,7 @@ zfs_getattr_fast(const zidmap_t *idmap, u32 request_mask, struct inode *ip,
 		 * changes and bump z_seq under z_lock, so the cookie
 		 * returned always matches the attributes returned with it.
 		 */
-		sp->change_cookie = atomic_load_64(&zp->z_seq);
+		sp->change_cookie = zfs_change_cookie(zp);
 		sp->attributes |= STATX_ATTR_CHANGE_MONOTONIC;
 		sp->result_mask |= STATX_CHANGE_COOKIE;
 	}

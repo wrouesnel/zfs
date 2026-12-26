@@ -2041,6 +2041,44 @@ spa_first_txg(spa_t *spa)
 	return (spa->spa_first_txg);
 }
 
+/*
+ * Change cookies of symlinks. Their z_seq isn't stored, so it needs a first
+ * value that is above every one that an NFS client has been shown, whenever the
+ * znode is loaded again.
+ *
+ * - Since the pool was imported: spa_symlink_seq is the highest one shown.
+ * - Before that: a cookie is based on the last synced txg, and an import syncs
+ *   a txg before anything is mounted. This doesn't depend on a clock, and it
+ *   holds when the pool moves to another system. The low bits leave room for
+ *   16M changes in each txg.
+ *
+ * SPA_SYMLINK_SEQ_BASE is above the values that are made from a ctime, which
+ * versions without SA_ZPL_SEQ show: (ctime << 32), until 2037.
+ */
+#define	SPA_SYMLINK_SEQ_BASE	(0x7fULL << 56)
+#define	SPA_SYMLINK_SEQ_SHIFT	24
+
+uint64_t
+spa_symlink_seq_next(spa_t *spa)
+{
+	return (MAX(atomic_load_64(&spa->spa_symlink_seq) + 1,
+	    SPA_SYMLINK_SEQ_BASE +
+	    (spa_last_synced_txg(spa) << SPA_SYMLINK_SEQ_SHIFT)));
+}
+
+void
+spa_symlink_seq_shown(spa_t *spa, uint64_t seq)
+{
+	uint64_t old = atomic_load_64(&spa->spa_symlink_seq);
+
+	while (old < seq) {
+		uint64_t cur = atomic_cas_64(&spa->spa_symlink_seq, old, seq);
+		if (cur == old)
+			break;
+		old = cur;
+	}
+}
+
 uint64_t
 spa_syncing_txg(spa_t *spa)
 {
