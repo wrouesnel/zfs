@@ -33,7 +33,7 @@
 .Nm zpool
 .Cm online
 .Op Fl Sy -power
-.Op Fl Sy e
+.Op Fl Sy ef
 .Ar pool
 .Ar device Ns …
 .
@@ -70,12 +70,19 @@ Upon reboot, the specified physical device reverts to its previous state.
 .Nm zpool
 .Cm online
 .Op Fl -power
-.Op Fl e
+.Op Fl ef
 .Ar pool
 .Ar device Ns …
 .Xc
 Brings the specified physical device online.
 This command is not applicable to spares.
+A device that was written to without the rest of the pool is not brought online,
+unless
+.Fl f
+is given; see
+.Sx Devices That Were Used Separately
+in
+.Xr zpoolconcepts 7 .
 .Bl -tag -width Ds
 .It Fl -power
 Power on the device's slot in the storage enclosure and wait for the device
@@ -88,6 +95,20 @@ This flag currently works on Linux only.
 Expand the device to use all available space.
 If the device is part of a mirror or raidz then all devices must be expanded
 before the new space will become available to the pool.
+.It Fl f
+Take the device back even if it may hold different data.
+What the pool wrote while the device was away is written to it, and everything
+that was written to it without the pool is lost.
+All other data on it is kept.
+If the system crashes before the resilver is done, it goes on after the next
+import.
+If that happens right after the command was given, the device may be left out
+again, and the command has to be repeated.
+See
+.Sx Devices That Were Used Separately
+in
+.Xr zpoolconcepts 7
+for what to do before and after.
 .El
 .El
 .

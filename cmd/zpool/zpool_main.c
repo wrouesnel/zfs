@@ -316,7 +316,8 @@ static const char *vdev_aux_str[] = {
 	"EXTERNAL_PERSIST",
 	"ACTIVE",
 	"CHILDREN_OFFLINE",
-	"ASHIFT_TOO_BIG"
+	"ASHIFT_TOO_BIG",
+	"DIVERGED"
 };
 
 static const char *vdev_init_state_str[] = {
@@ -3017,8 +3018,8 @@ print_status_config(zpool_handle_t *zhp, status_cbdata_t *cb, const char *name,
 		}
 	}
 
-	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_NOT_PRESENT,
-	    &notpresent) == 0) {
+	if (vs->vs_aux != VDEV_AUX_DIVERGED && nvlist_lookup_uint64(nv,
+	    ZPOOL_CONFIG_NOT_PRESENT, &notpresent) == 0) {
 		verify(nvlist_lookup_string(nv, ZPOOL_CONFIG_PATH, &path) == 0);
 		(void) printf("  %s %s", "was", path);
 	} else if (vs->vs_aux != 0) {
@@ -3091,6 +3092,10 @@ print_status_config(zpool_handle_t *zhp, status_cbdata_t *cb, const char *name,
 
 		case VDEV_AUX_SPLIT_POOL:
 			(void) printf("split into new pool");
+			break;
+
+		case VDEV_AUX_DIVERGED:
+			(void) printf("may hold different data");
 			break;
 
 		case VDEV_AUX_ACTIVE:
@@ -3265,6 +3270,10 @@ print_import_config(status_cbdata_t *cb, const char *name, nvlist_t *nv,
 			(void) printf("invalid label");
 			break;
 
+		case VDEV_AUX_DIVERGED:
+			(void) printf("may hold different data");
+			break;
+
 		default:
 			(void) printf("corrupted data");
 			break;
@@ -3377,6 +3386,32 @@ print_class_vdevs(zpool_handle_t *zhp, status_cbdata_t *cb, nvlist_t *nv,
 }
 
 /*
+ * Print the devices that were left out of a pool, which were used together,
+ * and all its others.
+ */
+static void
+print_diverged_sets(nvlist_t *config)
+{
+	const char *keys[] = { ZPOOL_CONFIG_DIVERGED_DEVICES,
+	    ZPOOL_CONFIG_CURRENT_DEVICES };
+	char **paths;
+	nvlist_t *nvinfo;
+	uint_t n;
+
+	if (nvlist_lookup_nvlist(config, ZPOOL_CONFIG_LOAD_INFO, &nvinfo) != 0)
+		return;
+
+	for (int k = 0; k < ARRAY_SIZE(keys); k++) {
+		if (nvlist_lookup_string_array(nvinfo, keys[k], &paths,
+		    &n) != 0)
+			continue;
+		(void) printf("\tset %d:\n", k + 1);
+		for (uint_t i = 0; i < n; i++)
+			(void) printf("\t  %s\n", paths[i]);
+	}
+}
+
+/*
  * Display the status for the given pool.
  */
 static int
@@ -3461,6 +3496,14 @@ show_import(nvlist_t *config, boolean_t report_error)
 	case ZPOOL_STATUS_OFFLINE_DEV:
 		(void) printf_color(ANSI_YELLOW, "One or more devices "
 		    "are offlined.\n");
+		break;
+
+	case ZPOOL_STATUS_DIVERGED_DEV:
+		(void) printf_color(ANSI_YELLOW, "One or more devices may "
+		    "hold different data: they were\n"
+		    "\t%swritten to without the rest of the pool.  They are "
+		    "left out of the\n\t%simport and nothing on them is "
+		    "changed.\n", indent, indent);
 		break;
 
 	case ZPOOL_STATUS_CORRUPT_POOL:
@@ -3689,6 +3732,14 @@ show_import(nvlist_t *config, boolean_t report_error)
 			    "that supports the\n"
 			    "\t%srequired feature(s), or recreate the pool "
 			    "from backup.\n", indent, indent);
+			break;
+		case ZPOOL_STATUS_DIVERGED_DEV:
+			(void) printf("The pool cannot be imported from a "
+			    "mix of both.  Connect all devices of\n"
+			    "\t%sone of these sets and try again, or import "
+			    "the pool with\n"
+			    "\t%s'-o readonly=on'.\n", indent, indent);
+			print_diverged_sets(config);
 			break;
 		case ZPOOL_STATUS_MISSING_DEV_R:
 		case ZPOOL_STATUS_MISSING_DEV_NR:
@@ -8158,7 +8209,13 @@ zpool_do_online(int argc, char **argv)
 				(void) printf("warning: device '%s' "
 				    "onlined, but remains in faulted state\n",
 				    argv[i]);
-				if (newstate == VDEV_STATE_FAULTED)
+				boolean_t missing;
+				(void) zpool_refresh_stats(zhp, &missing);
+				if (zpool_vdev_is_diverged(zhp, argv[i]))
+					(void) printf("it may hold different "
+					    "data and was left out; see "
+					    "'zpool status'\n");
+				else if (newstate == VDEV_STATE_FAULTED)
 					(void) printf("use 'zpool "
 					    "clear' to restore a faulted "
 					    "device\n");
@@ -9675,8 +9732,8 @@ vdev_stats_nvlist(zpool_handle_t *zhp, status_cbdata_t *cb, nvlist_t *nv,
 		    cb->cb_json_as_int, ZFS_NICENUM_1024);
 	}
 
-	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_NOT_PRESENT,
-	    &notpresent) == 0) {
+	if (vs->vs_aux != VDEV_AUX_DIVERGED && nvlist_lookup_uint64(nv,
+	    ZPOOL_CONFIG_NOT_PRESENT, &notpresent) == 0) {
 		nice_num_str_nvlist(vds, ZPOOL_CONFIG_NOT_PRESENT,
 		    1, B_TRUE, cb->cb_json_as_int, ZFS_NICENUM_BYTES);
 		fnvlist_add_string(vds, "was",
@@ -11004,6 +11061,19 @@ print_dedup_stats(zpool_handle_t *zhp, nvlist_t *config, boolean_t literal)
 #define	ST_SIZE	4096
 #define	AC_SIZE	2048
 
+/*
+ * If so, a device that was left out may have a good copy.
+ */
+static boolean_t
+pool_has_data_errors(zpool_handle_t *zhp)
+{
+	uint64_t nerr = 0;
+
+	(void) nvlist_lookup_uint64(zpool_get_config(zhp, NULL),
+	    ZPOOL_CONFIG_ERRCOUNT, &nerr);
+	return (nerr != 0);
+}
+
 static void
 print_status_reason(zpool_handle_t *zhp, status_cbdata_t *cbp,
     zpool_status_t reason, zpool_errata_t errata, nvlist_t *item)
@@ -11076,6 +11146,21 @@ print_status_reason(zpool_handle_t *zhp, status_cbdata_t *cbp,
 		(void) snprintf(action, AC_SIZE, "Online the device "
 		    "using 'zpool online' or replace the device with\n\t'zpool "
 		    "replace'.\n");
+		break;
+
+	case ZPOOL_STATUS_DIVERGED_DEV:
+		(void) snprintf(status, ST_SIZE,
+		    "One or more devices may hold different data: they were "
+		    "written to\n\twithout the rest of the pool.  They were "
+		    "left out, and nothing on them\n\thas been changed.%s\n",
+		    pool_has_data_errors(zhp) ?
+		    "  THE POOL IS MISSING DATA THAT\n\tMAY STILL BE ON "
+		    "SUCH A DEVICE.  Do not clear or replace it." : "");
+		(void) snprintf(action, AC_SIZE, "Look at what they hold "
+		    "first.  'zpool online -f' takes a device back and\n"
+		    "\toverwrites what was written to it without the pool.  "
+		    "See 'Devices That\n\tWere Used Separately' in "
+		    "zpoolconcepts(7).\n");
 		break;
 
 	case ZPOOL_STATUS_REMOVED_DEV:
