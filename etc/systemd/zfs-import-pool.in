@@ -95,7 +95,9 @@ search_dirs() {
 # finds.
 # STATE is
 #	whole	 all devices are there, except those that the pool was already
-#		 imported without: zpool shows them by their GUID only
+#		 imported without: zpool shows them by their GUID only.  A
+#		 device that is left out because it may hold different data is
+#		 there, too.
 #	degraded MISSING aren't there, but it can be imported
 #	unusable it can't be imported without MISSING
 #	faulted	 its metadata can't be read.  Either it is damaged, or a special
@@ -131,6 +133,7 @@ pool_states() {
 		# pool itself has no space in front, and mirror-0 and the like
 		# are UNAVAIL only because of their devices.
 		/^\t +[^ ]+ +UNAVAIL/ && $1 !~ /^[0-9]+$/ &&
+		    !/(may hold|holds) different data$/ &&
 		    $1 !~ /^(mirror|raidz[1-3]?|draid[^ ]*|replacing|spare)-[0-9]+$/ {
 			missing = missing (missing == "" ? "" : " ") $1
 		}
