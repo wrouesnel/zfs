@@ -38,6 +38,14 @@ typedef struct spa_vdev_removal {
 	boolean_t	svr_thread_exit;
 
 	/*
+	 * Some data could not be read or written.  The mapping of the segment
+	 * is synced all the same, so this must be synced with it (see
+	 * vdev_mapping_sync()): the removal must not complete, also when it
+	 * resumes after a crash.
+	 */
+	boolean_t	svr_copy_failed;
+
+	/*
 	 * New mappings to write out each txg.
 	 */
 	list_t		svr_new_segments[TXG_SIZE];
