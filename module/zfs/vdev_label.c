@@ -1027,6 +1027,20 @@ vdev_inuse(vdev_t *vd, uint64_t crtxg, vdev_labeltype_t reason,
 		return (B_FALSE);
 
 	/*
+	 * A device that was left out of its pool because it has data of its own
+	 * is only given up by clearing its label first.
+	 */
+	if (state != POOL_STATE_SPARE && state != POOL_STATE_L2CACHE) {
+		spa_t *pspa = spa_by_guid(pool_guid, device_guid);
+		vdev_t *pvd = (pspa == NULL) ? NULL :
+		    vdev_lookup_by_guid(pspa->spa_root_vdev, device_guid);
+
+		if (pvd != NULL &&
+		    pvd->vdev_stat.vs_aux == VDEV_AUX_DIVERGED)
+			return (B_TRUE);
+	}
+
+	/*
 	 * If the transaction group is zero, then this an initialized (but
 	 * unused) label.  This is only an error if the create transaction
 	 * on-disk is the same as the one we're using now, in which case the

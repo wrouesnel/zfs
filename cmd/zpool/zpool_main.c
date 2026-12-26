@@ -485,7 +485,7 @@ get_usage(zpool_help_t idx)
 		return ("\toffline [--power]|[[-f][-t]] <pool> "
 		    "<device> ...\n");
 	case HELP_ONLINE:
-		return ("\tonline [--power][-e] <pool> <device> "
+		return ("\tonline [--power][-ef] <pool> <device> "
 		    "...\n");
 	case HELP_REPLACE:
 		return ("\treplace [-fsw] [-o property=value] "
@@ -8084,10 +8084,13 @@ zpool_do_online(int argc, char **argv)
 	};
 
 	/* check options */
-	while ((c = getopt_long(argc, argv, "e", long_options, NULL)) != -1) {
+	while ((c = getopt_long(argc, argv, "ef", long_options, NULL)) != -1) {
 		switch (c) {
 		case 'e':
 			flags |= ZFS_ONLINE_EXPAND;
+			break;
+		case 'f':
+			flags |= ZFS_ONLINE_TAKE_BACK;
 			break;
 		case ZPOOL_OPTION_POWER:
 			is_power_on = B_TRUE;
