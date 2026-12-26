@@ -3469,10 +3469,14 @@ dsl_dataset_rollback_sync(void *arg, dmu_tx_t *tx)
  *
  * This mode is required any time the existing filesystem is mounted.  See
  * notes above zfs_suspend_fs() for further details.
+ *
+ * The caller holds the pool.  The filesystem or volume is suspended, and an
+ * import with a vdev on it may hold spa_namespace_lock until it is resumed, so
+ * that lock can't be taken here.
  */
 int
-dsl_dataset_rollback(const char *fsname, const char *tosnap, void *owner,
-    nvlist_t *result)
+dsl_dataset_rollback(spa_t *spa, const char *fsname, const char *tosnap,
+    void *owner, nvlist_t *result)
 {
 	dsl_dataset_rollback_arg_t ddra;
 
@@ -3481,7 +3485,7 @@ dsl_dataset_rollback(const char *fsname, const char *tosnap, void *owner,
 	ddra.ddra_owner = owner;
 	ddra.ddra_result = result;
 
-	return (dsl_sync_task(fsname, dsl_dataset_rollback_check,
+	return (dsl_sync_task_spa(spa, dsl_dataset_rollback_check,
 	    dsl_dataset_rollback_sync, &ddra,
 	    1, ZFS_SPACE_CHECK_RESERVED));
 }

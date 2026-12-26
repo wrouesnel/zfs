@@ -31,20 +31,14 @@ dsl_null_checkfunc(void *arg, dmu_tx_t *tx)
 }
 
 static int
-dsl_sync_task_common(const char *pool, dsl_checkfunc_t *checkfunc,
+dsl_sync_task_impl(spa_t *spa, dsl_checkfunc_t *checkfunc,
     dsl_syncfunc_t *syncfunc, dsl_sigfunc_t *sigfunc, void *arg,
     int blocks_modified, zfs_space_check_t space_check, boolean_t early)
 {
-	spa_t *spa;
 	dmu_tx_t *tx;
 	int err;
 	dsl_sync_task_t dst = { { { NULL } } };
-	dsl_pool_t *dp;
-
-	err = spa_open(pool, &spa, FTAG);
-	if (err != 0)
-		return (err);
-	dp = spa_get_dsl(spa);
+	dsl_pool_t *dp = spa_get_dsl(spa);
 
 top:
 	tx = dmu_tx_create_dd(dp->dp_mos_dir);
@@ -66,7 +60,6 @@ top:
 
 	if (err != 0) {
 		dmu_tx_commit(tx);
-		spa_close(spa, FTAG);
 		return (err);
 	}
 
@@ -95,8 +88,24 @@ top:
 		goto top;
 	}
 
-	spa_close(spa, FTAG);
 	return (dst.dst_error);
+}
+
+static int
+dsl_sync_task_common(const char *pool, dsl_checkfunc_t *checkfunc,
+    dsl_syncfunc_t *syncfunc, dsl_sigfunc_t *sigfunc, void *arg,
+    int blocks_modified, zfs_space_check_t space_check, boolean_t early)
+{
+	spa_t *spa;
+	int err;
+
+	err = spa_open(pool, &spa, FTAG);
+	if (err != 0)
+		return (err);
+	err = dsl_sync_task_impl(spa, checkfunc, syncfunc, sigfunc, arg,
+	    blocks_modified, space_check, early);
+	spa_close(spa, FTAG);
+	return (err);
 }
 
 /*
@@ -128,6 +137,19 @@ dsl_sync_task(const char *pool, dsl_checkfunc_t *checkfunc,
     int blocks_modified, zfs_space_check_t space_check)
 {
 	return (dsl_sync_task_common(pool, checkfunc, syncfunc, NULL, arg,
+	    blocks_modified, space_check, B_FALSE));
+}
+
+/*
+ * The same for a pool that the caller holds.  This doesn't take
+ * spa_namespace_lock, which dsl_sync_task() needs to look up the pool.
+ */
+int
+dsl_sync_task_spa(spa_t *spa, dsl_checkfunc_t *checkfunc,
+    dsl_syncfunc_t *syncfunc, void *arg,
+    int blocks_modified, zfs_space_check_t space_check)
+{
+	return (dsl_sync_task_impl(spa, checkfunc, syncfunc, NULL, arg,
 	    blocks_modified, space_check, B_FALSE));
 }
 

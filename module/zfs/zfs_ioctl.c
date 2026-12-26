@@ -5114,6 +5114,7 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	zfsvfs_t *zfsvfs;
 	zvol_state_handle_t *zv;
 	const char *target = NULL;
+	spa_t *spa;
 	int error;
 
 	(void) nvlist_lookup_string(innvl, "target", &target);
@@ -5129,6 +5130,10 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 			return (SET_ERROR(EINVAL));
 	}
 
+	error = spa_open(fsname, &spa, FTAG);
+	if (error != 0)
+		return (error);
+
 	if (getzfsvfs(fsname, &zfsvfs) == 0) {
 		dsl_dataset_t *ds;
 
@@ -5137,8 +5142,8 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		if (error == 0) {
 			int resume_err;
 
-			error = dsl_dataset_rollback(fsname, target, zfsvfs,
-			    outnvl);
+			error = dsl_dataset_rollback(spa, fsname, target,
+			    zfsvfs, outnvl);
 			resume_err = zfs_resume_fs(zfsvfs, ds);
 			error = error ? error : resume_err;
 		}
@@ -5146,13 +5151,14 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	} else if (zvol_suspend(fsname, &zv) == 0) {
 		int resume_err;
 
-		error = dsl_dataset_rollback(fsname, target, zvol_tag(zv),
+		error = dsl_dataset_rollback(spa, fsname, target, zvol_tag(zv),
 		    outnvl);
-		resume_err = zvol_resume(zv);
+		resume_err = zvol_resume(zv, spa);
 		error = error ? error : resume_err;
 	} else {
-		error = dsl_dataset_rollback(fsname, target, NULL, outnvl);
+		error = dsl_dataset_rollback(spa, fsname, target, NULL, outnvl);
 	}
+	spa_close(spa, FTAG);
 	return (error);
 }
 
@@ -5923,7 +5929,7 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			int resume_err;
 
 			error = dmu_recv_end(&drc, zvol_tag(zv));
-			resume_err = zvol_resume(zv);
+			resume_err = zvol_resume(zv, spa);
 			error = error ? error : resume_err;
 		} else {
 			error = dmu_recv_end(&drc, NULL);

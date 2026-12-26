@@ -63,6 +63,12 @@
  * - take zv_suspend_lock if necessary, by the code path in question
  * - take zv_state_lock to protect zvol_state_t
  *
+ * spa_namespace_lock comes before all of them: an import holds it while it
+ * opens its vdevs, which may be zvols.  Code that has a zvol locked or
+ * suspended must not look up a pool or dataset by name.  An open can't take the
+ * locks in this order, so it only tries spa_namespace_lock, and starts over if
+ * it is busy.
+ *
  * The minor operations are issued to spa->spa_zvol_taskq queues, that are
  * single-threaded (to preserve order of minor operations), and are executed
  * through the zvol_task_cb that dispatches the specific operations. Therefore,
@@ -1377,7 +1383,8 @@ zvol_tag(zvol_state_t *zv)
 }
 
 /*
- * Suspend the zvol for recv and rollback.
+ * Suspend the zvol for recv and rollback.  The caller holds the pool until
+ * zvol_resume(), and must not take spa_namespace_lock in between.
  */
 int
 zvol_suspend(const char *name, zvol_state_t **zvp)
@@ -1431,7 +1438,7 @@ zvol_suspend(const char *name, zvol_state_t **zvp)
 }
 
 int
-zvol_resume(zvol_state_t *zv)
+zvol_resume(zvol_state_t *zv, spa_t *spa)
 {
 	int error = 0;
 
@@ -1440,17 +1447,17 @@ zvol_resume(zvol_state_t *zv)
 	mutex_enter(&zv->zv_state_lock);
 
 	if (zv->zv_open_count > 0) {
-		dsl_pool_t *dp;
+		dsl_pool_t *dp = spa_get_dsl(spa);
 		dsl_dataset_t *ds;
 
 		/* By object number, as zv_name may not follow a rename yet. */
-		VERIFY0(dsl_pool_hold(zv->zv_name, FTAG, &dp));
+		dsl_pool_config_enter(dp, FTAG);
 		VERIFY0(dsl_dataset_hold_obj(dp, zv->zv_dsobj, FTAG, &ds));
 		VERIFY3P(ds->ds_owner, ==, zv);
 		VERIFY(dsl_dataset_long_held(ds));
 		VERIFY0(dmu_objset_from_ds(ds, &zv->zv_objset));
 		dsl_dataset_rele(ds, FTAG);
-		dsl_pool_rele(dp, FTAG);
+		dsl_pool_config_exit(dp, FTAG);
 
 		/*
 		 * If the volume can't be set up again, all I/O to it fails

@@ -44,7 +44,7 @@ extern int zvol_set_volthreading(const char *, boolean_t);
 extern int zvol_set_common(const char *, zfs_prop_t, zprop_source_t, uint64_t);
 extern int zvol_set_ro(const char *, boolean_t);
 extern int zvol_suspend(const char *, zvol_state_handle_t **);
-extern int zvol_resume(zvol_state_handle_t *);
+extern int zvol_resume(zvol_state_handle_t *, spa_t *);
 extern void *zvol_tag(zvol_state_handle_t *);
 
 extern int zvol_init(void);
