@@ -14,6 +14,7 @@
  */
 
 #include <sys/zfs_context.h>
+#include <sys/stat.h>
 #include <sys/vnode.h>
 #include <sys/sa.h>
 #include <sys/zfs_acl.h>

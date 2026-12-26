@@ -126,17 +126,25 @@ zfs_seq_bump(znode_t *zp)
  * it from the ctime: above any cookie that the earlier code could have
  * presented ((ctime << 32) | low), and below those of spa_change_seq_next().
  *
- * zp->z_zfsvfs may not be set yet.
+ * Symlinks aren't migrated, see ZFS_PERSIST_SEQ(), so one without the attribute
+ * may have changed since. Give it a new value each time: a client then reads
+ * the symlink again, but doesn't miss a change.
+ *
+ * zp->z_zfsvfs and zp->z_mode may not be set yet.
  */
 void
-zfs_seq_load(zfsvfs_t *zfsvfs, znode_t *zp)
+zfs_seq_load(zfsvfs_t *zfsvfs, znode_t *zp, mode_t mode)
 {
 	uint64_t ctime[2];
 
 	zp->z_has_seq = (zp->z_is_sa && sa_lookup(zp->z_sa_hdl,
 	    SA_ZPL_SEQ(zfsvfs), &zp->z_seq, sizeof (zp->z_seq)) == 0);
-	if (!zp->z_has_seq && sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs),
-	    ctime, sizeof (ctime)) == 0)
+	if (zp->z_has_seq)
+		return;
+	if (S_ISLNK(mode))
+		zp->z_seq = spa_change_seq_next(zfsvfs->z_spa, 0);
+	else if (sa_lookup(zp->z_sa_hdl, SA_ZPL_CTIME(zfsvfs), ctime,
+	    sizeof (ctime)) == 0)
 		zp->z_seq = ((ctime[0] + 1) << 32) + ctime[1];
 }
 

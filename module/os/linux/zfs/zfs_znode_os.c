@@ -584,7 +584,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 		goto error;
 	}
 
-	zfs_seq_load(zfsvfs, zp);
+	zfs_seq_load(zfsvfs, zp, mode);
 
 	zp->z_projid = projid;
 	zp->z_mode = ip->i_mode = mode;
@@ -1308,7 +1308,7 @@ zfs_rezget(znode_t *zp)
 	 * make ZFS_SEQ_MAY_GROW() skip the grow reservation while SA_ZPL_SEQ
 	 * is gone on disk.
 	 */
-	zfs_seq_load(zfsvfs, zp);
+	zfs_seq_load(zfsvfs, zp, mode);
 
 	zp->z_mode = ZTOI(zp)->i_mode = mode;
 	zfs_uid_write(ZTOI(zp), z_uid);
