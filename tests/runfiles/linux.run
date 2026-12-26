@@ -229,6 +229,10 @@ tests = ['pam_basic', 'pam_change_unmounted', 'pam_mount_recursively',
     'pam_nounmount', 'pam_recursive', 'pam_short_password']
 tags = ['functional', 'pam']
 
+[tests/functional/pool_diverged:Linux]
+tests = ['diverged_multihost']
+tags = ['functional', 'pool_diverged']
+
 [tests/functional/procfs:Linux]
 tests = ['procfs_list_basic', 'procfs_list_concurrent_readers',
     'procfs_list_stale_read', 'pool_state', 'taskq_summary_race']
