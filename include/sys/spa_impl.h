@@ -250,6 +250,7 @@ struct spa {
 	spa_load_state_t spa_load_state;	/* current load operation */
 	boolean_t	spa_indirect_vdevs_loaded; /* mappings loaded? */
 	boolean_t	spa_trust_config;	/* do we trust vdev tree? */
+	boolean_t	spa_load_unchecked;	/* may have diverged vdevs */
 	boolean_t	spa_load_mixed;		/* use diverged vdevs (r/o) */
 	boolean_t	spa_load_unproven;	/* some may only be behind */
 	boolean_t	spa_load_admit;		/* so use those	*/
