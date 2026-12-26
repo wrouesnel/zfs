@@ -397,6 +397,16 @@ struct vdev {
 	char		*vdev_enc_sysfs_path;	/* enclosure sysfs path */
 	char		*vdev_fru;	/* physical FRU location	*/
 	uint64_t	vdev_not_present; /* not present during import	*/
+	boolean_t	vdev_was_absent; /* the pool ran without it	*/
+	boolean_t	vdev_take_back;	/* the administrator insists	*/
+	boolean_t	vdev_has_our_ub; /* holds our newest uberblock	*/
+	vdev_ub_set_t	*vdev_ub_set;	/* its uberblocks, while judged */
+	uint64_t	vdev_ub_newest;	/* txg of the newest of them	*/
+	int		vdev_diverged_verdict; /* while they are judged	*/
+	uint64_t	vdev_diverged_missed; /* first txg that it missed */
+	boolean_t	vdev_diverged_likely; /* its label says so	*/
+	boolean_t	vdev_diverged_proven; /* its uberblocks say so	*/
+	boolean_t	vdev_diverged_admitted; /* the pool needs it	*/
 	uint64_t	vdev_unspare;	/* unspare when resilvering done */
 	boolean_t	vdev_nowritecache; /* true if flushwritecache failed */
 	boolean_t	vdev_has_trim;	/* TRIM is supported		*/

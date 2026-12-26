@@ -1781,6 +1781,144 @@ vdev_uberblock_load(vdev_t *rvd, uberblock_t *ub, nvlist_t **config)
 }
 
 /*
+ * The uberblocks of one or more leaves, each one once, by txg.  Vdevs keep the
+ * last 16 to 128.  Txgs in which nothing changed have none.
+ */
+static int
+vdev_ub_id_compare(const void *x, const void *y)
+{
+	const vdev_ub_id_t *a = x, *b = y;
+	int cmp = TREE_CMP(a->vui_txg, b->vui_txg);
+
+	for (int w = 0; cmp == 0 && w < 4; w++) {
+		cmp = TREE_CMP(a->vui_root.zc_word[w],
+		    b->vui_root.zc_word[w]);
+	}
+	return (cmp);
+}
+
+vdev_ub_set_t *
+vdev_ub_set_alloc(uint_t max)
+{
+	vdev_ub_set_t *set = vmem_zalloc(VDEV_UB_SET_SIZE(max), KM_SLEEP);
+
+	mutex_init(&set->vus_lock, NULL, MUTEX_DEFAULT, NULL);
+	avl_create(&set->vus_tree, vdev_ub_id_compare, sizeof (vdev_ub_id_t),
+	    offsetof(vdev_ub_id_t, vui_node));
+	set->vus_max = max;
+	return (set);
+}
+
+void
+vdev_ub_set_free(vdev_ub_set_t *set)
+{
+	void *cookie = NULL;
+
+	while (avl_destroy_nodes(&set->vus_tree, &cookie) != NULL)
+		;
+	avl_destroy(&set->vus_tree);
+	mutex_destroy(&set->vus_lock);
+	vmem_free(set, VDEV_UB_SET_SIZE(set->vus_max));
+}
+
+/*
+ * Is there an uberblock like this one, or another one of the same txg?
+ */
+ub_match_t
+vdev_ub_set_match(vdev_ub_set_t *set, const vdev_ub_id_t *id)
+{
+	avl_index_t where;
+	vdev_ub_id_t *near;
+
+	if (avl_find(&set->vus_tree, id, &where) != NULL)
+		return (UB_SAME);
+	near = avl_nearest(&set->vus_tree, where, AVL_BEFORE);
+	if (near != NULL && near->vui_txg == id->vui_txg)
+		return (UB_DIFFERENT);
+	near = avl_nearest(&set->vus_tree, where, AVL_AFTER);
+	if (near != NULL && near->vui_txg == id->vui_txg)
+		return (UB_DIFFERENT);
+	return (UB_UNKNOWN);
+}
+
+static void
+vdev_ub_set_read_done(zio_t *zio)
+{
+	uberblock_t *ub = abd_to_buf(zio->io_abd);
+	vdev_ub_set_t *set = zio->io_private;
+	avl_index_t where;
+
+	if (zio->io_error == 0 && uberblock_verify(ub) == 0) {
+		mutex_enter(&set->vus_lock);
+		vdev_ub_id_t *id = &set->vus_ids[set->vus_count];
+		if (set->vus_count < set->vus_max) {
+			id->vui_txg = ub->ub_txg;
+			id->vui_root = ub->ub_rootbp.blk_cksum;
+			if (avl_find(&set->vus_tree, id, &where) == NULL) {
+				avl_insert(&set->vus_tree, id, where);
+				set->vus_count++;
+			}
+		}
+		mutex_exit(&set->vus_lock);
+	}
+	abd_free(zio->io_abd);
+}
+
+/*
+ * Add the uberblocks of a leaf.  They are there once rio is done.
+ */
+void
+vdev_ub_set_read(vdev_ub_set_t *set, vdev_t *vd, int labels, zio_t *rio)
+{
+	ASSERT(vd->vdev_ops->vdev_op_leaf);
+	ASSERT3U(VDEV_UBERBLOCK_COUNT(vd), <=, VDEV_UB_RING_MAX);
+
+	for (int l = 0; l < VDEV_LABELS; l++) {
+		if (!(labels & (1 << l)))
+			continue;
+		for (int n = 0; n < VDEV_UBERBLOCK_COUNT(vd); n++) {
+			vdev_label_read(rio, vd, l,
+			    abd_alloc_linear(VDEV_UBERBLOCK_SIZE(vd), B_TRUE),
+			    VDEV_UBERBLOCK_OFFSET(vd, n),
+			    VDEV_UBERBLOCK_SIZE(vd),
+			    vdev_ub_set_read_done, set, VDEV_UB_READ_FLAGS);
+		}
+	}
+}
+
+/*
+ * Erase all uberblocks of a leaf.  Its next one is written by the next sync.
+ */
+int
+vdev_uberblock_erase(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+	int flags = ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL;
+
+	ASSERT(vd->vdev_ops->vdev_op_leaf);
+	ASSERT(spa_config_held(spa, SCL_STATE_ALL, RW_WRITER) == SCL_STATE_ALL);
+
+	if (!spa_writeable(spa) || !vdev_writeable(vd))
+		return (SET_ERROR(EROFS));
+
+	for (int l = 0; l < VDEV_LABELS; l++) {
+		abd_t *abd = abd_alloc_linear(VDEV_UBERBLOCK_RING, B_TRUE);
+		zio_t *zio = zio_root(spa, NULL, NULL, flags);
+
+		abd_zero(abd, VDEV_UBERBLOCK_RING);
+		vdev_label_write(zio, vd, l, abd,
+		    offsetof(vdev_label_t, vl_uberblock),
+		    VDEV_UBERBLOCK_RING, NULL, NULL, flags);
+		int error = zio_wait(zio);
+		abd_free(abd);
+		if (error != 0)
+			return (error);
+	}
+
+	return (0);
+}
+
+/*
  * For use when a leaf vdev is expanded.
  * The location of labels 2 and 3 changed, and at the new location the
  * uberblock rings are either empty or contain garbage.  The sync will write

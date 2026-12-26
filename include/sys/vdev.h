@@ -76,6 +76,40 @@ extern boolean_t vdev_dtl_need_resilver(vdev_t *vd, const dva_t *dva,
 extern void vdev_dtl_reassess(vdev_t *vd, uint64_t txg, uint64_t scrub_txg,
     boolean_t scrub_done, boolean_t rebuild_done);
 extern boolean_t vdev_dtl_required(vdev_t *vd);
+extern void vdev_check_diverged(vdev_t *vd);
+/* An uberblock, as far as it matters to tell whose it is. */
+typedef struct vdev_ub_id {
+	uint64_t	vui_txg;
+	zio_cksum_t	vui_root;
+	avl_node_t	vui_node;
+} vdev_ub_id_t;
+
+typedef struct vdev_ub_set {
+	kmutex_t	vus_lock;
+	avl_tree_t	vus_tree;
+	uint_t		vus_count;
+	uint_t		vus_max;
+	vdev_ub_id_t	vus_ids[];
+} vdev_ub_set_t;
+
+typedef enum ub_match {
+	UB_UNKNOWN,
+	UB_SAME,
+	UB_DIFFERENT
+} ub_match_t;
+
+#define	VDEV_UB_RING_MAX	(VDEV_UBERBLOCK_RING >> UBERBLOCK_SHIFT)
+#define	VDEV_UB_SET_SIZE(max)	\
+	(sizeof (vdev_ub_set_t) + (max) * sizeof (vdev_ub_id_t))
+#define	VDEV_UB_READ_FLAGS	(ZIO_FLAG_CONFIG_WRITER | ZIO_FLAG_CANFAIL | \
+	ZIO_FLAG_SPECULATIVE | ZIO_FLAG_TRYHARD)
+
+extern vdev_ub_set_t *vdev_ub_set_alloc(uint_t max);
+extern void vdev_ub_set_free(vdev_ub_set_t *set);
+extern void vdev_ub_set_read(vdev_ub_set_t *set, vdev_t *vd, int labels,
+    zio_t *rio);
+extern ub_match_t vdev_ub_set_match(vdev_ub_set_t *set, const vdev_ub_id_t *id);
+extern int vdev_uberblock_erase(vdev_t *vd);
 extern boolean_t vdev_resilver_needed(vdev_t *vd,
     uint64_t *minp, uint64_t *maxp);
 extern void vdev_destroy_unlink_zap(vdev_t *vd, uint64_t zapobj,

@@ -2237,6 +2237,10 @@ vdev_open(vdev_t *vd, cred_t *cred)
 	    vd->vdev_state == VDEV_STATE_CANT_OPEN ||
 	    vd->vdev_state == VDEV_STATE_OFFLINE);
 
+	/* Opening it clears these, but vdev_check_diverged() has to know. */
+	if (vd->vdev_not_present || vd->vdev_removed)
+		vd->vdev_was_absent = B_TRUE;
+
 	vd->vdev_stat.vs_aux = VDEV_AUX_NONE;
 	vd->vdev_cant_read = B_FALSE;
 	vd->vdev_cant_write = B_FALSE;
@@ -3697,15 +3701,16 @@ vdev_dtl_load(vdev_t *vd)
 		ASSERT(vdev_is_concrete(vd));
 
 		/*
-		 * If the dtl cannot be sync'd there is no need to open it.
+		 * If the dtl cannot be sync'd there is no need to keep it open,
+		 * nor to fail if it can't be read.
 		 */
-		if (spa->spa_mode == SPA_MODE_READ && !spa->spa_read_spacemaps)
-			return (0);
+		boolean_t readonly = (spa->spa_mode == SPA_MODE_READ &&
+		    !spa->spa_read_spacemaps);
 
 		error = space_map_open(&vd->vdev_dtl_sm, mos,
 		    vd->vdev_dtl_object, 0, -1ULL, 0);
 		if (error)
-			return (error);
+			return (readonly ? 0 : error);
 		ASSERT(vd->vdev_dtl_sm != NULL);
 
 		rt = zfs_range_tree_create_flags(
@@ -3721,6 +3726,12 @@ vdev_dtl_load(vdev_t *vd)
 
 		zfs_range_tree_vacate(rt, NULL, NULL);
 		zfs_range_tree_destroy(rt);
+
+		if (readonly) {
+			space_map_close(vd->vdev_dtl_sm);
+			vd->vdev_dtl_sm = NULL;
+			return (0);
+		}
 
 		return (error);
 	}
@@ -3955,6 +3966,520 @@ vdev_dtl_required(vdev_t *vd)
 	}
 
 	return (required);
+}
+
+/*
+ * When the sides of a mirror are used separately, each goes on from the last
+ * common txg on its own.  Once they are together again only one of them can be
+ * the pool.  Resilvering the other one would destroy the only copy of what was
+ * written to it, so it is closed and left as it is.
+ *
+ * Only a device that has missed something, or that our config says we ran
+ * without, is looked at.  It is left out if it was written to after we lost it,
+ * unless something that we know explains that:
+ *
+ * - it holds the uberblock that we loaded or synced last;
+ * - it has no uberblock newer than the first txg that it missed.  That txg may
+ *   have been written in part, and a power cut can leave one device with an
+ *   uberblock more than the others;
+ * - its newest uberblock is also one of ours;
+ * - by its label it ran together with a device that was with us at the time.
+ *
+ * It is proven to have a history of its own only if two of its uberblocks,
+ * since the last one that we have as well, differ from ours of the same txgs: a
+ * history has one root block per txg.  One alone may come from a txg that was
+ * repeated after a power cut.
+ *
+ * If its label says that it ran without devices that were with us, that is
+ * likely, but no proof.  We only know that a device was away from what it
+ * missed, and nothing is missed in a mirror that isn't written to.  Without
+ * that it may also be one that stayed in the pool with errors or an unfinished
+ * resilver, was away for long, and every device that it ran with has been
+ * replaced since.
+ *
+ * All of them are left out, but only proof keeps a pool from being imported
+ * that needs the device.
+ */
+typedef enum diverged_verdict {
+	DIVERGED_NO,
+	DIVERGED_POSSIBLE,
+	DIVERGED_LIKELY,
+	DIVERGED_PROVEN
+} diverged_verdict_t;
+
+typedef struct diverged_arg {
+	vdev_t		*da_vd;		/* the leaf to decide on */
+	uint64_t	da_missed;	/* first txg that it missed, or 0 */
+	uint64_t	da_away;	/* the same for other top-level vdevs */
+	uint64_t	da_label_txg;	/* of its label */
+	uint_t		da_with;	/* ran with that many of ours */
+	uint_t		da_without;	/* ran without that many of ours */
+	vdev_ub_set_t	*da_ours;	/* the uberblocks that we have */
+} diverged_arg_t;
+
+static boolean_t
+vdev_may_diverge(vdev_t *vd)
+{
+	return (vd->vdev_ops->vdev_op_leaf && vd->vdev_aux == NULL &&
+	    vd->vdev_ops != &vdev_draid_spare_ops && vdev_is_concrete(vd) &&
+	    vdev_readable(vd));
+}
+
+/* Did we run without this leaf, or do so now? */
+static boolean_t
+vdev_was_away(vdev_t *vd)
+{
+	return (vd->vdev_was_absent || !vdev_readable(vd));
+}
+
+/* The first txg that a leaf missed, or UINT64_MAX. */
+static uint64_t
+vdev_first_missed(vdev_t *vd)
+{
+	uint64_t txg = UINT64_MAX;
+
+	mutex_enter(&vd->vdev_dtl_lock);
+	if (!zfs_range_tree_is_empty(vd->vdev_dtl[DTL_MISSING]))
+		txg = vdev_dtl_min(vd) + 1;
+	mutex_exit(&vd->vdev_dtl_lock);
+
+	return (txg);
+}
+
+/*
+ * The first txg that was missed by a leaf we ran without, outside of tvd.  We
+ * may have written to tvd only some time after we lost its devices.
+ */
+static uint64_t
+vdev_first_missed_elsewhere(vdev_t *vd, vdev_t *tvd)
+{
+	uint64_t txg = UINT64_MAX;
+
+	if (vd == tvd)
+		return (txg);
+	for (int c = 0; c < vd->vdev_children; c++) {
+		txg = MIN(txg,
+		    vdev_first_missed_elsewhere(vd->vdev_child[c], tvd));
+	}
+	if (vd->vdev_ops->vdev_op_leaf && vd->vdev_aux == NULL &&
+	    vdev_is_concrete(vd) && vdev_was_away(vd))
+		txg = MIN(txg, vdev_first_missed(vd));
+
+	return (txg);
+}
+
+/*
+ * Was this leaf with us when the label of da_vd was written?  Scattered write
+ * errors don't matter.  A device that was taken back and is being resilvered
+ * has missed both ends of the time that it was away.  One that was away may
+ * have been lost only after the label was written, if nothing says otherwise.
+ */
+static boolean_t
+vdev_was_with_us(vdev_t *vd, const diverged_arg_t *da)
+{
+	if (!vdev_was_away(vd)) {
+		return (da->da_missed == 0 ||
+		    !vdev_dtl_contains(vd, DTL_MISSING, da->da_missed, 1) ||
+		    !vdev_dtl_contains(vd, DTL_MISSING, da->da_label_txg, 1));
+	}
+
+	uint64_t missed = vdev_first_missed(vd);
+	if (!vd->vdev_was_absent && missed == UINT64_MAX)
+		return (B_TRUE);	/* it was, until now */
+	return (missed != UINT64_MAX && missed > da->da_label_txg &&
+	    da->da_away > da->da_label_txg);
+}
+
+/*
+ * Walk the vdev tree of the label, which is that of the leaf's top-level vdev.
+ * Count its leaves, and those that were with us by whether it ran with them.
+ */
+static uint_t
+vdev_label_walk(nvlist_t *nv, diverged_arg_t *da)
+{
+	nvlist_t **child;
+	uint_t children, leaves = 0;
+	uint64_t guid;
+
+	if (nvlist_lookup_nvlist_array(nv, ZPOOL_CONFIG_CHILDREN, &child,
+	    &children) == 0) {
+		for (uint_t c = 0; c < children; c++)
+			leaves += vdev_label_walk(child[c], da);
+		return (leaves);
+	}
+
+	if (nvlist_lookup_uint64(nv, ZPOOL_CONFIG_GUID, &guid) != 0)
+		return (1);
+
+	vdev_t *vd = vdev_lookup_by_guid(da->da_vd->vdev_top, guid);
+	if (vd == NULL || vd == da->da_vd || !vd->vdev_ops->vdev_op_leaf ||
+	    !vdev_was_with_us(vd, da))
+		return (1);
+
+	if (nvlist_exists(nv, ZPOOL_CONFIG_NOT_PRESENT) ||
+	    nvlist_exists(nv, ZPOOL_CONFIG_OFFLINE) ||
+	    nvlist_exists(nv, ZPOOL_CONFIG_FAULTED) ||
+	    nvlist_exists(nv, ZPOOL_CONFIG_REMOVED))
+		da->da_without++;
+	else
+		da->da_with++;
+
+	return (1);
+}
+
+static uint_t
+vdev_count_leaves_below(vdev_t *vd)
+{
+	uint_t n = vd->vdev_ops->vdev_op_leaf;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		n += vdev_count_leaves_below(vd->vdev_child[c]);
+
+	return (n);
+}
+
+/*
+ * Can a top-level vdev with this many children and leaves work as two separate
+ * sides?  A raidz with more data than parity disks can't.
+ */
+static boolean_t
+vdev_can_split(vdev_t *tvd, uint_t children, uint_t leaves)
+{
+	uint64_t nparity = vdev_get_nparity(tvd);
+	uint64_t needed = 1;
+
+	/* With failure domains, one device of each may be missing. */
+	if (tvd->vdev_ops == &vdev_draid_ops && tvd->vdev_tsd != NULL) {
+		vdev_draid_config_t *vdc = tvd->vdev_tsd;
+
+		if (vdc->vdc_width > vdc->vdc_children)
+			return (B_TRUE);
+	}
+	if (nparity != 0 && children > nparity)
+		needed = children - nparity;
+
+	return (leaves >= 2 * needed);
+}
+
+static boolean_t
+vdev_ub_is_current(spa_t *spa, const vdev_ub_id_t *id)
+{
+	return (id->vui_txg == spa->spa_uberblock.ub_txg &&
+	    ZIO_CHECKSUM_EQUAL(id->vui_root,
+	    spa->spa_uberblock.ub_rootbp.blk_cksum));
+}
+
+/*
+ * Go back from its newest uberblock to where the two histories meet.
+ */
+static ub_match_t
+vdev_compare_history(diverged_arg_t *da)
+{
+	avl_tree_t *tree = &da->da_vd->vdev_ub_set->vus_tree;
+	uint_t different = 0;
+
+	for (vdev_ub_id_t *id = avl_last(tree); id != NULL &&
+	    id->vui_txg > da->da_missed; id = AVL_PREV(tree, id)) {
+		ub_match_t match = vdev_ub_set_match(da->da_ours, id);
+
+		if (match == UB_SAME) {
+			return (id->vui_txg == da->da_vd->vdev_ub_newest ?
+			    UB_SAME : UB_UNKNOWN);
+		}
+		if (match == UB_DIFFERENT && ++different == 2)
+			return (UB_DIFFERENT);
+	}
+
+	return (UB_UNKNOWN);
+}
+
+static diverged_verdict_t
+vdev_judge(diverged_arg_t *da)
+{
+	vdev_t *vd = da->da_vd;
+	vdev_t *tvd = vd->vdev_top;
+	spa_t *spa = vd->vdev_spa;
+	uint64_t newest = vd->vdev_ub_newest;
+	nvlist_t *label, *nvtop, **child;
+	uint_t children = 0, leaves = 0;
+
+	if (newest == 0 || vd->vdev_has_our_ub)
+		return (DIVERGED_NO);
+
+	da->da_away = vdev_first_missed_elsewhere(spa->spa_root_vdev, tvd);
+	da->da_missed = MIN(vdev_first_missed(vd), da->da_away);
+	if (da->da_missed == UINT64_MAX)
+		da->da_missed = 0;
+	else if (newest <= da->da_missed)
+		return (DIVERGED_NO);
+
+	/*
+	 * The rings only go back some 16 to 128 uberblocks, so there may be
+	 * nothing to compare with.
+	 */
+	switch (vdev_compare_history(da)) {
+	case UB_SAME:
+		return (DIVERGED_NO);
+	case UB_DIFFERENT:
+		return (DIVERGED_PROVEN);
+	default:
+		break;
+	}
+
+	label = vdev_label_read_config(vd, newest, VDEV_TRUSTED_LABELS(vd));
+	if (label == NULL)
+		return (DIVERGED_POSSIBLE);
+	(void) nvlist_lookup_uint64(label, ZPOOL_CONFIG_POOL_TXG,
+	    &da->da_label_txg);
+	if (nvlist_lookup_nvlist(label, ZPOOL_CONFIG_VDEV_TREE, &nvtop) == 0) {
+		leaves = vdev_label_walk(nvtop, da);
+		if (nvlist_lookup_nvlist_array(nvtop, ZPOOL_CONFIG_CHILDREN,
+		    &child, &children) != 0)
+			children = 1;
+	}
+	nvlist_free(label);
+
+	if (da->da_with != 0 ||
+	    (!vdev_can_split(tvd, children, leaves) &&
+	    !vdev_can_split(tvd, MAX(tvd->vdev_children, 1),
+	    vdev_count_leaves_below(tvd))))
+		return (DIVERGED_NO);
+
+	return (da->da_without != 0 ? DIVERGED_LIKELY : DIVERGED_POSSIBLE);
+}
+
+static void
+vdev_leave_out(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+	uint64_t missed = vd->vdev_diverged_missed;
+	uint64_t newest = vd->vdev_ub_newest;
+
+	vd->vdev_diverged_likely =
+	    (vd->vdev_diverged_verdict >= DIVERGED_LIKELY);
+	vd->vdev_diverged_proven =
+	    (vd->vdev_diverged_verdict == DIVERGED_PROVEN);
+	if (!vd->vdev_diverged_proven)
+		spa->spa_load_unproven = B_TRUE;
+
+	if (spa->spa_load_admit && !vd->vdev_diverged_proven) {
+		vd->vdev_diverged_admitted = B_TRUE;
+		vdev_dbgmsg(vd, "may hold different data (missed txg %llu, "
+		    "written up to txg %llu), but the pool needs it",
+		    (u_longlong_t)missed, (u_longlong_t)newest);
+		return;
+	}
+
+	/*
+	 * The administrator wants it back.  Its uberblocks have to go first:
+	 * the next import would use them if there are newer ones than ours.
+	 */
+	if (vd->vdev_take_back) {
+		int error = vdev_uberblock_erase(vd);
+
+		vdev_dbgmsg(vd, "may hold different data (missed txg %llu, "
+		    "written up to txg %llu), taking it back: error %d",
+		    (u_longlong_t)missed, (u_longlong_t)newest, error);
+		if (error == 0)
+			return;
+	}
+
+	vdev_dbgmsg(vd, "%s different data: it missed txg %llu, but was "
+	    "written up to txg %llu; leaving it out",
+	    vd->vdev_diverged_proven ? "holds" : "may hold",
+	    (u_longlong_t)missed, (u_longlong_t)newest);
+	vdev_set_state(vd, B_FALSE, VDEV_STATE_CANT_OPEN, VDEV_AUX_DIVERGED);
+
+	/*
+	 * Our labels have to say that we ran without it, in case the other
+	 * side is the one that is used next time.
+	 */
+	vd->vdev_not_present = 1;
+}
+
+/*
+ * Read the uberblocks of every leaf that isn't above suspicion.
+ */
+static void
+vdev_read_suspects(vdev_t *vd, zio_t *rio)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_read_suspects(vd->vdev_child[c], rio);
+
+	vd->vdev_has_our_ub = B_FALSE;
+	vd->vdev_ub_newest = 0;
+	if (vdev_may_diverge(vd) && (vd->vdev_was_absent ||
+	    vdev_first_missed(vd) != UINT64_MAX)) {
+		vd->vdev_ub_set =
+		    vdev_ub_set_alloc(VDEV_LABELS * VDEV_UB_RING_MAX);
+		vdev_ub_set_read(vd->vdev_ub_set, vd, VDEV_TRUSTED_LABELS(vd),
+		    rio);
+	}
+}
+
+/*
+ * Find out whose newest uberblock is ours.  Returns whether that leaves any
+ * suspects.
+ */
+static boolean_t
+vdev_mark_ours(vdev_t *vd)
+{
+	boolean_t suspects = B_FALSE;
+	vdev_ub_id_t *id;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		suspects |= vdev_mark_ours(vd->vdev_child[c]);
+
+	if (vd->vdev_ub_set == NULL ||
+	    (id = avl_last(&vd->vdev_ub_set->vus_tree)) == NULL)
+		return (suspects);
+	vd->vdev_ub_newest = id->vui_txg;
+	vd->vdev_has_our_ub = vdev_ub_is_current(vd->vdev_spa, id);
+	return (suspects || !vd->vdev_has_our_ub);
+}
+
+/*
+ * Read the uberblocks of all leaves that hold our history without any doubt, or
+ * just count these.  Each of them may have been away for a time.  One label is
+ * enough.
+ */
+static uint_t
+vdev_read_ours(vdev_t *vd, vdev_ub_set_t *ours, zio_t *rio)
+{
+	uint_t n = 0;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		n += vdev_read_ours(vd->vdev_child[c], ours, rio);
+
+	if (!vdev_may_diverge(vd) || vd->vdev_was_absent ||
+	    (!vd->vdev_has_our_ub && vdev_first_missed(vd) != UINT64_MAX))
+		return (n);
+	if (ours != NULL)
+		vdev_ub_set_read(ours, vd, 1 << 0, rio);
+	return (n + 1);
+}
+
+static void
+vdev_forget_uberblocks(vdev_t *vd)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_forget_uberblocks(vd->vdev_child[c]);
+
+	if (vd->vdev_ub_set != NULL) {
+		vdev_ub_set_free(vd->vdev_ub_set);
+		vd->vdev_ub_set = NULL;
+	}
+}
+
+static boolean_t
+vdev_needs_check(vdev_t *vd)
+{
+	return (vdev_may_diverge(vd) && !vd->vdev_diverged_admitted &&
+	    (vd->vdev_was_absent || vdev_first_missed(vd) != UINT64_MAX));
+}
+
+static boolean_t
+vdev_any_needs_check(vdev_t *vd)
+{
+	if (vdev_needs_check(vd))
+		return (B_TRUE);
+	for (int c = 0; c < vd->vdev_children; c++) {
+		if (vdev_any_needs_check(vd->vdev_child[c]))
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+/*
+ * Judge all leaves before any is closed: they vouch for each other.
+ */
+static void
+vdev_judge_all(vdev_t *vd, vdev_ub_set_t *ours)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_judge_all(vd->vdev_child[c], ours);
+
+	vd->vdev_diverged_verdict = DIVERGED_NO;
+	if (!vdev_needs_check(vd))
+		return;
+
+	diverged_arg_t da = { .da_vd = vd, .da_ours = ours };
+	vd->vdev_diverged_verdict = vdev_judge(&da);
+	vd->vdev_diverged_missed = da.da_missed;
+}
+
+/*
+ * A device that shares newer uberblocks with one that is left out was used
+ * together with it, even if we have found nothing against it.
+ */
+static void
+vdev_judge_side(vdev_t *vd, vdev_t *other)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_judge_side(vd->vdev_child[c], other);
+
+	if (vd->vdev_diverged_verdict != DIVERGED_NO || !vdev_needs_check(vd) ||
+	    vd->vdev_has_our_ub || !vd->vdev_was_absent ||
+	    vd->vdev_ub_newest <= other->vdev_diverged_missed ||
+	    vdev_ub_set_match(other->vdev_ub_set,
+	    avl_last(&vd->vdev_ub_set->vus_tree)) != UB_SAME)
+		return;
+	vd->vdev_diverged_verdict = other->vdev_diverged_verdict;
+	vd->vdev_diverged_missed = other->vdev_diverged_missed;
+}
+
+static void
+vdev_judge_sides(vdev_t *vd, vdev_t *top)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_judge_sides(vd->vdev_child[c], top);
+
+	if (vd->vdev_diverged_verdict != DIVERGED_NO)
+		vdev_judge_side(top, vd);
+}
+
+static void
+vdev_leave_out_all(vdev_t *vd)
+{
+	for (int c = 0; c < vd->vdev_children; c++)
+		vdev_leave_out_all(vd->vdev_child[c]);
+
+	if (vd->vdev_diverged_verdict != DIVERGED_NO) {
+		vdev_leave_out(vd);
+		vd->vdev_diverged_verdict = DIVERGED_NO;
+	}
+	vd->vdev_was_absent = B_FALSE;
+}
+
+void
+vdev_check_diverged(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+
+	ASSERT(spa_config_held(spa, SCL_STATE_ALL, RW_WRITER) == SCL_STATE_ALL);
+
+	if (spa->spa_load_mixed || !vdev_any_needs_check(vd))
+		return;
+
+	vdev_t *rvd = spa->spa_root_vdev;
+	zio_t *rio = zio_root(spa, NULL, NULL, VDEV_UB_READ_FLAGS);
+	vdev_read_suspects(rvd, rio);
+	(void) zio_wait(rio);
+
+	uint_t n = vdev_mark_ours(rvd) ? vdev_read_ours(rvd, NULL, NULL) : 0;
+	vdev_ub_set_t *ours = vdev_ub_set_alloc(MAX(n, 1) * VDEV_UB_RING_MAX);
+	if (n != 0) {
+		rio = zio_root(spa, NULL, NULL, VDEV_UB_READ_FLAGS);
+		(void) vdev_read_ours(rvd, ours, rio);
+		(void) zio_wait(rio);
+	}
+
+	vdev_judge_all(vd, ours);
+	vdev_judge_sides(vd, vd);
+	vdev_leave_out_all(vd);
+
+	vdev_ub_set_free(ours);
+	vdev_forget_uberblocks(rvd);
 }
 
 /*

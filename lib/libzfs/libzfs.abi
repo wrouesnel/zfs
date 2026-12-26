@@ -6243,6 +6243,7 @@
       <enumerator name='VDEV_AUX_ACTIVE' value='18'/>
       <enumerator name='VDEV_AUX_CHILDREN_OFFLINE' value='19'/>
       <enumerator name='VDEV_AUX_ASHIFT_TOO_BIG' value='20'/>
+      <enumerator name='VDEV_AUX_DIVERGED' value='21'/>
     </enum-decl>
     <typedef-decl name='vdev_aux_t' type-id='7f5bcca4' id='9d774e0b'/>
     <enum-decl name='pool_scan_func' id='1b092565'>
