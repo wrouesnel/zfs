@@ -397,6 +397,7 @@ spa_vdev_removal_create(vdev_t *vd)
 	    NULL, ZFS_RANGE_SEG64, NULL, 0, 0,
 	    ZFS_RT_F_DYN_NAME, vdev_rt_name(vd, "svr_allocd_segs"));
 	svr->svr_vdev_id = vd->vdev_id;
+	svr->svr_copy_failed = B_FALSE;
 
 	for (int i = 0; i < TXG_SIZE; i++) {
 		svr->svr_frees[i] = zfs_range_tree_create_flags(
@@ -474,6 +475,13 @@ vdev_remove_initiate_sync(void *arg, dmu_tx_t *tx)
 	vic->vic_births_object = vdev_indirect_births_alloc(mos, tx);
 	vd->vdev_indirect_births =
 	    vdev_indirect_births_open(mos, vic->vic_births_object);
+	spa->spa_removal_copy_failed = B_FALSE;
+	/*
+	 * An older version that cancels a removal leaves this behind.
+	 */
+	int error = zap_remove(mos, vd->vdev_top_zap,
+	    VDEV_TOP_ZAP_REMOVAL_COPY_FAILED, tx);
+	VERIFY(error == 0 || error == ENOENT);
 	spa->spa_removing_phys.sr_removing_vdev = vd->vdev_id;
 	spa->spa_removing_phys.sr_start_time = gethrestime_sec();
 	spa->spa_removing_phys.sr_end_time = 0;
@@ -936,6 +944,19 @@ vdev_mapping_sync(void *arg, dmu_tx_t *tx)
 	    vdev_indirect_mapping_max_offset(vim), dmu_tx_get_txg(tx), tx);
 
 	/*
+	 * All copies of this txg are done.  If one failed, the removal is
+	 * about to be canceled.  Say so on disk together with the mapping,
+	 * which can't tell: if the system crashes first, the removal would
+	 * otherwise resume after the data that wasn't copied, and complete.
+	 */
+	if (svr->svr_copy_failed && zfs_removal_ignore_errors == 0) {
+		uint64_t failed = 1;
+		VERIFY0(zap_update(spa->spa_meta_objset, vd->vdev_top_zap,
+		    VDEV_TOP_ZAP_REMOVAL_COPY_FAILED, sizeof (failed), 1,
+		    &failed, tx));
+	}
+
+	/*
 	 * Free the copied data for anything that was freed while the
 	 * mapping entries were in flight.
 	 */
@@ -1027,8 +1048,10 @@ spa_vdev_copy_segment_write_done(zio_t *zio)
 	mutex_enter(&vca->vca_lock);
 	vca->vca_outstanding_bytes -= zio->io_size;
 
-	if (zio->io_error != 0)
+	if (zio->io_error != 0) {
 		vca->vca_write_error_bytes += zio->io_size;
+		zio->io_spa->spa_vdev_removal->svr_copy_failed = B_TRUE;
+	}
 
 	cv_signal(&vca->vca_cv);
 	mutex_exit(&vca->vca_lock);
@@ -1046,6 +1069,7 @@ spa_vdev_copy_segment_read_done(zio_t *zio)
 	if (zio->io_error != 0) {
 		mutex_enter(&vca->vca_lock);
 		vca->vca_read_error_bytes += zio->io_size;
+		zio->io_spa->spa_vdev_removal->svr_copy_failed = B_TRUE;
 		mutex_exit(&vca->vca_lock);
 	}
 
@@ -1625,6 +1649,22 @@ spa_remove_max_segment(spa_t *spa)
 }
 
 /*
+ * Has any data not been copied, so that the removal must not complete?
+ */
+static boolean_t
+spa_vdev_copy_failed(spa_vdev_removal_t *svr, vdev_copy_arg_t *vca)
+{
+	boolean_t failed;
+
+	mutex_enter(&vca->vca_lock);
+	failed = svr->svr_copy_failed || vca->vca_read_error_bytes > 0 ||
+	    vca->vca_write_error_bytes > 0;
+	mutex_exit(&vca->vca_lock);
+
+	return (failed && zfs_removal_ignore_errors == 0);
+}
+
+/*
  * The removal thread operates in open context.  It iterates over all
  * allocated space in the vdev, by loading each metaslab's spacemap.
  * For each contiguous segment of allocated space (capping the segment
@@ -1660,6 +1700,11 @@ spa_vdev_remove_thread(void *arg)
 	ASSERT(vd->vdev_indirect_config.vic_mapping_object != 0);
 	ASSERT(vim != NULL);
 
+	/* If a copy failed before a crash or an export, cancel the removal. */
+	if (zap_contains(spa->spa_meta_objset, vd->vdev_top_zap,
+	    VDEV_TOP_ZAP_REMOVAL_COPY_FAILED) != ENOENT)
+		svr->svr_copy_failed = B_TRUE;
+
 	mutex_init(&vca.vca_lock, NULL, MUTEX_DEFAULT, NULL);
 	cv_init(&vca.vca_cv, NULL, CV_DEFAULT, NULL);
 	vca.vca_outstanding_bytes = 0;
@@ -1677,6 +1722,9 @@ spa_vdev_remove_thread(void *arg)
 	 * if we are restarting the removal after opening the pool.
 	 */
 	uint64_t msi;
+	if (spa_vdev_copy_failed(svr, &vca))
+		svr->svr_thread_exit = B_TRUE;
+
 	for (msi = start_offset >> vd->vdev_ms_shift;
 	    msi < vd->vdev_ms_count && !svr->svr_thread_exit; msi++) {
 		metaslab_t *msp = vd->vdev_ms[msi];
@@ -1811,15 +1859,11 @@ again:
 
 			dmu_tx_commit(tx);
 			mutex_enter(&svr->svr_lock);
-		}
 
-		mutex_enter(&vca.vca_lock);
-		if (zfs_removal_ignore_errors == 0 &&
-		    (vca.vca_read_error_bytes > 0 ||
-		    vca.vca_write_error_bytes > 0)) {
-			svr->svr_thread_exit = B_TRUE;
+			/* There is no point in copying the rest. */
+			if (spa_vdev_copy_failed(svr, &vca))
+				svr->svr_thread_exit = B_TRUE;
 		}
-		mutex_exit(&vca.vca_lock);
 	}
 
 	mutex_exit(&svr->svr_lock);
@@ -1836,23 +1880,21 @@ again:
 
 	/*
 	 * Every copy has reported by now.  The errors of the last segments
-	 * copied may have arrived after the check at the end of the loop
-	 * above, so check again before concluding that the removal can be
-	 * completed.  Otherwise the removal of the last metaslab racing its
-	 * own write errors would drop the vdev with data left uncopied.
+	 * copied may have arrived after the check in the loop above, so check
+	 * again before concluding that the removal can be completed.
+	 * Otherwise the removal of the last metaslab racing its own write
+	 * errors would drop the vdev with data left uncopied.
 	 */
-	if (zfs_removal_ignore_errors == 0 &&
-	    (vca.vca_read_error_bytes > 0 || vca.vca_write_error_bytes > 0)) {
+	if (spa_vdev_copy_failed(svr, &vca)) {
 		mutex_enter(&svr->svr_lock);
 		svr->svr_thread_exit = B_TRUE;
 		mutex_exit(&svr->svr_lock);
 	}
 
-	mutex_destroy(&vca.vca_lock);
-	cv_destroy(&vca.vca_cv);
-
 	if (svr->svr_thread_exit) {
 		mutex_enter(&svr->svr_lock);
+		/* After svr_thread is cleared, a new removal may use svr. */
+		boolean_t copy_failed = spa_vdev_copy_failed(svr, &vca);
 		zfs_range_tree_vacate(svr->svr_allocd_segs, NULL, NULL);
 		svr->svr_thread = NULL;
 		cv_broadcast(&svr->svr_cv);
@@ -1863,9 +1905,7 @@ again:
 		 * error was encountered.  The removal process must be
 		 * cancelled or this damage may become permanent.
 		 */
-		if (zfs_removal_ignore_errors == 0 &&
-		    (vca.vca_read_error_bytes > 0 ||
-		    vca.vca_write_error_bytes > 0)) {
+		if (copy_failed) {
 			zfs_dbgmsg("canceling removal due to IO errors: "
 			    "[read_error_bytes=%llu] [write_error_bytes=%llu]",
 			    (u_longlong_t)vca.vca_read_error_bytes,
@@ -1876,6 +1916,9 @@ again:
 		ASSERT0(zfs_range_tree_space(svr->svr_allocd_segs));
 		vdev_remove_complete(spa);
 	}
+
+	mutex_destroy(&vca.vca_lock);
+	cv_destroy(&vca.vca_cv);
 
 	thread_exit();
 }
@@ -2048,6 +2091,11 @@ spa_vdev_remove_cancel_sync(void *arg, dmu_tx_t *tx)
 	vd->vdev_indirect_mapping = NULL;
 	vdev_indirect_mapping_free(mos, vic->vic_mapping_object, tx);
 	vic->vic_mapping_object = 0;
+
+	int error = zap_remove(mos, vd->vdev_top_zap,
+	    VDEV_TOP_ZAP_REMOVAL_COPY_FAILED, tx);
+	VERIFY(error == 0 || error == ENOENT);
+	spa->spa_removal_copy_failed = svr->svr_copy_failed;
 
 	ASSERT3U(vic->vic_births_object, ==,
 	    vdev_indirect_births_object(vd->vdev_indirect_births));
@@ -2663,6 +2711,7 @@ spa_removal_get_stats(spa_t *spa, pool_removal_stat_t *prs)
 	prs->prs_end_time = spa->spa_removing_phys.sr_end_time;
 	prs->prs_to_copy = spa->spa_removing_phys.sr_to_copy;
 	prs->prs_copied = spa->spa_removing_phys.sr_copied;
+	prs->prs_copy_failed = spa->spa_removal_copy_failed;
 
 	prs->prs_mapping_memory = 0;
 	uint64_t indirect_vdev_id =
