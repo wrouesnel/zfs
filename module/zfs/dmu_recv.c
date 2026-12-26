@@ -5929,17 +5929,7 @@ static int dmu_recv_end_modified_blocks = 3;
 static int
 dmu_recv_existing_end(dmu_recv_cookie_t *drc)
 {
-#ifdef _KERNEL
-	/*
-	 * We will be destroying the ds; make sure its origin is unmounted if
-	 * necessary.
-	 */
-	char name[ZFS_MAX_DATASET_NAME_LEN];
-	dsl_dataset_name(drc->drc_ds, name);
-	zfs_destroy_unmount_origin(name);
-#endif
-
-	return (dsl_sync_task(drc->drc_tofs,
+	return (dsl_sync_task_spa(dsl_dataset_get_spa(drc->drc_ds),
 	    dmu_recv_end_check, dmu_recv_end_sync, drc,
 	    dmu_recv_end_modified_blocks, ZFS_SPACE_CHECK_NORMAL));
 }
@@ -5947,23 +5937,59 @@ dmu_recv_existing_end(dmu_recv_cookie_t *drc)
 static int
 dmu_recv_new_end(dmu_recv_cookie_t *drc)
 {
-	return (dsl_sync_task(drc->drc_tofs,
+	return (dsl_sync_task_spa(dsl_dataset_get_spa(drc->drc_ds),
 	    dmu_recv_end_check, dmu_recv_end_sync, drc,
 	    dmu_recv_end_modified_blocks, ZFS_SPACE_CHECK_NORMAL));
 }
 
+/*
+ * Call this before the filesystem or volume that is received into is suspended
+ * for dmu_recv_end().
+ */
+void
+dmu_recv_end_prepare(dmu_recv_cookie_t *drc)
+{
+#ifdef _KERNEL
+	/*
+	 * If we receive into an existing dataset, we will be destroying the ds;
+	 * make sure its origin is unmounted if necessary.
+	 */
+	if (!drc->drc_newfs) {
+		char name[ZFS_MAX_DATASET_NAME_LEN];
+		dsl_dataset_name(drc->drc_ds, name);
+		zfs_destroy_unmount_origin(name);
+	}
+#else
+	(void) drc;
+#endif
+}
+
+/*
+ * Put what was received in place.  The caller holds the pool, and has suspended
+ * the filesystem or volume.  So this must not take spa_namespace_lock (see
+ * dsl_dataset_rollback()), nor wait for the zvol taskq, whose tasks may wait
+ * for the volume to be resumed.
+ *
+ * dmu_recv_end_finish() must be called with the result after the resume.
+ */
 int
 dmu_recv_end(dmu_recv_cookie_t *drc, void *owner)
 {
-	int error;
-
 	drc->drc_owner = owner;
 
 	if (drc->drc_newfs)
-		error = dmu_recv_new_end(drc);
+		return (dmu_recv_new_end(drc));
 	else
-		error = dmu_recv_existing_end(drc);
+		return (dmu_recv_existing_end(drc));
+}
 
+/*
+ * Clean up after dmu_recv_end() has failed, or create the minors of what was
+ * received, and wait for them.
+ */
+void
+dmu_recv_end_finish(dmu_recv_cookie_t *drc, int error)
+{
 	if (error != 0) {
 		dmu_recv_cleanup_ds(drc);
 		nvlist_free(drc->drc_keynvl);
@@ -5979,8 +6005,6 @@ dmu_recv_end(dmu_recv_cookie_t *drc, void *owner)
 
 	crfree(drc->drc_cred);
 	drc->drc_cred = NULL;
-
-	return (error);
 }
 
 /*

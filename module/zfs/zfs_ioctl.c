@@ -5896,11 +5896,12 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	if (error == 0) {
 		zfsvfs_t *zfsvfs = NULL;
 		zvol_state_handle_t *zv = NULL;
+		int end_err;
 
+		dmu_recv_end_prepare(&drc);
 		if (getzfsvfs(tofs, &zfsvfs) == 0) {
 			/* online recv */
 			dsl_dataset_t *ds;
-			int end_err;
 			boolean_t stream_is_redacted = DMU_GET_FEATUREFLAGS(
 			    begin_record->drr_u.drr_begin.
 			    drr_versioninfo) & DMU_BACKUP_FEATURE_REDACTED;
@@ -5909,7 +5910,8 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			error = zfs_suspend_fs(zfsvfs);
 			/*
 			 * If the suspend fails, then the recv_end will
-			 * likely also fail, and clean up after itself.
+			 * likely also fail, and dmu_recv_end_finish() clean
+			 * up after it.
 			 */
 			end_err = dmu_recv_end(&drc, zfsvfs);
 			/*
@@ -5928,12 +5930,13 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 		} else if (zvol_suspend(tofs, &zv) == 0) {
 			int resume_err;
 
-			error = dmu_recv_end(&drc, zvol_tag(zv));
+			end_err = dmu_recv_end(&drc, zvol_tag(zv));
 			resume_err = zvol_resume(zv, spa);
-			error = error ? error : resume_err;
+			error = end_err ? end_err : resume_err;
 		} else {
-			error = dmu_recv_end(&drc, NULL);
+			error = end_err = dmu_recv_end(&drc, NULL);
 		}
+		dmu_recv_end_finish(&drc, end_err);
 
 		/* Set delayed properties now, after we're done receiving. */
 		if (recv_delayprops != NULL && error == 0) {
