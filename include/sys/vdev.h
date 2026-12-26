@@ -110,6 +110,11 @@ extern void vdev_ub_set_read(vdev_ub_set_t *set, vdev_t *vd, int labels,
     zio_t *rio);
 extern ub_match_t vdev_ub_set_match(vdev_ub_set_t *set, const vdev_ub_id_t *id);
 extern int vdev_uberblock_erase(vdev_t *vd);
+extern uint_t vdev_count_diverged(vdev_t *vd);
+extern uint_t vdev_count_likely(vdev_t *vd, boolean_t proven);
+extern uint_t vdev_report_admitted(vdev_t *vd, boolean_t quiet);
+extern boolean_t vdev_excluded_are_ahead(vdev_t *vd);
+extern boolean_t vdev_load_excluded(vdev_t *vd);
 extern boolean_t vdev_resilver_needed(vdev_t *vd,
     uint64_t *minp, uint64_t *maxp);
 extern void vdev_destroy_unlink_zap(vdev_t *vd, uint64_t zapobj,

@@ -969,6 +969,9 @@ typedef struct zpool_load_policy {
 #define	ZPOOL_CONFIG_TIMESTAMP		"timestamp"	/* not stored on disk */
 #define	ZPOOL_CONFIG_BOOTFS		"bootfs"	/* not stored on disk */
 #define	ZPOOL_CONFIG_MISSING_DEVICES	"missing_vdevs"	/* not stored on disk */
+#define	ZPOOL_CONFIG_DIVERGED_DEVICES	"diverged_vdevs" /* not on disk */
+#define	ZPOOL_CONFIG_CURRENT_DEVICES	"current_vdevs"	/* not stored on disk */
+#define	ZPOOL_CONFIG_EXCLUDED_DEVICES	"excluded_vdevs" /* not on disk */
 #define	ZPOOL_CONFIG_LOAD_INFO		"load_info"	/* not stored on disk */
 #define	ZPOOL_CONFIG_CREATE_INFO	"create_info"	/* not stored on disk */
 #define	ZPOOL_CREATE_INFO_VDEV		"create_err_vdev"

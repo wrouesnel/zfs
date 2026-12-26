@@ -1658,6 +1658,7 @@ vdev_uberblock_load_done(zio_t *zio)
 			cbp->ubl_latest = *ub;
 		}
 		if (ub->ub_txg <= spa->spa_load_max_txg &&
+		    !vdev_load_excluded(vd) &&
 		    vdev_uberblock_compare(ub, cbp->ubl_ubbest) > 0) {
 			/*
 			 * Keep track of the vdev in which this uberblock

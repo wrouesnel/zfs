@@ -585,7 +585,10 @@ mmp_claim_uberblock_sync(zio_t *zio, uint64_t *good_writes,
 		if (cvd->vdev_top == cvd) {
 			uint64_t nparity = vdev_get_nparity(cvd);
 			if (nparity) {
-				*req_writes += nparity + 1;
+				/* Devices left out can't be written. */
+				uint64_t out = vdev_count_diverged(cvd);
+				*req_writes += (out > nparity) ? 1 :
+				    nparity + 1 - out;
 			} else {
 				/*
 				 * Mirror: any single leg is enough for a
@@ -620,6 +623,8 @@ mmp_claim_uberblock_sync(zio_t *zio, uint64_t *good_writes,
 					    lvd->vdev_not_present)
 						continue;
 #endif
+					if (vdev_count_diverged(lvd) != 0)
+						continue;
 					if (!lvd->vdev_offline &&
 					    !lvd->vdev_faulted &&
 					    !lvd->vdev_removed)

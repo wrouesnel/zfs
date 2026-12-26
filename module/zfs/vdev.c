@@ -3700,6 +3700,10 @@ vdev_dtl_load(vdev_t *vd)
 	if (vd->vdev_ops->vdev_op_leaf && vd->vdev_dtl_object != 0) {
 		ASSERT(vdev_is_concrete(vd));
 
+		/* The check before the multihost claim has loaded it. */
+		if (vd->vdev_dtl_sm != NULL)
+			return (0);
+
 		/*
 		 * If the dtl cannot be sync'd there is no need to keep it open,
 		 * nor to fail if it can't be read.
@@ -4480,6 +4484,89 @@ vdev_check_diverged(vdev_t *vd)
 
 	vdev_ub_set_free(ours);
 	vdev_forget_uberblocks(rvd);
+}
+
+/*
+ * When the pool was loaded from another side than the one with the best
+ * uberblock: does that side say that it ran without the devices that were set
+ * aside?  If not, it is only behind them, and going back to it would lose what
+ * was written since.
+ */
+boolean_t
+vdev_excluded_are_ahead(vdev_t *vd)
+{
+	for (int c = 0; c < vd->vdev_children; c++) {
+		if (vdev_excluded_are_ahead(vd->vdev_child[c]))
+			return (B_TRUE);
+	}
+	return (vdev_may_diverge(vd) && vdev_load_excluded(vd) &&
+	    !vd->vdev_was_absent);
+}
+
+uint_t
+vdev_count_diverged(vdev_t *vd)
+{
+	uint_t n = 0;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		n += vdev_count_diverged(vd->vdev_child[c]);
+
+	return (n + (vd->vdev_ops->vdev_op_leaf &&
+	    vd->vdev_stat.vs_aux == VDEV_AUX_DIVERGED));
+}
+
+/*
+ * Count those for which that is proven, or at least likely.
+ */
+uint_t
+vdev_count_likely(vdev_t *vd, boolean_t proven)
+{
+	uint_t n = 0;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		n += vdev_count_likely(vd->vdev_child[c], proven);
+
+	return (n + (vd->vdev_ops->vdev_op_leaf &&
+	    vd->vdev_stat.vs_aux == VDEV_AUX_DIVERGED &&
+	    (proven ? vd->vdev_diverged_proven : vd->vdev_diverged_likely)));
+}
+
+/*
+ * Tell the administrator about devices that the pool couldn't do without.
+ */
+uint_t
+vdev_report_admitted(vdev_t *vd, boolean_t quiet)
+{
+	uint_t n = 0;
+
+	for (int c = 0; c < vd->vdev_children; c++)
+		n += vdev_report_admitted(vd->vdev_child[c], quiet);
+
+	if (!vd->vdev_diverged_admitted)
+		return (n);
+	if (!quiet) {
+		cmn_err(CE_WARN, "Pool '%s' can't be imported without device "
+		    "%s, which may hold different data. It is used, and what "
+		    "was written to it without the pool will be overwritten.",
+		    spa_load_name(vd->vdev_spa), vd->vdev_path != NULL ?
+		    vd->vdev_path : "(unknown)");
+	}
+	return (n + 1);
+}
+
+/*
+ * Is this a device that this load must not take the uberblock from?
+ */
+boolean_t
+vdev_load_excluded(vdev_t *vd)
+{
+	spa_t *spa = vd->vdev_spa;
+
+	for (uint_t i = 0; i < spa->spa_load_excluded_count; i++) {
+		if (spa->spa_load_excluded[i] == vd->vdev_guid)
+			return (B_TRUE);
+	}
+	return (B_FALSE);
 }
 
 /*
