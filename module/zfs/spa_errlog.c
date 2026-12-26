@@ -693,6 +693,69 @@ remove_error_from_list(spa_t *spa, avl_tree_t *t, const zbookmark_phys_t *zb)
 
 
 /*
+ * The dataset whose blocks an error log entry of head_ds can name: the one
+ * that held the oldest snapshot taken at or after the block's birth.  Two
+ * per-dataset logs name the same block with an entry only if this is the
+ * same dataset for both; otherwise equal names (the same object, level,
+ * blkid and birth) name different blocks.
+ */
+static int
+errlog_block_owner(spa_t *spa, uint64_t head_ds,
+    const zbookmark_err_phys_t *zep, uint64_t *owner)
+{
+	uint64_t oldest_dsobj;
+	int error = dsl_dataset_oldest_snapshot(spa, head_ds, zep->zb_birth,
+	    &oldest_dsobj);
+	if (error != 0)
+		return (error);
+
+	dsl_dataset_t *ds;
+	error = dsl_dataset_hold_obj(spa->spa_dsl_pool, oldest_dsobj, FTAG,
+	    &ds);
+	if (error != 0)
+		return (error);
+	*owner = dsl_dir_phys(ds->ds_dir)->dd_head_dataset_obj;
+	dsl_dataset_rele(ds, FTAG);
+	return (0);
+}
+
+/*
+ * Remove the entry name from the per-dataset logs of spa_err_obj that name
+ * the healed block: the log of healed_head, and the logs of datasets whose
+ * entry of this name belongs to the same block (clones sharing it).
+ */
+static void
+remove_healed_entry(spa_t *spa, uint64_t spa_err_obj, const char *name,
+    uint64_t healed_head, boolean_t have_owner, uint64_t owner,
+    const zbookmark_err_phys_t *zep, dmu_tx_t *tx)
+{
+	if (spa_err_obj == 0)
+		return;
+
+	zap_cursor_t zc;
+	zap_attribute_t *za = zap_attribute_alloc();
+	for (zap_cursor_init(&zc, spa->spa_meta_objset, spa_err_obj);
+	    zap_cursor_retrieve(&zc, za) == 0;
+	    zap_cursor_advance(&zc)) {
+		uint64_t head_ds, head_owner;
+		name_to_object(za->za_name, &head_ds);
+
+		if (head_ds != healed_head) {
+			if (!have_owner || zap_contains(spa->spa_meta_objset,
+			    za->za_first_integer, name) != 0)
+				continue;
+			if (errlog_block_owner(spa, head_ds, zep,
+			    &head_owner) != 0 || head_owner != owner)
+				continue;
+		}
+		(void) zap_remove(spa->spa_meta_objset, za->za_first_integer,
+		    name, tx);
+	}
+	zap_cursor_fini(&zc);
+	zap_attribute_free(za);
+}
+
+/*
  * Removes all of the recv healed errors from both on-disk error logs
  */
 static void
@@ -716,27 +779,30 @@ spa_remove_healed_errors(spa_t *spa, avl_tree_t *s, avl_tree_t *l, dmu_tx_t *tx)
 			(void) zap_remove(spa->spa_meta_objset,
 			    spa->spa_errlog_scrub, name, tx);
 		} else {
+			/*
+			 * The same name can name a block of another, unrelated
+			 * dataset, which may still be damaged: remove it only
+			 * from the logs that name the healed block.  The
+			 * bookmark's objset is the head dataset (zpool status)
+			 * or the healed snapshot (corrective receive).
+			 */
 			errphys_to_name(&se->se_zep, name, sizeof (name));
-			zap_cursor_t zc;
-			zap_attribute_t *za = zap_attribute_alloc();
-			for (zap_cursor_init(&zc, spa->spa_meta_objset,
-			    spa->spa_errlog_last);
-			    zap_cursor_retrieve(&zc, za) == 0;
-			    zap_cursor_advance(&zc)) {
-				zap_remove(spa->spa_meta_objset,
-				    za->za_first_integer, name, tx);
+			uint64_t healed_head = se->se_bookmark.zb_objset;
+			uint64_t owner = 0;
+			dsl_dataset_t *ds;
+			if (dsl_dataset_hold_obj(spa->spa_dsl_pool,
+			    se->se_bookmark.zb_objset, FTAG, &ds) == 0) {
+				dsl_dir_phys_t *ddp = dsl_dir_phys(ds->ds_dir);
+				healed_head = ddp->dd_head_dataset_obj;
+				dsl_dataset_rele(ds, FTAG);
 			}
-			zap_cursor_fini(&zc);
+			boolean_t have_owner = (errlog_block_owner(spa,
+			    healed_head, &se->se_zep, &owner) == 0);
 
-			for (zap_cursor_init(&zc, spa->spa_meta_objset,
-			    spa->spa_errlog_scrub);
-			    zap_cursor_retrieve(&zc, za) == 0;
-			    zap_cursor_advance(&zc)) {
-				zap_remove(spa->spa_meta_objset,
-				    za->za_first_integer, name, tx);
-			}
-			zap_cursor_fini(&zc);
-			zap_attribute_free(za);
+			remove_healed_entry(spa, spa->spa_errlog_last, name,
+			    healed_head, have_owner, owner, &se->se_zep, tx);
+			remove_healed_entry(spa, spa->spa_errlog_scrub, name,
+			    healed_head, have_owner, owner, &se->se_zep, tx);
 		}
 		kmem_free(se, sizeof (spa_error_entry_t));
 	}
