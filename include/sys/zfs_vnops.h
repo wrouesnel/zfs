@@ -22,7 +22,7 @@
 extern int zfs_bclone_enabled;
 
 extern void zfs_seq_bump(znode_t *);
-extern void zfs_seq_load(zfsvfs_t *, znode_t *);
+extern void zfs_seq_load(zfsvfs_t *, znode_t *, mode_t);
 extern int zfs_fsync(znode_t *, int, cred_t *);
 extern int zfs_read(znode_t *, zfs_uio_t *, int, cred_t *);
 extern int zfs_write(znode_t *, zfs_uio_t *, int, cred_t *);

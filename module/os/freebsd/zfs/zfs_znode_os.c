@@ -501,7 +501,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 		return (NULL);
 	}
 
-	zfs_seq_load(zfsvfs, zp);
+	zfs_seq_load(zfsvfs, zp, mode);
 
 	zp->z_projid = projid;
 	zp->z_mode = mode;
@@ -1204,7 +1204,7 @@ zfs_rezget(znode_t *zp)
 	 * make ZFS_SEQ_MAY_GROW() skip the grow reservation while SA_ZPL_SEQ
 	 * is gone on disk.
 	 */
-	zfs_seq_load(zfsvfs, zp);
+	zfs_seq_load(zfsvfs, zp, mode);
 
 	zp->z_mode = mode;
 
