@@ -365,6 +365,8 @@ See
 for details on ZFS feature flags.
 .It Fl u
 File system that is associated with the received stream is not mounted.
+If it is mounted already, it stays mounted, and mount options that change with
+the received properties take effect.
 .It Fl v
 Print verbose information about the stream and the time required to perform the
 receive operation.

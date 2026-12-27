@@ -3034,12 +3034,15 @@ recv_rename(libzfs_handle_t *hdl, const char *name, const char *tryname,
 	int err;
 	prop_changelist_t *clp = NULL;
 	zfs_handle_t *zhp = NULL;
+	boolean_t renamed;
+	uint32_t nspvalues;
 
 	zhp = zfs_open(hdl, name, ZFS_TYPE_DATASET);
 	if (zhp == NULL) {
 		err = -1;
 		goto out;
 	}
+	nspvalues = zfs_namespace_prop_values(zhp);
 	clp = changelist_gather(zhp, ZFS_PROP_NAME, 0,
 	    flags->force ? MS_FORCE : 0);
 	if (clp == NULL) {
@@ -3062,6 +3065,7 @@ recv_rename(libzfs_handle_t *hdl, const char *name, const char *tryname,
 	} else {
 		err = ENOENT;
 	}
+	renamed = (err == 0);
 
 	if (err != 0 && strncmp(name + baselen, "recv-", 5) != 0) {
 		seq++;
@@ -3074,6 +3078,7 @@ recv_rename(libzfs_handle_t *hdl, const char *name, const char *tryname,
 			    name, newname);
 		}
 		err = recv_rename_impl(zhp, name, newname);
+		renamed = (err == 0);
 		if (err == 0)
 			changelist_rename(clp, name, newname);
 		if (err && flags->verbose) {
@@ -3089,6 +3094,10 @@ recv_rename(libzfs_handle_t *hdl, const char *name, const char *tryname,
 	}
 
 	(void) changelist_postfix(clp);
+
+	/* As in zfs_rename(), for the ones that stayed mounted. */
+	if (renamed && zhp->zfs_type == ZFS_TYPE_FILESYSTEM)
+		zfs_namespace_props_sync(hdl, newname, nspvalues);
 
 out:
 	if (clp != NULL)
@@ -4555,6 +4564,8 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 	zfs_type_t type = ZFS_TYPE_INVALID;
 	boolean_t toplevel = B_FALSE;
 	boolean_t zoned = B_FALSE;
+	boolean_t mountable = B_FALSE;	/* destination is a file system */
+	uint32_t nspvalues = 0;
 	boolean_t hastoken = B_FALSE;
 	boolean_t redacted;
 	uint8_t *wkeydata = NULL;
@@ -4977,6 +4988,9 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			err = zfs_error(hdl, EZFS_BADRESTORE, errbuf);
 			goto out;
 		}
+
+		mountable = (zhp->zfs_type == ZFS_TYPE_FILESYSTEM);
+		nspvalues = zfs_namespace_prop_values(zhp);
 
 		if (!flags->dryrun && zhp->zfs_type == ZFS_TYPE_FILESYSTEM &&
 		    (stream_wantsnewfs || stream_resumingnewfs)) {
@@ -5457,6 +5471,13 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 			err |= changelist_postfix(clp);
 		changelist_free(clp);
 	}
+
+	/*
+	 * The kernel set, or cleared, properties of the destination.  It may
+	 * have done so even if the receive failed later.
+	 */
+	if (mountable)
+		zfs_namespace_props_sync(hdl, name, nspvalues);
 
 	if ((newfs || stream_avl) && type == ZFS_TYPE_FILESYSTEM && !redacted)
 		flags->domount = B_TRUE;
