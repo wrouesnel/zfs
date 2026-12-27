@@ -45,6 +45,9 @@
  * 	changelist_postfix()
  * 	changelist_free()
  *
+ * If the change fails, changelist_restore() takes the place of
+ * changelist_postfix().
+ *
  * Other interfaces:
  *
  * changelist_remove() - remove a node from a gathered list
@@ -73,6 +76,7 @@ struct prop_changelist {
 	int			cl_mflags;	/* Mount flags */
 	int			cl_gflags;	/* Gather request flags */
 	boolean_t		cl_haszonedchild;
+	boolean_t		cl_restore;	/* see changelist_restore() */
 };
 
 /*
@@ -214,7 +218,7 @@ changelist_prefix(prop_changelist_t *clp)
 	}
 
 	if (ret == -1)
-		(void) changelist_postfix(clp);
+		changelist_restore(clp, B_FALSE);
 
 	return (ret);
 }
@@ -254,7 +258,7 @@ changelist_postfix(prop_changelist_t *clp)
 	if ((cn = avl_last(&clp->cl_tree)) == NULL)
 		return (0);
 
-	if (clp->cl_prop == ZFS_PROP_MOUNTPOINT &&
+	if (clp->cl_prop == ZFS_PROP_MOUNTPOINT && !clp->cl_restore &&
 	    !(clp->cl_gflags & CL_GATHER_DONT_UNMOUNT))
 		remove_mountpoint(cn->cn_handle);
 
@@ -290,7 +294,8 @@ changelist_postfix(prop_changelist_t *clp)
 
 		/*
 		 * Remount if previously mounted or mountpoint was legacy,
-		 * or sharenfs or sharesmb  property is set.
+		 * or sharenfs or sharesmb  property is set.  After a failure,
+		 * remount only if previously mounted.
 		 */
 		sharenfs = ((zfs_prop_get(cn->cn_handle, ZFS_PROP_SHARENFS,
 		    shareopts, sizeof (shareopts), NULL, NULL, 0,
@@ -306,7 +311,8 @@ changelist_postfix(prop_changelist_t *clp)
 		mounted = zfs_is_mounted(cn->cn_handle, NULL);
 
 		if (!mounted && !needs_key && (cn->cn_mounted ||
-		    (((clp->cl_prop == ZFS_PROP_MOUNTPOINT &&
+		    (!clp->cl_restore &&
+		    ((clp->cl_prop == ZFS_PROP_MOUNTPOINT &&
 		    clp->cl_prop == clp->cl_realprop) ||
 		    sharenfs || sharesmb || clp->cl_waslegacy) &&
 		    (zfs_prop_get_int(cn->cn_handle,
@@ -358,6 +364,67 @@ changelist_postfix(prop_changelist_t *clp)
 	 * errors.
 	 */
 	return (rc == SA_SYNTAX_ERR ? rc : 0);
+}
+
+/*
+ * Call this instead of changelist_postfix() if the change failed, so that the
+ * file systems that changelist_prefix() unmounted don't stay unmounted.  They
+ * are mounted where their properties say now, which may have changed in part.
+ * The ones that weren't mounted before stay unmounted.  "changed" says whether
+ * the property of the changelist was set nevertheless.
+ *
+ * A mount that fails has a message of its own.  The error of the change that
+ * the caller has reported, or is about to, stays the current one.
+ */
+void
+changelist_restore(prop_changelist_t *clp, boolean_t changed)
+{
+	prop_changenode_t *cn = avl_first(&clp->cl_tree);
+	libzfs_handle_t *hdl;
+	char action[sizeof (hdl->libzfs_action)];
+	char desc[sizeof (hdl->libzfs_desc)];
+	int error, desc_active, saved_errno = errno;
+
+	if (cn == NULL || (clp->cl_gflags & CL_GATHER_DONT_UNMOUNT))
+		return;
+
+	hdl = zfs_get_handle(cn->cn_handle);
+	error = hdl->libzfs_error;
+	desc_active = hdl->libzfs_desc_active;
+	(void) strlcpy(action, hdl->libzfs_action, sizeof (action));
+	(void) strlcpy(desc, hdl->libzfs_desc, sizeof (desc));
+	hdl->libzfs_desc_active = 0;
+
+	clp->cl_restore = B_TRUE;
+	(void) changelist_postfix(clp);
+
+	/*
+	 * Legacy file systems are mounted by the administrator, with options
+	 * that are not known here.
+	 */
+	for (; !changed && clp->cl_prop == ZFS_PROP_MOUNTPOINT && cn != NULL;
+	    cn = AVL_NEXT(&clp->cl_tree, cn)) {
+		char mountpoint[ZFS_MAXPROPLEN];
+
+		if (cn->cn_mounted && !ZFS_IS_VOLUME(cn->cn_handle) &&
+		    zfs_prop_get(cn->cn_handle, ZFS_PROP_MOUNTPOINT,
+		    mountpoint, sizeof (mountpoint), NULL, NULL, 0,
+		    B_FALSE) == 0 &&
+		    strcmp(mountpoint, ZFS_MOUNTPOINT_LEGACY) == 0 &&
+		    zfs_prop_get_int(cn->cn_handle, ZFS_PROP_CANMOUNT) !=
+		    ZFS_CANMOUNT_OFF && !zfs_is_mounted(cn->cn_handle, NULL)) {
+			(void) fprintf(stderr, "warning: '%s' was unmounted, "
+			    "and has to be mounted again with mount(8)\n",
+			    zfs_get_name(cn->cn_handle));
+		}
+	}
+
+	hdl->libzfs_error = error;
+	hdl->libzfs_desc_active = desc_active;
+	(void) strlcpy(hdl->libzfs_action, action,
+	    sizeof (hdl->libzfs_action));
+	(void) strlcpy(hdl->libzfs_desc, desc, sizeof (hdl->libzfs_desc));
+	errno = saved_errno;
 }
 
 /*

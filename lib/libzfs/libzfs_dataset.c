@@ -1608,6 +1608,8 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 	nvlist_t *nvl;
 	int nvl_len = 0;
 	int added_resv = 0;
+	boolean_t restore = B_TRUE;
+	boolean_t mountpoint_set = B_FALSE;
 	zfs_prop_t prop;
 	uint32_t nspflags = 0;
 	nvpair_t *elem;
@@ -1717,6 +1719,10 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 			prop = zfs_name_to_prop(nvpair_name(elem));
 			zfs_setprop_error(hdl, prop, errno, errbuf);
 		}
+		mountpoint_set = nvlist_exists(nvl,
+		    zfs_prop_to_name(ZFS_PROP_MOUNTPOINT)) &&
+		    !nvlist_exists(errorprops,
+		    zfs_prop_to_name(ZFS_PROP_MOUNTPOINT));
 
 		/*
 		 * The kernel sets each property on its own, so it may have
@@ -1795,6 +1801,7 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 			}
 		}
 	} else {
+		restore = B_FALSE;
 		for (cl_idx = 0; cl_idx < nvl_len; cl_idx++) {
 			if (cls[cl_idx] != NULL) {
 				int clp_err = changelist_postfix(cls[cl_idx]);
@@ -1825,8 +1832,16 @@ error:
 	zcmd_free_nvlists(&zc);
 	if (cls != NULL) {
 		for (cl_idx = 0; cl_idx < nvl_len; cl_idx++) {
-			if (cls[cl_idx] != NULL)
-				changelist_free(cls[cl_idx]);
+			if (cls[cl_idx] == NULL)
+				continue;
+			/*
+			 * File systems were unmounted for the change, and
+			 * other properties may be set.  Mount them again.
+			 */
+			if (restore)
+				changelist_restore(cls[cl_idx],
+				    mountpoint_set);
+			changelist_free(cls[cl_idx]);
 		}
 		free(cls);
 	}
@@ -1919,8 +1934,8 @@ zfs_prop_inherit(zfs_handle_t *zhp, const char *propname, boolean_t received)
 		goto error;
 
 	if (zfs_ioctl(zhp->zfs_hdl, ZFS_IOC_INHERIT_PROP, &zc) != 0) {
-		changelist_free(cl);
-		return (zfs_standard_error(hdl, errno, errbuf));
+		ret = zfs_standard_error(hdl, errno, errbuf);
+		changelist_restore(cl, B_FALSE);
 	} else {
 
 		if ((ret = changelist_postfix(cl)) != 0)
