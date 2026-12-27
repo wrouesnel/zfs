@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
+#include <libintl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@
 #include <sys/vfs.h>
 #include <sys/dsl_crypt.h>
 #include <libzfs.h>
+#include <libzutil.h>
 
 #include "../../libzfs_impl.h"
 
@@ -550,6 +552,470 @@ zfs_mount_setattr(zfs_handle_t *zhp, uint32_t nspflags)
 	(void) nspflags;
 	return (zfs_mount(zhp, MNTOPT_REMOUNT, 0));
 #endif
+}
+
+/*
+ * A mount of a file system, as listed in /proc/self/mountinfo.
+ */
+typedef struct mounted_fs {
+	char *mf_name;		/* dataset */
+	char *mf_mntpt;		/* mountpoint */
+	int mf_id;		/* ID of the mount */
+	unsigned long mf_flags;	/* per-mount MS_* flags */
+	size_t mf_order;	/* position in the list of mounts */
+	int mf_error;		/* why it couldn't be changed */
+} mounted_fs_t;
+
+#define	MS_ATIME_MODE	(MS_NOATIME | MS_RELATIME | MS_STRICTATIME)
+
+/*
+ * The per-mount flags in a comma separated list of mount options.  A mount
+ * that shows neither noatime nor relatime has strictatime.
+ */
+static unsigned long
+mountinfo_flags(char *opts)
+{
+	static const struct {
+		const char *name;
+		unsigned long flag;
+	} table[] = {
+		{ "ro",			MS_RDONLY },
+		{ "nosuid",		MS_NOSUID },
+		{ "nodev",		MS_NODEV },
+		{ "noexec",		MS_NOEXEC },
+		{ "noatime",		MS_NOATIME },
+		{ "nodiratime",		MS_NODIRATIME },
+		{ "relatime",		MS_RELATIME },
+#ifdef MS_NOSYMFOLLOW
+		{ "nosymfollow",	MS_NOSYMFOLLOW },
+#endif
+	};
+	unsigned long flags = 0;
+	char *opt;
+
+	while ((opt = strsep(&opts, ",")) != NULL) {
+		for (size_t i = 0; i < ARRAY_SIZE(table); i++) {
+			if (strcmp(opt, table[i].name) == 0)
+				flags |= table[i].flag;
+		}
+	}
+	if ((flags & MS_ATIME_MODE) == 0)
+		flags |= MS_STRICTATIME;
+
+	return (flags);
+}
+
+/*
+ * Undo the \ooo escapes of a field of /proc/self/mountinfo, in place.
+ */
+static void
+mountinfo_unescape(char *str)
+{
+	char *out = str;
+
+	while (*str != '\0') {
+		if (str[0] == '\\' && str[1] >= '0' && str[1] <= '3' &&
+		    str[2] >= '0' && str[2] <= '7' &&
+		    str[3] >= '0' && str[3] <= '7') {
+			*out++ = (char)(((str[1] - '0') << 6) |
+			    ((str[2] - '0') << 3) | (str[3] - '0'));
+			str += 4;
+		} else {
+			*out++ = *str++;
+		}
+	}
+	*out = '\0';
+}
+
+/*
+ * Parse a line of /proc/self/mountinfo, see proc_pid_mountinfo(5):
+ *
+ *	id parent major:minor root mountpoint options [tag...] - type source ...
+ *
+ * Returns B_TRUE if it is a mount of the root of a descendant of the file
+ * system.  The strings in the result point into the line.
+ */
+static boolean_t
+mountinfo_parse(char *line, const char *fsname, mounted_fs_t *mf)
+{
+	char *field[6];
+	char *type, *str;
+	size_t len = strlen(fsname);
+
+	for (size_t i = 0; i < ARRAY_SIZE(field); i++) {
+		if ((field[i] = strsep(&line, " ")) == NULL)
+			return (B_FALSE);
+	}
+	while ((str = strsep(&line, " ")) != NULL && strcmp(str, "-") != 0)
+		;
+	type = strsep(&line, " ");
+	mf->mf_name = strsep(&line, " ");
+	if (type == NULL || mf->mf_name == NULL ||
+	    strcmp(type, MNTTYPE_ZFS) != 0 || strcmp(field[3], "/") != 0)
+		return (B_FALSE);
+
+	mountinfo_unescape(mf->mf_name);
+	if (strncmp(mf->mf_name, fsname, len) != 0 ||
+	    mf->mf_name[len] != '/' || strchr(mf->mf_name, '@') != NULL)
+		return (B_FALSE);
+
+	mf->mf_id = atoi(field[0]);
+	mf->mf_mntpt = field[4];
+	mountinfo_unescape(mf->mf_mntpt);
+	mf->mf_flags = mountinfo_flags(field[5]);
+	return (B_TRUE);
+}
+
+static int
+mounted_fs_compare(const void *a, const void *b)
+{
+	const mounted_fs_t *l = a, *r = b;
+	int cmp = strcmp(l->mf_name, r->mf_name);
+
+	return (cmp != 0 ? cmp : TREE_CMP(l->mf_order, r->mf_order));
+}
+
+/*
+ * List the mounts of the descendants of a file system in this mount
+ * namespace, sorted by dataset.
+ */
+static size_t
+mounted_descendants(zfs_handle_t *zhp, mounted_fs_t **listp)
+{
+	libzfs_handle_t *hdl = zhp->zfs_hdl;
+	mounted_fs_t *list = NULL;
+	size_t count = 0, alloc = 0, linelen = 0;
+	char *line = NULL;
+	FILE *fp;
+
+	*listp = NULL;
+	if ((fp = fopen("/proc/self/mountinfo", "re")) == NULL)
+		return (0);
+
+	while (getline(&line, &linelen, fp) > 0) {
+		mounted_fs_t mf;
+
+		if (!mountinfo_parse(line, zhp->zfs_name, &mf))
+			continue;
+		if (count == alloc) {
+			size_t newalloc = MAX(alloc * 2, 64);
+
+			list = zfs_realloc(hdl, list, alloc * sizeof (*list),
+			    newalloc * sizeof (*list));
+			alloc = newalloc;
+		}
+		mf.mf_name = zfs_strdup(hdl, mf.mf_name);
+		mf.mf_mntpt = zfs_strdup(hdl, mf.mf_mntpt);
+		mf.mf_order = count;
+		mf.mf_error = 0;
+		list[count++] = mf;
+	}
+	free(line);
+	(void) fclose(fp);
+
+	if (count > 1)
+		qsort(list, count, sizeof (*list), mounted_fs_compare);
+	*listp = list;
+	return (count);
+}
+
+static void
+free_mounted_descendants(mounted_fs_t *list, size_t count)
+{
+	for (size_t i = 0; i < count; i++) {
+		free(list[i].mf_name);
+		free(list[i].mf_mntpt);
+	}
+	free(list);
+}
+
+/*
+ * Warn about the mounts that couldn't be changed, except for the ones that
+ * were unmounted in the meantime.  A new mount can have the ID of an old one,
+ * but it has the new options.
+ */
+static void
+warn_unchanged_mounts(zfs_handle_t *zhp, const mounted_fs_t *list,
+    size_t count)
+{
+	mounted_fs_t *now;
+	size_t nnow = mounted_descendants(zhp, &now);
+	const mounted_fs_t *first = NULL;
+	size_t failed = 0;
+
+	for (size_t i = 0; i < count; i++) {
+		if (list[i].mf_error == 0)
+			continue;
+		for (size_t j = 0; j < nnow; j++) {
+			if (now[j].mf_id != list[i].mf_id ||
+			    now[j].mf_flags != list[i].mf_flags)
+				continue;
+			if (failed++ == 0)
+				first = &list[i];
+			break;
+		}
+	}
+
+	if (failed != 0) {
+		(void) fprintf(stderr, dgettext(TEXT_DOMAIN, "warning: "
+		    "%zu mounted descendant(s) of '%s' keep the old mount "
+		    "options until mounted again, the first is '%s' on '%s': "
+		    "%s\n"), failed, zhp->zfs_name, first->mf_name,
+		    first->mf_mntpt, first->mf_error == ESTALE ?
+		    dgettext(TEXT_DOMAIN, "another file system is mounted "
+		    "over it") : zfs_strerror(first->mf_error));
+	}
+	free_mounted_descendants(now, nnow);
+}
+
+/*
+ * The changed properties that a descendant inherits from where the file
+ * system has them from now, i.e. that no dataset in between, nor the
+ * descendant, has a value of its own for.
+ */
+static uint32_t
+inherited_namespace_props(zfs_handle_t *zhp, zfs_handle_t *child,
+    uint32_t nspflags)
+{
+	static const zfs_prop_t props[] = {
+		ZFS_PROP_ATIME, ZFS_PROP_RELATIME, ZFS_PROP_DEVICES,
+		ZFS_PROP_EXEC, ZFS_PROP_SETUID, ZFS_PROP_READONLY
+	};
+	uint32_t inherited = 0;
+
+	for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
+		uint32_t flag = zfs_namespace_prop_flag(props[i]);
+		const char *from, *source;
+
+		if ((nspflags & flag) == 0)
+			continue;
+		(void) getprop_uint64(zhp, props[i], &from);
+		(void) getprop_uint64(child, props[i], &source);
+		if (from == NULL || source == NULL)
+			continue;
+		if (strcmp(from, ZPROP_SOURCE_VAL_RECVD) == 0)
+			from = zhp->zfs_name;
+		if (strcmp(from, source) == 0)
+			inherited |= flag;
+	}
+	return (inherited);
+}
+
+/*
+ * The flags of a mount after the given properties changed.
+ */
+static unsigned long
+changed_mount_flags(zfs_handle_t *zhp, unsigned long flags, uint32_t nspflags)
+{
+	static const struct {
+		zfs_prop_t prop;
+		unsigned long flag;
+	} table[] = {
+		{ ZFS_PROP_EXEC,	MS_NOEXEC },
+		{ ZFS_PROP_SETUID,	MS_NOSUID },
+		{ ZFS_PROP_DEVICES,	MS_NODEV },
+	};
+	const char *source;
+
+	for (size_t i = 0; i < ARRAY_SIZE(table); i++) {
+		if ((nspflags & zfs_namespace_prop_flag(table[i].prop)) == 0)
+			continue;
+		if (getprop_uint64(zhp, table[i].prop, &source))
+			flags &= ~table[i].flag;
+		else
+			flags |= table[i].flag;
+	}
+
+	/*
+	 * The module makes the file system read-only for all of its mounts.
+	 * The flag of the mount isn't needed for that, and can't be set while
+	 * a file is open for writing.  But one that is set has to go.
+	 */
+	if ((nspflags & ZFS_MNT_PROP_READONLY) &&
+	    !getprop_uint64(zhp, ZFS_PROP_READONLY, &source))
+		flags &= ~MS_RDONLY;
+
+	if (nspflags & (ZFS_MNT_PROP_ATIME | ZFS_MNT_PROP_RELATIME)) {
+		boolean_t noatime = (flags & MS_NOATIME) != 0;
+		boolean_t set_mode = (nspflags & ZFS_MNT_PROP_RELATIME) != 0;
+
+		/*
+		 * relatime has no effect on a noatime mount.  If atime did
+		 * not change, that is either its property or a temporary
+		 * option, and it stays.
+		 */
+		if (nspflags & ZFS_MNT_PROP_ATIME) {
+			boolean_t was = noatime;
+
+			noatime = !getprop_uint64(zhp, ZFS_PROP_ATIME, &source);
+			set_mode |= (was != noatime);
+		}
+		if (set_mode) {
+			flags &= ~MS_ATIME_MODE;
+			if (noatime)
+				flags |= MS_NOATIME;
+			else if (getprop_uint64(zhp, ZFS_PROP_RELATIME,
+			    &source))
+				flags |= MS_RELATIME;
+			else
+				flags |= MS_STRICTATIME;
+		}
+	}
+	return (flags);
+}
+
+/*
+ * The ID of the mount that a file descriptor is in, or -1.
+ */
+static int
+mount_id(int fd)
+{
+	char path[40], line[128];
+	FILE *fp;
+	int id = -1;
+
+	(void) snprintf(path, sizeof (path), "/proc/self/fdinfo/%d", fd);
+	if ((fp = fopen(path, "re")) == NULL)
+		return (-1);
+	while (fgets(line, sizeof (line), fp) != NULL) {
+		if (sscanf(line, "mnt_id: %d", &id) == 1)
+			break;
+	}
+	(void) fclose(fp);
+	return (id);
+}
+
+/*
+ * Change the flags of a mount.  The path is only used if it leads to that
+ * mount, and not to another one that covers it.
+ */
+static int
+change_mount_flags(const mounted_fs_t *mf, unsigned long flags)
+{
+	char path[32];
+	int error = 0;
+	int fd;
+
+	if ((fd = open(mf->mf_mntpt, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0)
+		return (errno);
+	if (mount_id(fd) != mf->mf_id) {
+		error = ESTALE;
+		goto out;
+	}
+
+#ifdef HAVE_MOUNT_SETATTR
+	static const struct {
+		unsigned long flag;
+		uint64_t attr;
+	} table[] = {
+		{ MS_RDONLY,	MOUNT_ATTR_RDONLY },
+		{ MS_NOEXEC,	MOUNT_ATTR_NOEXEC },
+		{ MS_NOSUID,	MOUNT_ATTR_NOSUID },
+		{ MS_NODEV,	MOUNT_ATTR_NODEV },
+	};
+	struct mount_attr attr = { 0 };
+
+	for (size_t i = 0; i < ARRAY_SIZE(table); i++) {
+		if (((flags ^ mf->mf_flags) & table[i].flag) == 0)
+			continue;
+		if (flags & table[i].flag)
+			attr.attr_set |= table[i].attr;
+		else
+			attr.attr_clr |= table[i].attr;
+	}
+	if ((flags ^ mf->mf_flags) & MS_ATIME_MODE) {
+		attr.attr_clr |= MOUNT_ATTR__ATIME;
+		if (flags & MS_NOATIME)
+			attr.attr_set |= MOUNT_ATTR_NOATIME;
+		else if (flags & MS_RELATIME)
+			attr.attr_set |= MOUNT_ATTR_RELATIME;
+		else
+			attr.attr_set |= MOUNT_ATTR_STRICTATIME;
+	}
+	if (mount_setattr(fd, "", AT_EMPTY_PATH, &attr, sizeof (attr)) == 0)
+		goto out;
+	if (errno != ENOSYS) {
+		error = errno;
+		goto out;
+	}
+#endif
+	/*
+	 * Without mount_setattr(2), a bind remount changes the flags of this
+	 * mount alone.  It replaces all of them, so the others are passed too.
+	 */
+	(void) snprintf(path, sizeof (path), "/proc/self/fd/%d", fd);
+	if (mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | flags, NULL) != 0)
+		error = errno;
+out:
+	(void) close(fd);
+	return (error);
+}
+
+/*
+ * The values of the given properties of a file system changed.  Bring the
+ * per-mount flags of the mounted descendants that inherit them in line.
+ *
+ * All of these properties are on or off, so a mount whose flag differs from
+ * the old value, because of a temporary mount option, already has the new
+ * one, and nothing is changed there.
+ *
+ * The properties are already set, and for the file system itself they are
+ * in effect, so a descendant that cannot be changed is only warned about.
+ */
+void
+zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags)
+{
+	libzfs_handle_t *hdl = zhp->zfs_hdl;
+	mounted_fs_t *list;
+	size_t count = mounted_descendants(zhp, &list);
+	boolean_t failed = B_FALSE;
+
+	for (size_t i = 0, next; i < count; i = next) {
+		zfs_handle_t *child;
+		uint32_t inherited = 0;
+		char mntpt[ZFS_MAXPROPLEN];
+		boolean_t legacy = B_FALSE;
+
+		for (next = i + 1; next < count; next++) {
+			if (strcmp(list[i].mf_name, list[next].mf_name) != 0)
+				break;
+		}
+
+		child = make_dataset_handle(hdl, list[i].mf_name);
+		if (child == NULL)
+			continue;
+		inherited = inherited_namespace_props(zhp, child, nspflags);
+		if (inherited == 0) {
+			zfs_close(child);
+			continue;
+		}
+
+		/*
+		 * As in zfs_mount_setattr(), all mounts of a legacy file
+		 * system follow its properties, but only the first one of
+		 * the others, which leaves out bind mounts.
+		 */
+		if (zfs_prop_get(child, ZFS_PROP_MOUNTPOINT, mntpt,
+		    sizeof (mntpt), NULL, NULL, 0, B_FALSE) == 0)
+			legacy = (strcmp(mntpt, ZFS_MOUNTPOINT_LEGACY) == 0);
+
+		for (size_t m = i; m < (legacy ? next : i + 1); m++) {
+			unsigned long flags = changed_mount_flags(child,
+			    list[m].mf_flags, inherited);
+
+			if (flags == list[m].mf_flags)
+				continue;
+			list[m].mf_error = change_mount_flags(&list[m], flags);
+			if (list[m].mf_error != 0)
+				failed = B_TRUE;
+		}
+		zfs_close(child);
+	}
+
+	if (failed && hdl->libzfs_printerr)
+		warn_unchanged_mounts(zhp, list, count);
+
+	free_mounted_descendants(list, count);
 }
 
 int

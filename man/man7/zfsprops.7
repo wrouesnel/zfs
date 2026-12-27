@@ -2443,6 +2443,9 @@ by the
 command.
 If the properties are changed while the dataset is mounted, the new setting
 overrides any temporary settings.
+This includes mounted descendants that inherit the changed value.
+On Linux, mounts in other mount namespaces keep their options until the file
+system is mounted there again.
 .
 .Ss User Properties
 In addition to the standard native properties, ZFS supports arbitrary user

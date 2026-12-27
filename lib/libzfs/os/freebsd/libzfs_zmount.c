@@ -148,6 +148,16 @@ zfs_mount_setattr(zfs_handle_t *zhp, uint32_t nspflags)
 	return (zfs_mount(zhp, MNTOPT_REMOUNT, 0));
 }
 
+/*
+ * The kernel module updates the mounts of all file systems that inherit a
+ * changed property, so there is nothing left to do here.
+ */
+void
+zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags)
+{
+	(void) zhp, (void) nspflags;
+}
+
 int
 zfs_mount_delegation_check(void)
 {

@@ -1591,6 +1591,52 @@ zfs_prop_set_list(zfs_handle_t *zhp, nvlist_t *props)
 }
 
 /*
+ * The properties of a file system that are per-mount flags on Linux, as a
+ * mask of the ones that are on.
+ */
+static uint32_t
+zfs_namespace_prop_values(zfs_handle_t *zhp)
+{
+	static const zfs_prop_t props[] = {
+		ZFS_PROP_ATIME, ZFS_PROP_RELATIME, ZFS_PROP_DEVICES,
+		ZFS_PROP_EXEC, ZFS_PROP_SETUID, ZFS_PROP_READONLY
+	};
+	uint32_t values = 0;
+	const char *source;
+
+	if (zhp->zfs_type != ZFS_TYPE_FILESYSTEM)
+		return (0);
+
+	for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
+		if (getprop_uint64(zhp, props[i], &source))
+			values |= zfs_namespace_prop_flag(props[i]);
+	}
+	return (values);
+}
+
+/*
+ * Bring the mounts in line with namespace properties that were set or
+ * inherited: the one of the file system itself, and, if a value changed,
+ * the ones of the mounted descendants that inherit it.
+ */
+static int
+zfs_namespace_props_changed(zfs_handle_t *zhp, uint32_t nspflags,
+    uint32_t old_values)
+{
+	uint32_t changed;
+	int ret = 0;
+
+	if (zfs_is_mounted(zhp, NULL))
+		ret = zfs_mount_setattr(zhp, nspflags);
+
+	changed = nspflags & (old_values ^ zfs_namespace_prop_values(zhp));
+	if (changed != 0)
+		zfs_mount_setattr_inherited(zhp, changed);
+
+	return (ret);
+}
+
+/*
  * Given an nvlist of property names, values and flags, set the properties
  * for the given dataset. If ZFS_SET_NOMOUNT is set, it allows to update
  * mountpoint, sharenfs and sharesmb properties without (un/re)mounting
@@ -1610,6 +1656,7 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 	int added_resv = 0;
 	zfs_prop_t prop;
 	uint32_t nspflags = 0;
+	uint32_t nspvalues = 0;
 	nvpair_t *elem;
 
 	(void) snprintf(errbuf, sizeof (errbuf),
@@ -1690,6 +1737,11 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 		cl_idx++;
 	}
 	assert(cl_idx == nvl_len);
+
+	if (nspflags != 0) {
+		(void) get_stats(zhp);
+		nspvalues = zfs_namespace_prop_values(zhp);
+	}
 
 	/*
 	 * Execute the corresponding ioctl() to set this list of properties.
@@ -1815,8 +1867,9 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 			 * if one of the options handled by the generic
 			 * Linux namespace layer has been modified.
 			 */
-			if (nspflags && zfs_is_mounted(zhp, NULL))
-				ret = zfs_mount_setattr(zhp, nspflags);
+			if (nspflags != 0)
+				ret = zfs_namespace_props_changed(zhp,
+				    nspflags, nspvalues);
 		}
 	}
 
@@ -1846,6 +1899,7 @@ zfs_prop_inherit(zfs_handle_t *zhp, const char *propname, boolean_t received)
 	libzfs_handle_t *hdl = zhp->zfs_hdl;
 	char errbuf[ERRBUFLEN];
 	zfs_prop_t prop;
+	uint32_t nspvalues = 0;
 
 	(void) snprintf(errbuf, sizeof (errbuf),
 	    "cannot inherit %s for '%s'", propname, zhp->zfs_name);
@@ -1918,6 +1972,11 @@ zfs_prop_inherit(zfs_handle_t *zhp, const char *propname, boolean_t received)
 	if ((ret = changelist_prefix(cl)) != 0)
 		goto error;
 
+	if (zfs_is_namespace_prop(prop)) {
+		(void) get_stats(zhp);
+		nspvalues = zfs_namespace_prop_values(zhp);
+	}
+
 	if (zfs_ioctl(zhp->zfs_hdl, ZFS_IOC_INHERIT_PROP, &zc) != 0) {
 		changelist_free(cl);
 		return (zfs_standard_error(hdl, errno, errbuf));
@@ -1936,10 +1995,9 @@ zfs_prop_inherit(zfs_handle_t *zhp, const char *propname, boolean_t received)
 		 * if one of the options handled by the generic
 		 * Linux namespace layer has been modified.
 		 */
-		if (zfs_is_namespace_prop(prop) &&
-		    zfs_is_mounted(zhp, NULL))
-			ret = zfs_mount_setattr(zhp,
-			    zfs_namespace_prop_flag(prop));
+		if (zfs_is_namespace_prop(prop))
+			ret = zfs_namespace_props_changed(zhp,
+			    zfs_namespace_prop_flag(prop), nspvalues);
 	}
 
 error:
