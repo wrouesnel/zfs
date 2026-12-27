@@ -1052,6 +1052,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_receive/zfs_receive_from_zstd.ksh \
 	functional/cli_root/zfs_receive/zfs_receive-x_props_alternation.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_mntopt.ksh \
+	functional/cli_root/zfs_receive/zfs_receive_moved_legacy.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_moved_mountpoint.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_new_props.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_raw_-d.ksh \
