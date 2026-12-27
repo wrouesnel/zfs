@@ -1594,7 +1594,7 @@ zfs_prop_set_list(zfs_handle_t *zhp, nvlist_t *props)
  * The properties of a file system that are per-mount flags on Linux, as a
  * mask of the ones that are on.
  */
-static uint32_t
+uint32_t
 zfs_namespace_prop_values(zfs_handle_t *zhp)
 {
 	static const zfs_prop_t props[] = {
@@ -1631,9 +1631,36 @@ zfs_namespace_props_changed(zfs_handle_t *zhp, uint32_t nspflags,
 
 	changed = nspflags & (old_values ^ zfs_namespace_prop_values(zhp));
 	if (changed != 0)
-		zfs_mount_setattr_inherited(zhp, changed);
+		zfs_mount_setattr_inherited(zhp, changed, B_FALSE);
 
 	return (ret);
+}
+
+/*
+ * Bring the mounts in line with namespace properties that changed as a side
+ * effect of an operation on a file system, which may have a new name since.
+ * old_values is what zfs_namespace_prop_values() returned before it.
+ *
+ * Only values that differ matter here, so the temporary mount options that
+ * are set for other properties stay, on the file system itself as well.
+ * There is no error to return: the operation itself is done.
+ */
+void
+zfs_namespace_props_sync(libzfs_handle_t *hdl, const char *name,
+    uint32_t old_values)
+{
+	zfs_handle_t *zhp;
+	uint32_t changed;
+
+	if ((zhp = make_dataset_handle(hdl, name)) == NULL)
+		return;
+
+	if (zhp->zfs_type == ZFS_TYPE_FILESYSTEM) {
+		changed = old_values ^ zfs_namespace_prop_values(zhp);
+		if (changed != 0)
+			zfs_mount_setattr_inherited(zhp, changed, B_TRUE);
+	}
+	zfs_close(zhp);
 }
 
 /*
@@ -1846,6 +1873,14 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 				(void) zfs_ioctl(hdl, ZFS_IOC_SET_PROP, &zc);
 			}
 		}
+
+		/*
+		 * The other properties are set.  They take effect as if they
+		 * had been set without the ones that failed.
+		 */
+		if (nspflags != 0)
+			zfs_namespace_props_sync(hdl, zhp->zfs_name,
+			    nspvalues);
 	} else {
 		for (cl_idx = 0; cl_idx < nvl_len; cl_idx++) {
 			if (cls[cl_idx] != NULL) {
@@ -1870,6 +1905,9 @@ zfs_prop_set_list_flags(zfs_handle_t *zhp, nvlist_t *props, int flags)
 			if (nspflags != 0)
 				ret = zfs_namespace_props_changed(zhp,
 				    nspflags, nspvalues);
+		} else if (nspflags != 0) {
+			zfs_namespace_props_sync(hdl, zhp->zfs_name,
+			    nspvalues);
 		}
 	}
 

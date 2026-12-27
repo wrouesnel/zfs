@@ -183,7 +183,10 @@ extern boolean_t zfs_is_namespace_prop(zfs_prop_t);
 extern uint32_t zfs_namespace_prop_flag(zfs_prop_t);
 extern boolean_t zfs_is_mountable_internal(zfs_handle_t *);
 extern int zfs_mount_setattr(zfs_handle_t *, uint32_t);
-extern void zfs_mount_setattr_inherited(zfs_handle_t *, uint32_t);
+extern void zfs_mount_setattr_inherited(zfs_handle_t *, uint32_t, boolean_t);
+extern uint32_t zfs_namespace_prop_values(zfs_handle_t *);
+extern void zfs_namespace_props_sync(libzfs_handle_t *, const char *,
+    uint32_t);
 extern void remove_mountpoint(zfs_handle_t *);
 extern int create_parents(libzfs_handle_t *, char *, int, nvlist_t *);
 

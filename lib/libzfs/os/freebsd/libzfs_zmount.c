@@ -153,9 +153,10 @@ zfs_mount_setattr(zfs_handle_t *zhp, uint32_t nspflags)
  * changed property, so there is nothing left to do here.
  */
 void
-zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags)
+zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags,
+    boolean_t self)
 {
-	(void) zhp, (void) nspflags;
+	(void) zhp, (void) nspflags, (void) self;
 }
 
 int

@@ -633,10 +633,12 @@ mountinfo_unescape(char *str)
  *	id parent major:minor root mountpoint options [tag...] - type source ...
  *
  * Returns B_TRUE if it is a mount of the root of a descendant of the file
- * system.  The strings in the result point into the line.
+ * system, or, with self, of the file system.  The strings in the result point
+ * into the line.
  */
 static boolean_t
-mountinfo_parse(char *line, const char *fsname, mounted_fs_t *mf)
+mountinfo_parse(char *line, const char *fsname, boolean_t self,
+    mounted_fs_t *mf)
 {
 	char *field[6];
 	char *type, *str;
@@ -656,7 +658,8 @@ mountinfo_parse(char *line, const char *fsname, mounted_fs_t *mf)
 
 	mountinfo_unescape(mf->mf_name);
 	if (strncmp(mf->mf_name, fsname, len) != 0 ||
-	    mf->mf_name[len] != '/' || strchr(mf->mf_name, '@') != NULL)
+	    !(mf->mf_name[len] == '/' || (self && mf->mf_name[len] == '\0')) ||
+	    strchr(mf->mf_name, '@') != NULL)
 		return (B_FALSE);
 
 	mf->mf_id = atoi(field[0]);
@@ -676,11 +679,11 @@ mounted_fs_compare(const void *a, const void *b)
 }
 
 /*
- * List the mounts of the descendants of a file system in this mount
- * namespace, sorted by dataset.
+ * List the mounts of the descendants of a file system, and, with self, its
+ * own, in this mount namespace, sorted by dataset.
  */
 static size_t
-mounted_descendants(zfs_handle_t *zhp, mounted_fs_t **listp)
+mounted_descendants(zfs_handle_t *zhp, boolean_t self, mounted_fs_t **listp)
 {
 	libzfs_handle_t *hdl = zhp->zfs_hdl;
 	mounted_fs_t *list = NULL;
@@ -695,7 +698,7 @@ mounted_descendants(zfs_handle_t *zhp, mounted_fs_t **listp)
 	while (getline(&line, &linelen, fp) > 0) {
 		mounted_fs_t mf;
 
-		if (!mountinfo_parse(line, zhp->zfs_name, &mf))
+		if (!mountinfo_parse(line, zhp->zfs_name, self, &mf))
 			continue;
 		if (count == alloc) {
 			size_t newalloc = MAX(alloc * 2, 64);
@@ -739,7 +742,7 @@ warn_unchanged_mounts(zfs_handle_t *zhp, const mounted_fs_t *list,
     size_t count)
 {
 	mounted_fs_t *now;
-	size_t nnow = mounted_descendants(zhp, &now);
+	size_t nnow = mounted_descendants(zhp, B_TRUE, &now);
 	const mounted_fs_t *first = NULL;
 	size_t failed = 0;
 
@@ -758,9 +761,9 @@ warn_unchanged_mounts(zfs_handle_t *zhp, const mounted_fs_t *list,
 
 	if (failed != 0) {
 		(void) fprintf(stderr, dgettext(TEXT_DOMAIN, "warning: "
-		    "%zu mounted descendant(s) of '%s' keep the old mount "
-		    "options until mounted again, the first is '%s' on '%s': "
-		    "%s\n"), failed, zhp->zfs_name, first->mf_name,
+		    "%zu mount(s) of '%s' and its descendants keep the old "
+		    "mount options until mounted again, the first is '%s' on "
+		    "'%s': %s\n"), failed, zhp->zfs_name, first->mf_name,
 		    first->mf_mntpt, first->mf_error == ESTALE ?
 		    dgettext(TEXT_DOMAIN, "another file system is mounted "
 		    "over it") : zfs_strerror(first->mf_error));
@@ -771,7 +774,8 @@ warn_unchanged_mounts(zfs_handle_t *zhp, const mounted_fs_t *list,
 /*
  * The changed properties that a descendant inherits from where the file
  * system has them from now, i.e. that no dataset in between, nor the
- * descendant, has a value of its own for.
+ * descendant, has a value of its own for.  For the file system itself, that is
+ * all of them.
  */
 static uint32_t
 inherited_namespace_props(zfs_handle_t *zhp, zfs_handle_t *child,
@@ -782,6 +786,9 @@ inherited_namespace_props(zfs_handle_t *zhp, zfs_handle_t *child,
 		ZFS_PROP_EXEC, ZFS_PROP_SETUID, ZFS_PROP_READONLY
 	};
 	uint32_t inherited = 0;
+
+	if (strcmp(zhp->zfs_name, child->zfs_name) == 0)
+		return (nspflags);
 
 	for (size_t i = 0; i < ARRAY_SIZE(props); i++) {
 		uint32_t flag = zfs_namespace_prop_flag(props[i]);
@@ -953,21 +960,23 @@ out:
 
 /*
  * The values of the given properties of a file system changed.  Bring the
- * per-mount flags of the mounted descendants that inherit them in line.
+ * per-mount flags of the mounted descendants that inherit them in line, and,
+ * with self, the ones of the file system itself.
  *
  * All of these properties are on or off, so a mount whose flag differs from
  * the old value, because of a temporary mount option, already has the new
  * one, and nothing is changed there.
  *
- * The properties are already set, and for the file system itself they are
- * in effect, so a descendant that cannot be changed is only warned about.
+ * The properties are already set, so a mount that cannot be changed is only
+ * warned about.
  */
 void
-zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags)
+zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags,
+    boolean_t self)
 {
 	libzfs_handle_t *hdl = zhp->zfs_hdl;
 	mounted_fs_t *list;
-	size_t count = mounted_descendants(zhp, &list);
+	size_t count = mounted_descendants(zhp, self, &list);
 	boolean_t failed = B_FALSE;
 
 	for (size_t i = 0, next; i < count; i = next) {
