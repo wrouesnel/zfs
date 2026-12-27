@@ -58,5 +58,5 @@ tags = ['functional', 'direct']
 
 [tests/functional/zvol/zvol_misc:FreeBSD]
 tests = ['zvol_misc_rename_dev', 'zvol_misc_rename_dev_aio',
-    'zvol_misc_revoke_dev']
+    'zvol_misc_revoke_dev', 'zvol_misc_revoke_dev_busy']
 tags = ['functional', 'zvol', 'zvol_misc']
