@@ -3611,6 +3611,43 @@ recv_set_snapprops(libzfs_handle_t *hdl, const char *snapname,
 	return (ret);
 }
 
+/*
+ * recv_incremental_replication() works on a list of the local datasets.  If it
+ * has renamed one of them, change its name and the names of its descendants in
+ * that list, because the descendants are still to be processed.
+ */
+static void
+recv_update_names(libzfs_handle_t *hdl, nvlist_t *local_nv, const char *name,
+    const char *newname)
+{
+	char oldname[ZFS_MAX_DATASET_NAME_LEN];
+	size_t len;
+
+	/* recv_rename() can return a new name although the rename failed. */
+	if (newname[0] == '\0' ||
+	    zfs_dataset_exists(hdl, name, ZFS_TYPE_DATASET) ||
+	    !zfs_dataset_exists(hdl, newname, ZFS_TYPE_DATASET))
+		return;
+
+	/* The name can be the string in the list, which is replaced below. */
+	len = strlcpy(oldname, name, sizeof (oldname));
+
+	for (nvpair_t *fselem = nvlist_next_nvpair(local_nv, NULL);
+	    fselem != NULL; fselem = nvlist_next_nvpair(local_nv, fselem)) {
+		nvlist_t *nvfs = fnvpair_value_nvlist(fselem);
+		const char *fsname = fnvlist_lookup_string(nvfs, "name");
+		char buf[ZFS_MAX_DATASET_NAME_LEN];
+
+		if (strncmp(fsname, oldname, len) != 0 ||
+		    (fsname[len] != '/' && fsname[len] != '\0'))
+			continue;
+
+		(void) strlcpy(buf, newname, sizeof (buf));
+		(void) strlcat(buf, fsname + len, sizeof (buf));
+		fnvlist_add_string(nvfs, "name", buf);
+	}
+}
+
 static int
 recv_incremental_replication(libzfs_handle_t *hdl, const char *tofs,
     recvflags_t *flags, nvlist_t *stream_nv, avl_tree_t *stream_avl,
@@ -3808,12 +3845,15 @@ again:
 			if (!flags->force)
 				continue;
 
+			newname[0] = '\0';
 			error = recv_destroy(hdl, fsname, strlen(tofs)+1,
 			    newname, flags);
 			if (error)
 				needagain = B_TRUE;
 			else
 				progress = B_TRUE;
+			/* If it can't be destroyed, it gets another name. */
+			recv_update_names(hdl, local_nv, fsname, newname);
 			sprintf(guidname, "%llu",
 			    (u_longlong_t)parent_fromsnap_guid);
 			nvlist_add_boolean(deleted, guidname);
@@ -3900,6 +3940,7 @@ again:
 			if (renamed != NULL && newname[0] != '\0') {
 				fnvlist_add_boolean(renamed, newname);
 			}
+			recv_update_names(hdl, local_nv, fsname, newname);
 
 			if (error)
 				needagain = B_TRUE;
@@ -4053,6 +4094,11 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 			    pair)) != NULL) {
 				zfs_handle_t *zhp;
 				prop_changelist_t *clp = NULL;
+
+				/* A temporary name, or a volume. */
+				if (!zfs_dataset_exists(hdl, nvpair_name(pair),
+				    ZFS_TYPE_FILESYSTEM))
+					continue;
 
 				zhp = zfs_open(hdl, nvpair_name(pair),
 				    ZFS_TYPE_FILESYSTEM);
