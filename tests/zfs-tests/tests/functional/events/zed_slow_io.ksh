@@ -46,6 +46,8 @@ verify_runnable "both"
 
 # Lines in the ZED log when the current case began.
 typeset -i LOG_MARK=0
+# Write operations of the vdev when the slow reads began.
+typeset -i WRITES=0
 
 function do_setup
 {
@@ -57,6 +59,9 @@ function do_setup
 	log_must zfs set primarycache=none $TESTPOOL
 	log_must zfs set prefetch=none $TESTPOOL
 	log_must zfs set recordsize=512 $TESTPOOL
+	# Reads must not dirty anything: with ZIO_SLOW_IO_MS at 10, the writes
+	# of a txg sync are slow I/Os too on a busy disk, 20 or more at once.
+	log_must zfs set atime=off $TESTPOOL
 	for i in {1..10}; do
 		dd if=/dev/urandom of=${FILEPATH}$i bs=512 count=1 2>/dev/null
 	done
@@ -92,18 +97,28 @@ function cleanup
 	log_must set_tunable64 SLOW_IO_EVENTS_PER_SECOND $OLD_SLOW_IO_EVENTS
 }
 
+# Write operations of the vdev so far.
+function vdev_writes
+{
+	zpool get -Hp -o value write_ops $TESTPOOL $VDEV
+}
+
 function start_slow_io
 {
-	zpool sync
+	# Finish every earlier write, the frees deferred to the next txg
+	# included, before I/Os count as slow.
+	log_must zpool sync -f $TESTPOOL
+	log_must zpool sync -f $TESTPOOL
 	log_must set_tunable64 ZIO_SLOW_IO_MS 10
 	log_must set_tunable64 SLOW_IO_EVENTS_PER_SECOND 1000
 
 	log_must zinject -d $VDEV -D10:1 -T read $TESTPOOL
-	zpool sync
+	WRITES=$(vdev_writes)
 }
 
 function stop_slow_io
 {
+	log_note "$(($(vdev_writes) - WRITES)) writes during the slow reads"
 	log_must set_tunable64 ZIO_SLOW_IO_MS $OLD_SLOW_IO
 	log_must set_tunable64 SLOW_IO_EVENTS_PER_SECOND $OLD_SLOW_IO_EVENTS
 
@@ -187,7 +202,7 @@ function slow_io_degrade
 	log_must zpool set slow_io_t=60 $TESTPOOL $VDEV
 
 	start_slow_io
-	for i in {1..16}; do
+	for i in {1..10}; do
 		dd if=${FILEPATH}$i of=/dev/null count=1 bs=512 2>/dev/null
 		sleep 0.5
 	done
@@ -207,9 +222,9 @@ function slow_io_degrade
 	done
 	log_note "$events delay events found"
 
-	if [[ $events -ge "5" ]]; then
-		log_must wait_vdev_state $TESTPOOL $VDEV "DEGRADED" 60
-	fi
+	[[ $events -ge 5 ]] || \
+	    log_fail "expecting at least 5 delay events, found $events"
+	log_must wait_vdev_state $TESTPOOL $VDEV "DEGRADED" 60
 
 	do_clean
 }
@@ -224,7 +239,7 @@ function slow_io_no_degrade
 	zpool set slow_io_t=1 $TESTPOOL $VDEV
 
 	start_slow_io
-	for i in {1..16}; do
+	for i in {1..10}; do
 		dd if=${FILEPATH}$i of=/dev/null count=1 bs=512 2>/dev/null
 		sleep 0.5
 	done
@@ -251,7 +266,7 @@ function slow_io_degrade_disabled
 	log_must zpool set slow_io_events=off $TESTPOOL $VDEV
 
 	start_slow_io
-	for i in {1..16}; do
+	for i in {1..10}; do
 		dd if=${FILEPATH}$i of=/dev/null count=1 bs=512 2>/dev/null
 		sleep 0.5
 	done
