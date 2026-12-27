@@ -807,6 +807,42 @@ unregister:
 }
 
 /*
+ * A snapshot inherits exec from its dataset, so it applies to its mount too,
+ * and follows a change.
+ */
+static int
+zfs_register_snapshot_callbacks(zfsvfs_t *zfsvfs)
+{
+	vfs_t *vfsp = zfsvfs->z_vfs;
+	objset_t *os = zfsvfs->z_os;
+	boolean_t noexec, exec;
+	int error;
+
+	/*
+	 * As in zfs_register_callbacks(), registering replaces the mount
+	 * options, so remember them.  The flag without the option comes from
+	 * the file system that a snapshot below .zfs belongs to.
+	 */
+	noexec = (vfsp->vfs_flag & VFS_NOEXEC) != 0 ||
+	    vfs_optionisset(vfsp, MNTOPT_NOEXEC, NULL);
+	exec = vfs_optionisset(vfsp, MNTOPT_EXEC, NULL);
+
+	dsl_pool_config_enter(dmu_objset_pool(os), FTAG);
+	error = dsl_prop_register(dmu_objset_ds(os),
+	    zfs_prop_to_name(ZFS_PROP_EXEC), exec_changed_cb, zfsvfs);
+	dsl_pool_config_exit(dmu_objset_pool(os), FTAG);
+	if (error != 0)
+		return (error);
+
+	if (noexec)
+		exec_changed_cb(zfsvfs, B_FALSE);
+	else if (exec)
+		exec_changed_cb(zfsvfs, B_TRUE);
+
+	return (0);
+}
+
+/*
  * Associate this zfsvfs with the given objset, which must be owned.
  * This will cache a bunch of on-disk state from the objset in the
  * zfsvfs.
@@ -1320,6 +1356,8 @@ zfs_domount(vfs_t *vfsp, char *osname)
 		    "acltype", &pval, NULL)))
 			goto out;
 		acl_type_changed_cb(zfsvfs, pval);
+		if ((error = zfs_register_snapshot_callbacks(zfsvfs)))
+			goto out;
 		zfsvfs->z_issnap = B_TRUE;
 		zfsvfs->z_os->os_sync = ZFS_SYNC_DISABLED;
 
@@ -1364,10 +1402,7 @@ out:
 static void
 zfs_unregister_callbacks(zfsvfs_t *zfsvfs)
 {
-	objset_t *os = zfsvfs->z_os;
-
-	if (!dmu_objset_is_snapshot(os))
-		dsl_prop_unregister_all(dmu_objset_ds(os), zfsvfs);
+	dsl_prop_unregister_all(dmu_objset_ds(zfsvfs->z_os), zfsvfs);
 }
 
 static int
@@ -1504,6 +1539,12 @@ zfs_mount(vfs_t *vfsp)
 	 */
 	if (vfsp->vfs_flag & MS_REMOUNT) {
 		zfsvfs_t *zfsvfs = vfsp->vfs_data;
+
+		/* The mount of a snapshot can't be updated. */
+		if (zfsvfs->z_issnap) {
+			error = SET_ERROR(EOPNOTSUPP);
+			goto out;
+		}
 
 		/*
 		 * Refresh mount options with z_teardown_lock blocking I/O while
