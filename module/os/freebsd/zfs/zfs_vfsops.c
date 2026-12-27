@@ -550,7 +550,11 @@ setuid_changed_cb(void *arg, uint64_t newval)
 {
 	zfsvfs_t *zfsvfs = arg;
 
-	if (newval == FALSE) {
+	/*
+	 * A file system that is mounted by an unprivileged user is always
+	 * nosuid, see vfs_domount() and secpolicy_fs_mount_clearopts().
+	 */
+	if (newval == FALSE || (zfsvfs->z_vfs->vfs_flag & MNT_USER) != 0) {
 		zfsvfs->z_vfs->vfs_flag |= VFS_NOSETUID;
 		vfs_clearmntopt(zfsvfs->z_vfs, MNTOPT_SETUID);
 		vfs_setmntopt(zfsvfs->z_vfs, MNTOPT_NOSETUID, NULL, 0);
