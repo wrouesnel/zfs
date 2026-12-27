@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Will Rouesnel. All rights reserved.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+#
+# A file system that is moved to another parent, and a replica that follows it:
+# src/a/f, with a child, becomes src/b/f, and "zfs receive -F" of a replication
+# stream moves dst/a/f to dst/b/f.
+#
+TOP=$TESTPOOL/recvmove
+SRC=$TOP/src
+DST=$TOP/dst
+DIR=$TEST_BASE_DIR/recvmove.$$
+STREAM=$DIR.stream
+ERR=$DIR.err
+
+function mounts_of # dataset
+{
+	mount | awk -v ds=$1 '$1 == ds { print $3 }'
+}
+
+function moved_cleanup
+{
+	typeset d
+
+	exec 9>&-
+	cd /
+	if datasetexists $TOP; then
+		for d in $(mount | awk -v top="$TOP/" \
+		    'index($1, top) == 1 { print $3 }' | sort -r); do
+			umount $d
+		done
+		destroy_dataset $TOP -r
+	fi
+	rm -rf $DIR $STREAM $ERR
+}
+
+# The directories l1, l2 and own are for other mountpoints.
+function setup_replica
+{
+	moved_cleanup
+	log_must mkdir -p $DIR/l1 $DIR/l2 $DIR/own
+	log_must zfs create -o mountpoint=$DIR/top $TOP
+	for fs in $SRC $SRC/a $SRC/b $SRC/a/f $SRC/a/f/child; do
+		log_must zfs create $fs
+	done
+	log_must eval "echo old > $DIR/top/src/a/f/file"
+	log_must eval "echo old > $DIR/top/src/a/f/child/file"
+	log_must zfs snapshot -r $SRC@1
+	log_must eval "zfs send -R $SRC@1 | zfs receive $DST"
+}
+
+# Mount a file system of the replica by hand.
+function set_legacy # dataset directory...
+{
+	typeset ds=$1
+	shift
+
+	log_must zfs set mountpoint=legacy $ds
+	ismounted $ds && log_must zfs unmount $ds
+	for d in $*; do
+		log_must mkdir -p $d
+		log_must mount -t zfs $ds $d
+	done
+}
+
+function move_source # [-w]
+{
+	log_must zfs rename $SRC/a/f $SRC/b/f
+	log_must eval "echo new > $DIR/top/src/b/f/file"
+	log_must eval "echo new > $DIR/top/src/b/f/child/file"
+	log_must zfs snapshot -r $SRC@2
+	log_must eval "zfs send $* -R -i @1 $SRC@2 > $STREAM"
+}
+
+function receive_moved # [-u]
+{
+	log_must eval "zfs receive -F $* $DST < $STREAM 2> $ERR"
+	log_note "$(<$ERR)"
+	log_must datasetexists $DST/b/f@2 $DST/b/f/child@2
+}
+
+# The dataset is mounted there, and nowhere else, with the new data.
+function mounted_at # dataset directory...
+{
+	typeset ds=$1
+	shift
+
+	log_must test "$(mounts_of $ds | sort | xargs)" == "$*"
+	for d in $*; do
+		log_must test "$(<$d/file)" == "new"
+	done
+}
+
+function not_mounted # dataset...
+{
+	for ds in $*; do
+		log_must test -z "$(mounts_of $ds)"
+	done
+}
