@@ -1052,6 +1052,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zfs_receive/zfs_receive-x_props_alternation.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_new_props.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_raw_-d.ksh \
+	functional/cli_root/zfs_receive/zfs_receive_rename_snapprops.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_raw_incremental.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_export_race.ksh \
 	functional/cli_root/zfs_receive/zfs_receive_promote_outside.ksh \
