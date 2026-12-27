@@ -3049,7 +3049,9 @@ recv_rename(libzfs_handle_t *hdl, const char *name, const char *tryname,
 		err = -1;
 		goto out;
 	}
-	err = changelist_prefix(clp);
+	err = changelist_trim_rename(clp, name);
+	if (err == 0)
+		err = changelist_prefix(clp);
 	if (err)
 		goto out;
 
@@ -3092,6 +3094,10 @@ recv_rename(libzfs_handle_t *hdl, const char *name, const char *tryname,
 		else
 			(void) printf("failed (%u)\n", errno);
 	}
+
+	/* What stayed mounted has another name in the mount table now. */
+	if (renamed && zhp->zfs_type == ZFS_TYPE_FILESYSTEM)
+		libzfs_mnttab_flush(hdl);
 
 	(void) changelist_postfix(clp);
 
@@ -3959,13 +3965,14 @@ recv_unmount_renamed(libzfs_handle_t *hdl, nvlist_t *renamed,
 		zhp = zfs_open(hdl, nvpair_name(pair), ZFS_TYPE_FILESYSTEM);
 		if (zhp == NULL)
 			continue;
-		clp = changelist_gather(zhp, ZFS_PROP_NAME,
-		    CL_GATHER_ITER_MOUNTED, flags->forceunmount ? MS_FORCE : 0);
+		clp = changelist_gather(zhp, ZFS_PROP_NAME, 0,
+		    flags->forceunmount ? MS_FORCE : 0);
 		zfs_close(zhp);
 		if (clp == NULL)
 			continue;
-		if (changelist_prefix(clp) != 0) {
-			/* It has mounted them again. */
+		if (changelist_trim_rename(clp, nvpair_name(pair)) != 0 ||
+		    changelist_prefix(clp) != 0) {
+			/* changelist_prefix() has mounted them again. */
 			*softerr = B_TRUE;
 			changelist_free(clp);
 			continue;

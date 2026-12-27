@@ -21,10 +21,13 @@
  */
 
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <zone.h>
+#include <sys/mntent.h>
+#include <sys/mnttab.h>
 #include <sys/avl.h>
 
 #include <libzfs.h>
@@ -48,6 +51,7 @@
  * Other interfaces:
  *
  * changelist_remove() - remove a node from a gathered list
+ * changelist_trim_rename() - leave out what can stay mounted during a rename
  * changelist_rename() - renames all datasets appropriately when doing a rename
  * changelist_unshare() - unshares all the nodes in a given changelist
  * changelist_haszonedchild() - check if there is any child exported to
@@ -59,6 +63,8 @@ typedef struct prop_changenode {
 	int			cn_mounted;
 	int			cn_zoned;
 	boolean_t		cn_needpost;	/* is postfix() needed? */
+	boolean_t		cn_unmount;	/* used by trim_rename() */
+	char			*cn_where;	/* used by trim_rename() */
 	avl_node_t		cn_treenode;
 } prop_changenode_t;
 
@@ -449,6 +455,183 @@ int
 changelist_haszonedchild(prop_changelist_t *clp)
 {
 	return (clp->cl_haszonedchild);
+}
+
+/*
+ * A mount that is found by changelist_trim_rename().
+ */
+typedef struct legacy_mount {
+	char			*lm_name;
+	char			*lm_where;
+} legacy_mount_t;
+
+/*
+ * Is this directory at or below the mountpoint of something that
+ * changelist_prefix() is going to unmount?
+ */
+static boolean_t
+changelist_unmounts_above(prop_changelist_t *clp, const char *where)
+{
+	for (prop_changenode_t *cn = avl_first(&clp->cl_tree); cn != NULL;
+	    cn = AVL_NEXT(&clp->cl_tree, cn)) {
+		size_t len;
+
+		if (!cn->cn_unmount)
+			continue;
+		len = strlen(cn->cn_where);
+		if (strncmp(where, cn->cn_where, len) == 0 &&
+		    (where[len] == '/' || where[len] == '\0'))
+			return (B_TRUE);
+	}
+	return (B_FALSE);
+}
+
+static boolean_t
+has_legacy_mountpoint(zfs_handle_t *zhp)
+{
+	char mountpoint[ZFS_MAXPROPLEN];
+
+	return (zfs_prop_get(zhp, ZFS_PROP_MOUNTPOINT, mountpoint,
+	    sizeof (mountpoint), NULL, NULL, 0, B_FALSE) == 0 &&
+	    (strcmp(mountpoint, ZFS_MOUNTPOINT_LEGACY) == 0 ||
+	    strcmp(mountpoint, ZFS_MOUNTPOINT_NONE) == 0));
+}
+
+/*
+ * Unmount the legacy file systems that are mounted below something that has
+ * to be unmounted.  Nothing in libzfs knows where they belong afterwards.
+ */
+static int
+changelist_unmount_legacy(prop_changelist_t *clp, const char *name)
+{
+	libzfs_handle_t *hdl;
+	prop_changenode_t *cn = avl_first(&clp->cl_tree);
+	legacy_mount_t *lms = NULL;
+	size_t nlms = 0;
+	struct mnttab entry;
+	FILE *mnttab;
+	int ret = 0;
+
+	if (cn == NULL)
+		return (0);
+	hdl = zfs_get_handle(cn->cn_handle);
+
+	if ((mnttab = fopen(MNTTAB, "re")) == NULL)
+		return (-1);
+	while (getmntent(mnttab, &entry) == 0) {
+		if (strcmp(entry.mnt_fstype, MNTTYPE_ZFS) != 0 ||
+		    strchr(entry.mnt_special, '@') != NULL ||
+		    !changelist_unmounts_above(clp, entry.mnt_mountp))
+			continue;
+
+		/* The list has only one of the legacy file systems. */
+		for (cn = avl_first(&clp->cl_tree); cn != NULL;
+		    cn = AVL_NEXT(&clp->cl_tree, cn)) {
+			if (strcmp(zfs_get_name(cn->cn_handle),
+			    entry.mnt_special) == 0)
+				break;
+		}
+		if (cn != NULL ? cn->cn_unmount :
+		    !isa_child_of(entry.mnt_special, name))
+			continue;
+
+		lms = zfs_realloc(hdl, lms, nlms * sizeof (*lms),
+		    (nlms + 1) * sizeof (*lms));
+		lms[nlms].lm_name = zfs_strdup(hdl, entry.mnt_special);
+		lms[nlms].lm_where = zfs_strdup(hdl, entry.mnt_mountp);
+		nlms++;
+	}
+	(void) fclose(mnttab);
+
+	/* The last one can be mounted on top of the others. */
+	while (nlms > 0) {
+		legacy_mount_t *lm = &lms[--nlms];
+		zfs_handle_t *zhp;
+
+		if (ret == 0 && (zhp = zfs_open(hdl, lm->lm_name,
+		    ZFS_TYPE_FILESYSTEM)) != NULL) {
+			if (has_legacy_mountpoint(zhp)) {
+				ret = zfs_unmount(zhp, lm->lm_where,
+				    clp->cl_mflags);
+				if (ret == 0) {
+					(void) fprintf(stderr, "warning: '%s' "
+					    "was unmounted from '%s', and has "
+					    "to be mounted again with "
+					    "mount(8)\n", lm->lm_name,
+					    lm->lm_where);
+				}
+			}
+			zfs_close(zhp);
+		}
+		free(lm->lm_name);
+		free(lm->lm_where);
+	}
+	free(lms);
+
+	return (ret);
+}
+
+/*
+ * changelist_gather() with ZFS_PROP_NAME finds everything that depends on a
+ * dataset.  To rename it, only the file systems below it that libzfs mounts by
+ * their mountpoint property have to be unmounted, and what is mounted below
+ * those.  Leave out the others: legacy file systems, and clones that aren't
+ * below the dataset.  Legacy ones that can't stay are unmounted here.
+ *
+ * What isn't mounted stays in the list, so that changelist_rename() can remove
+ * its directory, but changelist_postfix() doesn't mount it.
+ */
+int
+changelist_trim_rename(prop_changelist_t *clp, const char *name)
+{
+	prop_changenode_t *cn, *next;
+	boolean_t again;
+	int ret;
+
+	for (cn = avl_first(&clp->cl_tree); cn != NULL;
+	    cn = AVL_NEXT(&clp->cl_tree, cn)) {
+		if (!zfs_is_mounted(cn->cn_handle, &cn->cn_where)) {
+			cn->cn_where = NULL;
+			cn->cn_needpost = B_FALSE;
+			continue;
+		}
+		/* changelist_prefix() skips the ones of a local zone. */
+		if (getzoneid() == GLOBAL_ZONEID && cn->cn_zoned)
+			continue;
+		cn->cn_unmount = isa_child_of(zfs_get_name(cn->cn_handle),
+		    name) && !has_legacy_mountpoint(cn->cn_handle);
+	}
+
+	/* Clones that are mounted below one of these, or below each other. */
+	do {
+		again = B_FALSE;
+		for (cn = avl_first(&clp->cl_tree); cn != NULL;
+		    cn = AVL_NEXT(&clp->cl_tree, cn)) {
+			if (cn->cn_where != NULL && !cn->cn_unmount &&
+			    !has_legacy_mountpoint(cn->cn_handle) &&
+			    changelist_unmounts_above(clp, cn->cn_where)) {
+				cn->cn_unmount = B_TRUE;
+				again = B_TRUE;
+			}
+		}
+	} while (again);
+
+	ret = changelist_unmount_legacy(clp, name);
+
+	for (cn = avl_first(&clp->cl_tree); cn != NULL; cn = next) {
+		next = AVL_NEXT(&clp->cl_tree, cn);
+		if (cn->cn_where == NULL)
+			continue;
+		free(cn->cn_where);
+		cn->cn_where = NULL;
+		if (!cn->cn_unmount) {
+			avl_remove(&clp->cl_tree, cn);
+			zfs_close(cn->cn_handle);
+			free(cn);
+		}
+	}
+
+	return (ret);
 }
 
 /*

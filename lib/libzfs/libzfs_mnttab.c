@@ -141,6 +141,19 @@ libzfs_mnttab_cache(libzfs_handle_t *hdl, boolean_t enable)
 	mutex_exit(&hdl->zh_mnttab_lock);
 }
 
+/*
+ * Forget what is cached, so that the next libzfs_mnttab_find() reads the mount
+ * table again.  Renaming a dataset changes its name there, and the names of
+ * what is below it.
+ */
+void
+libzfs_mnttab_flush(libzfs_handle_t *hdl)
+{
+	mutex_enter(&hdl->zh_mnttab_lock);
+	mnttab_drop(hdl);
+	mutex_exit(&hdl->zh_mnttab_lock);
+}
+
 int
 libzfs_mnttab_find(libzfs_handle_t *hdl, const char *fsname,
     struct mnttab *entry)

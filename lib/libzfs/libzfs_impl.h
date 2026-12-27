@@ -173,6 +173,7 @@ extern int changelist_prefix(prop_changelist_t *);
 extern int changelist_postfix(prop_changelist_t *);
 extern void changelist_rename(prop_changelist_t *, const char *, const char *);
 extern void changelist_remove(prop_changelist_t *, const char *);
+extern int changelist_trim_rename(prop_changelist_t *, const char *);
 extern void changelist_free(prop_changelist_t *);
 extern prop_changelist_t *changelist_gather(zfs_handle_t *, zfs_prop_t, int,
     int);
@@ -188,6 +189,7 @@ extern uint32_t zfs_namespace_prop_values(zfs_handle_t *);
 extern void zfs_namespace_props_sync(libzfs_handle_t *, const char *,
     uint32_t);
 extern void remove_mountpoint(zfs_handle_t *);
+extern void libzfs_mnttab_flush(libzfs_handle_t *);
 extern int create_parents(libzfs_handle_t *, char *, int, nvlist_t *);
 
 extern zfs_handle_t *make_dataset_handle(libzfs_handle_t *, const char *);
