@@ -2585,6 +2585,7 @@ ZTS_SCRIPT_FILES = \
 	functional/snapdir/snapdir_mount_foreign.ksh \
 	functional/snapdir/snapdir_mount_move.ksh \
 	functional/snapdir/snapdir_mount_multiple.ksh \
+	functional/snapdir/snapdir_mount_nfs.ksh \
 	functional/snapdir/snapdir_mount_no_setuid.ksh \
 	functional/snapdir/snapdir_mount_parallel.ksh \
 	functional/snapdir/snapdir_mount_unmount.ksh \
