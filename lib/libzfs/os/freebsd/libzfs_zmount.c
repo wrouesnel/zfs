@@ -138,14 +138,49 @@ do_unmount(zfs_handle_t *zhp, const char *mntpt, int flags)
 }
 
 /*
- * FreeBSD does not support mount_setattr(2).  Fall back to a full
- * remount so that the updated namespace property takes effect.
+ * FreeBSD does not support mount_setattr(2).  Remount the file system so
+ * that the updated namespace properties, those in nspflags, take effect.
+ *
+ * zfs_mount() adds an option for each property that is not mentioned in the
+ * options it is given.  That would undo the temporary options of the mount,
+ * so pass on what is in effect now for the properties that were not updated.
  */
 int
 zfs_mount_setattr(zfs_handle_t *zhp, uint32_t nspflags)
 {
-	(void) nspflags;
-	return (zfs_mount(zhp, MNTOPT_REMOUNT, 0));
+	static const struct {
+		uint32_t prop;
+		uint64_t flag;
+		const char *set;
+		const char *clear;
+	} opts[] = {
+		{ ZFS_MNT_PROP_READONLY, MNT_RDONLY, MNTOPT_RO, MNTOPT_RW },
+		{ ZFS_MNT_PROP_SETUID, MNT_NOSUID, MNTOPT_NOSETUID,
+		    MNTOPT_SETUID },
+		{ ZFS_MNT_PROP_EXEC, MNT_NOEXEC, MNTOPT_NOEXEC, MNTOPT_EXEC },
+		{ ZFS_MNT_PROP_ATIME, MNT_NOATIME, MNTOPT_NOATIME,
+		    MNTOPT_ATIME },
+	};
+	char options[MNT_LINE_MAX] = MNTOPT_REMOUNT;
+	char *mntpt = NULL;
+	struct statfs sfs;
+
+	if (!zfs_is_mounted(zhp, &mntpt))
+		return (0);
+
+	if (statfs(mntpt, &sfs) == 0 &&
+	    strcmp(sfs.f_mntfromname, zfs_get_name(zhp)) == 0) {
+		for (size_t i = 0; i < ARRAY_SIZE(opts); i++) {
+			if (nspflags & opts[i].prop)
+				continue;
+			(void) strlcat(options, ",", sizeof (options));
+			(void) strlcat(options, (sfs.f_flags & opts[i].flag) ?
+			    opts[i].set : opts[i].clear, sizeof (options));
+		}
+	}
+	free(mntpt);
+
+	return (zfs_mount(zhp, options, 0));
 }
 
 int
