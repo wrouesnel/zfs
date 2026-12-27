@@ -30,8 +30,9 @@ save_tunable EXPIRE_SNAPSHOT
 
 function cleanup
 {
-	destroy_pool $TESTPOOL
+	# First, so the snapshot doesn't expire while the pool is destroyed.
 	restore_tunable EXPIRE_SNAPSHOT
+	destroy_pool $TESTPOOL
 }
 
 log_onexit cleanup
