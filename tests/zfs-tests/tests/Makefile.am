@@ -2588,6 +2588,7 @@ ZTS_SCRIPT_FILES = \
 	functional/snapdir/snapdir_mount_multiple.ksh \
 	functional/snapdir/snapdir_mount_no_setuid.ksh \
 	functional/snapdir/snapdir_mount_parallel.ksh \
+	functional/snapdir/snapdir_mount_setuid.ksh \
 	functional/snapdir/snapdir_mount_unmount.ksh \
 	functional/snapdir/snapdir_readdir_ino.ksh \
 	functional/snapdir/snapdir_stat_btime.ksh \
