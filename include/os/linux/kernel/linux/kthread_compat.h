@@ -27,8 +27,13 @@
  *
  * For older kernels that do not provide this macro, we define it to be a
  * no-op.
+ *
+ * ZFS_KTHREAD_NO_INIT_FS is defined for code that has to know which one it is.
+ * scoped_with_init_fs() uses a GPL-only symbol, so it's only for the SPL.
  */
-#ifndef scoped_with_init_fs
+#ifdef scoped_with_init_fs
+#define	ZFS_KTHREAD_NO_INIT_FS
+#else
 #define	scoped_with_init_fs()	if (1)
 #endif
 

@@ -323,6 +323,7 @@
 #include <sys/mntent.h>
 #include <sys/zfs_ioctl_impl.h>
 #include <linux/fs_context.h>
+#include <linux/kthread_compat.h>
 #include <linux/workqueue_compat.h>
 #include <linux/umh.h>
 #include "zfs_namecheck.h"
@@ -1619,6 +1620,93 @@ zfsctl_snapshot_finish_mount(zfs_snapentry_t *se, struct vfsmount *mnt)
 }
 
 /*
+ * Trigger the automount of a snapshot for a file handle lookup.  Only the
+ * superblock is known here, not the mount that the handle was looked up in,
+ * so the mountpoint has to be found by its path.
+ *
+ * An absolute path is resolved from the root of the calling task.  nfsd's
+ * threads are kernel threads, and since Linux 7.3 those have a private, empty
+ * root (torvalds/linux@14adbd5341aa).  SPL taskq threads still run tasks with
+ * the root that all kernel threads had before, so on those kernels do nfsd's
+ * lookup in one, with nfsd's credentials.  The taskq is not a shared one
+ * because an automount can block for as long as the pool is suspended.
+ *
+ * Other callers, eg open_by_handle_at(2), can be in a chroot or in another
+ * mount namespace, and so must do the lookup themselves.
+ */
+static int
+zfsctl_snapshot_automount_path(const char *mntpath)
+{
+	struct path path;
+	int error;
+
+	error = -kern_path(mntpath, LOOKUP_FOLLOW|LOOKUP_DIRECTORY, &path);
+	if (error == 0)
+		path_put(&path);
+
+	return (error);
+}
+
+#ifdef ZFS_KTHREAD_NO_INIT_FS
+static taskq_t *zfsctl_automount_taskq;
+
+typedef struct {
+	const char	*sa_path;
+	cred_t		*sa_cred;
+	int		sa_error;
+} zfsctl_snapshot_automount_t;
+
+static void
+zfsctl_snapshot_automount_task(void *arg)
+{
+	zfsctl_snapshot_automount_t *sa = arg;
+	const cred_t *oldcr = override_creds(sa->sa_cred);
+
+	sa->sa_error = zfsctl_snapshot_automount_path(sa->sa_path);
+	revert_creds(oldcr);
+}
+
+static int
+zfsctl_snapshot_automount(const char *mntpath)
+{
+	if (!(current->flags & PF_KTHREAD))
+		return (zfsctl_snapshot_automount_path(mntpath));
+
+	zfsctl_snapshot_automount_t sa = {
+		.sa_path = mntpath,
+		.sa_cred = CRED(),
+	};
+	taskqid_t id = taskq_dispatch(zfsctl_automount_taskq,
+	    zfsctl_snapshot_automount_task, &sa, TQ_SLEEP);
+	if (id == TASKQID_INVALID)
+		return (SET_ERROR(ENOMEM));
+	taskq_wait_id(zfsctl_automount_taskq, id);
+
+	return (sa.sa_error);
+}
+#else
+#define	zfsctl_snapshot_automount(p)	zfsctl_snapshot_automount_path(p)
+#endif
+
+void
+zfsctl_init(void)
+{
+#ifdef ZFS_KTHREAD_NO_INIT_FS
+	zfsctl_automount_taskq = taskq_create("z_snapdir_nfs",
+	    MAX(boot_ncpus, 64), defclsyspri, 1, INT_MAX, TASKQ_DYNAMIC);
+	VERIFY3P(zfsctl_automount_taskq, !=, NULL);
+#endif
+}
+
+void
+zfsctl_fini(void)
+{
+#ifdef ZFS_KTHREAD_NO_INIT_FS
+	taskq_destroy(zfsctl_automount_taskq);
+#endif
+}
+
+/*
  * Get the snapdir inode from fid
  */
 int
@@ -1627,7 +1715,6 @@ zfsctl_snapdir_vget(struct super_block *sb, uint64_t objsetid, int gen,
 {
 	zfsvfs_t *zfsvfs = sb->s_fs_info;
 	int error;
-	struct path path;
 	char *mnt;
 	struct dentry *dentry;
 
@@ -1638,15 +1725,14 @@ zfsctl_snapdir_vget(struct super_block *sb, uint64_t objsetid, int gen,
 		goto out;
 
 	/* Trigger automount */
-	error = -kern_path(mnt, LOOKUP_FOLLOW|LOOKUP_DIRECTORY, &path);
+	error = zfsctl_snapshot_automount(mnt);
 	if (error)
 		goto out;
 
-	path_put(&path);
 	/*
-	 * Get the snapdir inode. Note, we don't want to use the above
-	 * path because it contains the root of the snapshot rather
-	 * than the snapdir.
+	 * Get the snapdir inode. Note, the path above can't be used for this
+	 * because it leads to the root of the snapshot rather than the
+	 * snapdir.
 	 */
 	*ipp = ilookup(sb, ZFSCTL_INO_SNAPDIRS - objsetid);
 	if (*ipp == NULL) {

@@ -42,6 +42,8 @@
 extern int zfs_expire_snapshot;
 
 /* zfsctl generic functions */
+extern void zfsctl_init(void);
+extern void zfsctl_fini(void);
 extern int zfsctl_create(zfsvfs_t *);
 extern void zfsctl_destroy(zfsvfs_t *);
 extern struct inode *zfsctl_root(znode_t *);
