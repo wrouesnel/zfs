@@ -2573,6 +2573,7 @@ ZTS_SCRIPT_FILES = \
 	functional/snapdir/snapdir_admin_create_destroy.ksh \
 	functional/snapdir/snapdir_admin_disabled.ksh \
 	functional/snapdir/snapdir_admin_rename_destroy.ksh \
+	functional/snapdir/snapdir_destroy_nfs.ksh \
 	functional/snapdir/snapdir_fh_ctldir.ksh \
 	functional/snapdir/snapdir_lookup_stale.ksh \
 	functional/snapdir/snapdir_mount_bind.ksh \
