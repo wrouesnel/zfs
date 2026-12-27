@@ -246,6 +246,14 @@
  * - z_snap_atime is updated in zfs_exit()->zfs_exit_fs() when a data access
  *   inside the snapshot completes.
  *
+ * A path walk that ends at the mountpoint updates neither, nor does a stat or
+ * statfs of the snapshot's root (zfs_exit_snaproot()). df(1), monitoring
+ * agents and desktop free-space checks do this to every mounted filesystem
+ * periodically, and would otherwise keep every automounted snapshot mounted
+ * forever. The same calls do count when they come from a kernel thread, so
+ * that an NFS client polling a snapshot keeps it mounted, or from a process
+ * whose working directory is in the snapshot.
+ *
  * The snapshot is considered "busy" if the most recent of these timestamps
  * is more recent than the expiry timout (zfs_expire_snapshot, 300s by
  * default). Tracking both is necessary as lookups do not imply data access
