@@ -114,6 +114,7 @@ struct zvol_state_os {
 			struct cdev *zsd_cdev;
 			struct selinfo zsd_selinfo;
 			blockcount_t zsd_bios;	/* passed to d_strategy */
+			uint_t zsd_nofile;	/* opens without a file */
 		} _zso_dev;
 
 		/* volmode=geom */
@@ -148,6 +149,7 @@ SYSCTL_INT(_vfs_zfs_vol, OID_AUTO, unmap_enabled, CTLFLAG_RWTUN,
 int zvol_maxphys = DMU_MAX_ACCESS / 2;
 
 static int zvol_ensure_zilog(zvol_state_t *zv);
+static void zvol_cdev_release(void *arg);
 
 static d_open_t		zvol_cdev_open;
 static d_close_t	zvol_cdev_close;
@@ -1083,34 +1085,92 @@ out_locked:
 	mutex_exit(&zv->zv_state_lock);
 	if (drop_suspend)
 		rw_exit(&zv->zv_suspend_lock);
-	return (err);
+	if (err != 0)
+		return (err);
+
+	/*
+	 * Close the zvol when the file goes away, and not in d_close.  After a
+	 * revoke(2), devfs calls d_close once, however many processes have the
+	 * device open, and not again when they close it.
+	 *
+	 * The kernel can open the device without a file, as ctl(4) does.
+	 */
+	if (devfs_set_cdevpriv(zv, zvol_cdev_release) != 0) {
+		mutex_enter(&zv->zv_state_lock);
+		zv->zv_zso->zso_dev.zsd_nofile++;
+		mutex_exit(&zv->zv_state_lock);
+	}
+	return (0);
 }
 
+/*
+ * Only for opens without a file.  zvol_cdev_release() closes the others.
+ */
 static int
 zvol_cdev_close(struct cdev *dev, int flags, int fmt, struct thread *td)
 {
 	zvol_state_t *zv;
-	boolean_t drop_suspend = B_TRUE;
+	void *data;
 
 	zv = atomic_load_ptr(&dev->si_drv2);
 	if (zv == NULL)
 		return (SET_ERROR(ENXIO));
 
+	/* The current file can also be another device's, if that opened us. */
+	if (devfs_get_cdevpriv(&data) == 0 && data == zv)
+		return (0);
+
 	mutex_enter(&zv->zv_state_lock);
+	if (zv->zv_zso == NULL || zv->zv_zso->zso_dev.zsd_nofile == 0) {
+		/* A revoke(2) of a device that only processes have open. */
+		mutex_exit(&zv->zv_state_lock);
+		return (0);
+	}
+	zv->zv_zso->zso_dev.zsd_nofile--;
+	mutex_exit(&zv->zv_state_lock);
+
+	zvol_cdev_release(zv);
+	return (0);
+}
+
+/*
+ * Close the zvol for one open.  This is the destructor of the file's cdevpriv
+ * data, which runs once for each file: when its last reference is dropped, or
+ * in destroy_dev().  I/O in progress has a reference to the file.
+ */
+static void
+zvol_cdev_release(void *arg)
+{
+	zvol_state_t *zv = arg;
+	boolean_t drop_suspend = B_TRUE;
+
+	mutex_enter(&zv->zv_state_lock);
+	ASSERT3S(zv->zv_volmode, ==, ZFS_VOLMODE_DEV);
+
+	if (zv->zv_zso->zso_dev.zsd_cdev == NULL) {
+		struct zvol_state_dev *zsd = &zv->zv_zso->zso_dev;
+
+		/*
+		 * We're in the destroy_dev() of a rename.  Bios may still be
+		 * queued or running, but there can't be new ones.
+		 */
+		mutex_exit(&zv->zv_state_lock);
+		blockcount_wait(&zsd->zsd_bios, NULL, "zvol:bio", PRIBIO);
+		mutex_enter(&zv->zv_state_lock);
+	}
+
 	if (zv->zv_flags & ZVOL_EXCL) {
 		ASSERT3U(zv->zv_open_count, ==, 1);
 		zv->zv_flags &= ~ZVOL_EXCL;
 	}
-
-	ASSERT3S(zv->zv_volmode, ==, ZFS_VOLMODE_DEV);
 
 	/*
 	 * Make sure zvol is not suspended during last close
 	 * (hold zv_suspend_lock) and respect proper lock acquisition
 	 * ordering - zv_suspend_lock before zv_state_lock.
 	 *
-	 * Take the lock as writer, to wait for I/O in progress: revoke(2)
-	 * closes the device even if it is in use.
+	 * Take the lock as writer, to wait for I/O in progress: for an open
+	 * without a file, revoke(2) closes the device even if it is in use.
 	 */
 	if (zv->zv_open_count == 1) {
 		if (!rw_tryenter(&zv->zv_suspend_lock, RW_WRITER)) {
@@ -1138,15 +1198,8 @@ zvol_cdev_close(struct cdev *dev, int flags, int fmt, struct thread *td)
 
 	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
 
-	/*
-	 * If the open count is zero, this is a spurious close.  A revoke(2)
-	 * causes one if it runs while another process opens or closes the
-	 * device, and either of the two closes can come first.
-	 */
-	if (zv->zv_open_count == 0) {
-		mutex_exit(&zv->zv_state_lock);
-		return (0);
-	}
+	/* There is one release for each open, whatever revoke(2) does. */
+	ASSERT3U(zv->zv_open_count, >, 0);
 
 	/*
 	 * You may get multiple opens, but only one close.
@@ -1161,11 +1214,13 @@ zvol_cdev_close(struct cdev *dev, int flags, int fmt, struct thread *td)
 		wakeup(zv);
 	}
 
-	mutex_exit(&zv->zv_state_lock);
-
+	/*
+	 * Drop zv_state_lock last.  The zvol can be removed from here on, and
+	 * zvol_shutdown_minor() waits for that lock before it is freed.
+	 */
 	if (drop_suspend)
 		rw_exit(&zv->zv_suspend_lock);
-	return (0);
+	mutex_exit(&zv->zv_state_lock);
 }
 
 static int
@@ -1421,15 +1476,17 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 			destroy_dev(dev);
 
 			/*
-			 * Nobody can open or close the old device any more, so
-			 * zv_open_count can't change.  If it was open, close
-			 * it here.  That needs zv_suspend_lock, which comes
+			 * destroy_dev() has also closed it for the files that
+			 * had it open; before FreeBSD 14.4, another thread may
+			 * still be at that.  Nobody else can open or close it
+			 * any more.  If it was open without a file, close it
+			 * here.  That needs zv_suspend_lock, which comes
 			 * before zv_state_lock.  Don't take it otherwise: a
 			 * receive into this zvol may hold it while it waits
 			 * for this task.
 			 */
 			mutex_enter(&zv->zv_state_lock);
-			if (zv->zv_open_count > 0) {
+			if (zsd->zsd_nofile > 0) {
 				mutex_exit(&zv->zv_state_lock);
 				/*
 				 * Bios may still be queued or running.  There
@@ -1439,10 +1496,13 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 				    "zvol:bio", PRIBIO);
 				rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
 				mutex_enter(&zv->zv_state_lock);
-				ASSERT3U(zv->zv_open_count, >, 0);
+				ASSERT3U(zv->zv_open_count, >=,
+				    zsd->zsd_nofile);
 				zv->zv_flags &= ~ZVOL_EXCL;
-				zv->zv_open_count = 0;
-				zvol_last_close(zv);
+				zv->zv_open_count -= zsd->zsd_nofile;
+				zsd->zsd_nofile = 0;
+				if (zv->zv_open_count == 0)
+					zvol_last_close(zv);
 				rw_exit(&zv->zv_suspend_lock);
 			}
 		}
