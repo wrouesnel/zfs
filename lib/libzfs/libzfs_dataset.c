@@ -4522,6 +4522,7 @@ zfs_rename(zfs_handle_t *zhp, const char *target, renameflags_t flags)
 	char errbuf[ERRBUFLEN];
 	const char *delim;
 	char *delim2;
+	uint32_t nspvalues;
 
 	/* if we have the same exact name, just return success */
 	if (strcmp(zhp->zfs_name, target) == 0)
@@ -4668,6 +4669,9 @@ zfs_rename(zfs_handle_t *zhp, const char *target, renameflags_t flags)
 	zc.zc_cookie = !!flags.recursive;
 	zc.zc_cookie |= (!!flags.nounmount) << 1;
 
+	(void) get_stats(zhp);
+	nspvalues = zfs_namespace_prop_values(zhp);
+
 	if ((ret = zfs_ioctl(zhp->zfs_hdl, ZFS_IOC_RENAME, &zc)) != 0) {
 		/*
 		 * if it was recursive, the one that actually failed will
@@ -4702,6 +4706,14 @@ zfs_rename(zfs_handle_t *zhp, const char *target, renameflags_t flags)
 			ret = changelist_postfix(cl);
 		}
 		(void) strlcpy(zhp->zfs_name, target, sizeof (zhp->zfs_name));
+
+		/*
+		 * Other values may be inherited from the new parent.  The
+		 * file systems that were mounted again have them, but not the
+		 * ones that stayed mounted: with -u, or if they are legacy.
+		 */
+		if (zhp->zfs_type == ZFS_TYPE_FILESYSTEM)
+			zfs_namespace_props_sync(hdl, target, nspvalues);
 	}
 
 error:
