@@ -583,6 +583,37 @@ zvol_cdev_kqfilter(struct cdev *dev, struct knote *kn)
 }
 
 /*
+ * A forced close, as by revoke(2), can close the zvol while its device is in
+ * use.  So I/O has to check that it's still open, with zv_suspend_lock held.
+ */
+static boolean_t
+zvol_is_open(zvol_state_t *zv)
+{
+	ASSERT(ZVOL_RW_READ_HELD(&zv->zv_suspend_lock));
+
+	/* Pairs with zvol_cdev_open(), which may run at the same time. */
+	return (atomic_load_acq_int(&zv->zv_open_count) > 0);
+}
+
+/*
+ * Take zv_suspend_lock as reader for a call on the device, if it can be used.
+ */
+static int
+zvol_cdev_enter(zvol_state_t *zv)
+{
+	int error = 0;
+
+	rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+	if (!zvol_is_open(zv))
+		error = SET_ERROR(ENXIO);
+	else if (zv->zv_flags & ZVOL_RESUME_FAILED)
+		error = SET_ERROR(EIO);
+	if (error != 0)
+		rw_exit(&zv->zv_suspend_lock);
+	return (error);
+}
+
+/*
  * Complete a bio.  This must be the last use of the zvol: a rename or removal
  * may be waiting for it.
  */
@@ -623,7 +654,7 @@ zvol_strategy_impl(zv_request_t *zvr)
 
 	rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
 
-	if (zv->zv_flags & ZVOL_REMOVING) {
+	if (zv->zv_flags & ZVOL_REMOVING || !zvol_is_open(zv)) {
 		error = SET_ERROR(ENXIO);
 		goto resume;
 	}
@@ -836,7 +867,9 @@ zvol_cdev_read(struct cdev *dev, struct uio *uio_s, int ioflag)
 
 	zfs_uio_init(&uio, uio_s);
 
-	zv = dev->si_drv2;
+	zv = atomic_load_ptr(&dev->si_drv2);
+	if (zv == NULL)
+		return (SET_ERROR(ENXIO));
 
 	volsize = zv->zv_volsize;
 	/*
@@ -847,11 +880,9 @@ zvol_cdev_read(struct cdev *dev, struct uio *uio_s, int ioflag)
 	    (zfs_uio_offset(&uio) < 0 || zfs_uio_offset(&uio) > volsize))
 		return (SET_ERROR(EIO));
 
-	rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
-	if (zv->zv_flags & ZVOL_RESUME_FAILED) {
-		rw_exit(&zv->zv_suspend_lock);
-		return (SET_ERROR(EIO));
-	}
+	error = zvol_cdev_enter(zv);
+	if (error != 0)
+		return (error);
 	ssize_t start_resid = zfs_uio_resid(&uio);
 	lr = zfs_rangelock_enter(&zv->zv_rangelock, zfs_uio_offset(&uio),
 	    zfs_uio_resid(&uio), RL_READER);
@@ -889,7 +920,9 @@ zvol_cdev_write(struct cdev *dev, struct uio *uio_s, int ioflag)
 	boolean_t commit;
 	zfs_uio_t uio;
 
-	zv = dev->si_drv2;
+	zv = atomic_load_ptr(&dev->si_drv2);
+	if (zv == NULL)
+		return (SET_ERROR(ENXIO));
 
 	volsize = zv->zv_volsize;
 
@@ -900,15 +933,17 @@ zvol_cdev_write(struct cdev *dev, struct uio *uio_s, int ioflag)
 		return (SET_ERROR(EIO));
 
 	ssize_t start_resid = zfs_uio_resid(&uio);
-	commit = (ioflag & IO_SYNC) ||
-	    (zv->zv_objset->os_sync == ZFS_SYNC_ALWAYS);
 
-	rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+	error = zvol_cdev_enter(zv);
+	if (error != 0)
+		return (error);
 	error = zvol_ensure_zilog(zv);
 	if (error != 0) {
 		rw_exit(&zv->zv_suspend_lock);
 		return (error);
 	}
+	commit = (ioflag & IO_SYNC) ||
+	    (zv->zv_objset->os_sync == ZFS_SYNC_ALWAYS);
 
 	lr = zfs_rangelock_enter(&zv->zv_rangelock, zfs_uio_offset(&uio),
 	    zfs_uio_resid(&uio), RL_WRITER);
@@ -1037,7 +1072,8 @@ retry:
 		zv->zv_flags |= ZVOL_EXCL;
 	}
 
-	zv->zv_open_count++;
+	/* See zvol_is_open(). */
+	atomic_store_rel_int(&zv->zv_open_count, zv->zv_open_count + 1);
 out_opened:
 	if (zv->zv_open_count == 0) {
 		zvol_last_close(zv);
@@ -1069,19 +1105,17 @@ zvol_cdev_close(struct cdev *dev, int flags, int fmt, struct thread *td)
 	ASSERT3S(zv->zv_volmode, ==, ZFS_VOLMODE_DEV);
 
 	/*
-	 * If the open count is zero, this is a spurious close.
-	 * That indicates a bug in the kernel / DDI framework.
-	 */
-	ASSERT3U(zv->zv_open_count, >, 0);
-	/*
 	 * Make sure zvol is not suspended during last close
 	 * (hold zv_suspend_lock) and respect proper lock acquisition
 	 * ordering - zv_suspend_lock before zv_state_lock.
+	 *
+	 * Take the lock as writer, to wait for I/O in progress: revoke(2)
+	 * closes the device even if it is in use.
 	 */
 	if (zv->zv_open_count == 1) {
-		if (!rw_tryenter(&zv->zv_suspend_lock, ZVOL_RW_READER)) {
+		if (!rw_tryenter(&zv->zv_suspend_lock, RW_WRITER)) {
 			mutex_exit(&zv->zv_state_lock);
-			rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+			rw_enter(&zv->zv_suspend_lock, RW_WRITER);
 			mutex_enter(&zv->zv_state_lock);
 
 			/*
@@ -1105,11 +1139,23 @@ zvol_cdev_close(struct cdev *dev, int flags, int fmt, struct thread *td)
 	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
 
 	/*
+	 * If the open count is zero, this is a spurious close.  A revoke(2)
+	 * causes one if it runs while another process opens or closes the
+	 * device, and either of the two closes can come first.
+	 */
+	if (zv->zv_open_count == 0) {
+		mutex_exit(&zv->zv_state_lock);
+		return (0);
+	}
+
+	/*
 	 * You may get multiple opens, but only one close.
 	 */
 	zv->zv_open_count--;
 
 	if (zv->zv_open_count == 0) {
+		/* From here on, I/O sees that the zvol is closed. */
+		rw_downgrade(&zv->zv_suspend_lock);
 		ASSERT(ZVOL_RW_READ_HELD(&zv->zv_suspend_lock));
 		zvol_last_close(zv);
 		wakeup(zv);
@@ -1133,11 +1179,10 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 	boolean_t sync;
 
 	zv = atomic_load_ptr(&dev->si_drv2);
-	ASSERT3P(zv, !=, NULL);
+	if (zv == NULL)
+		return (SET_ERROR(ENXIO));
 
 	error = 0;
-	KASSERT(zv->zv_open_count > 0,
-	    ("Device with zero access count in %s", __func__));
 
 	switch (cmd) {
 	case DIOCGSECTORSIZE:
@@ -1147,10 +1192,10 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 		*(off_t *)data = zv->zv_volsize;
 		break;
 	case DIOCGFLUSH:
-		rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
-		if (zv->zv_flags & ZVOL_RESUME_FAILED)
-			error = SET_ERROR(EIO);
-		else if (zv->zv_zilog != NULL)
+		error = zvol_cdev_enter(zv);
+		if (error != 0)
+			break;
+		if (zv->zv_zilog != NULL)
 			error = zil_commit(zv->zv_zilog, ZVOL_OBJ);
 		rw_exit(&zv->zv_suspend_lock);
 		break;
@@ -1168,7 +1213,9 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 			error = SET_ERROR(EINVAL);
 			break;
 		}
-		rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+		error = zvol_cdev_enter(zv);
+		if (error != 0)
+			break;
 		error = zvol_ensure_zilog(zv);
 		if (error != 0) {
 			rw_exit(&zv->zv_suspend_lock);
@@ -1201,6 +1248,11 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 		break;
 	case DIOCGATTR: {
 		rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
+		if (!zvol_is_open(zv)) {
+			rw_exit(&zv->zv_suspend_lock);
+			error = SET_ERROR(ENXIO);
+			break;
+		}
 		spa_t *spa = dmu_objset_spa(zv->zv_objset);
 		struct diocgattr_arg *arg = (struct diocgattr_arg *)data;
 		uint64_t refd, avail, usedobjs, availobjs;
@@ -1236,12 +1288,9 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
 
 		hole = (cmd == FIOSEEKHOLE);
 		noff = *off;
-		rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
-		if (zv->zv_flags & ZVOL_RESUME_FAILED) {
-			rw_exit(&zv->zv_suspend_lock);
-			error = SET_ERROR(EIO);
+		error = zvol_cdev_enter(zv);
+		if (error != 0)
 			break;
-		}
 		lr = zfs_rangelock_enter(&zv->zv_rangelock, 0, UINT64_MAX,
 		    RL_READER);
 		error = dmu_offset_next(zv->zv_objset, ZVOL_OBJ, hole, &noff);
@@ -1262,9 +1311,10 @@ zvol_cdev_ioctl(struct cdev *dev, ulong_t cmd, caddr_t data,
  */
 
 /*
- * Prepare to write: returns EIO if zvol_resume() failed, otherwise makes
- * sure the ZIL is open.  Called and returns with zv_suspend_lock held as
- * reader, though it may drop the lock in between.
+ * Prepare to write: returns EIO if zvol_resume() failed, or ENXIO if the zvol
+ * was closed by force, otherwise makes sure the ZIL is open.  Called and
+ * returns with zv_suspend_lock held as reader, though it may drop the lock in
+ * between.
  */
 static int
 zvol_ensure_zilog(zvol_state_t *zv)
@@ -1282,7 +1332,7 @@ zvol_ensure_zilog(zvol_state_t *zv)
 			rw_exit(&zv->zv_suspend_lock);
 			rw_enter(&zv->zv_suspend_lock, RW_WRITER);
 		}
-		if (zv->zv_zilog == NULL &&
+		if (zv->zv_zilog == NULL && zv->zv_open_count > 0 &&
 		    !(zv->zv_flags & ZVOL_RESUME_FAILED)) {
 			zv->zv_zilog = zil_open(zv->zv_objset,
 			    zvol_get_data, &zv->zv_kstat.dk_zil_sums);
@@ -1296,8 +1346,11 @@ zvol_ensure_zilog(zvol_state_t *zv)
 
 	/*
 	 * Check only now, as a rollback or receive can suspend and resume
-	 * the volume while the lock is dropped above.
+	 * the volume while the lock is dropped above, and a forced close can
+	 * close it.
 	 */
+	if (!zvol_is_open(zv))
+		return (SET_ERROR(ENXIO));
 	if (zv->zv_flags & ZVOL_RESUME_FAILED)
 		return (SET_ERROR(EIO));
 	return (0);
