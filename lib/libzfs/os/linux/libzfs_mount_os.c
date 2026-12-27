@@ -632,8 +632,8 @@ mountinfo_unescape(char *str)
  *
  *	id parent major:minor root mountpoint options [tag...] - type source ...
  *
- * Returns B_TRUE if it is a mount of the root of a descendant of the file
- * system.  The strings in the result point into the line.
+ * Returns B_TRUE if it is a mount of the root of a descendant or a snapshot
+ * of the file system.  The strings in the result point into the line.
  */
 static boolean_t
 mountinfo_parse(char *line, const char *fsname, mounted_fs_t *mf)
@@ -656,7 +656,7 @@ mountinfo_parse(char *line, const char *fsname, mounted_fs_t *mf)
 
 	mountinfo_unescape(mf->mf_name);
 	if (strncmp(mf->mf_name, fsname, len) != 0 ||
-	    mf->mf_name[len] != '/' || strchr(mf->mf_name, '@') != NULL)
+	    (mf->mf_name[len] != '/' && mf->mf_name[len] != '@'))
 		return (B_FALSE);
 
 	mf->mf_id = atoi(field[0]);
@@ -676,8 +676,8 @@ mounted_fs_compare(const void *a, const void *b)
 }
 
 /*
- * List the mounts of the descendants of a file system in this mount
- * namespace, sorted by dataset.
+ * List the mounts of the descendants and snapshots of a file system in this
+ * mount namespace, sorted by dataset.
  */
 static size_t
 mounted_descendants(zfs_handle_t *zhp, mounted_fs_t **listp)
@@ -758,8 +758,9 @@ warn_unchanged_mounts(zfs_handle_t *zhp, const mounted_fs_t *list,
 
 	if (failed != 0) {
 		(void) fprintf(stderr, dgettext(TEXT_DOMAIN, "warning: "
-		    "%zu mounted descendant(s) of '%s' keep the old mount "
-		    "options until mounted again, the first is '%s' on '%s': "
+		    "%zu mounted descendant(s) or snapshot(s) of '%s' keep "
+		    "the old mount options until mounted again, the first is "
+		    "'%s' on '%s': "
 		    "%s\n"), failed, zhp->zfs_name, first->mf_name,
 		    first->mf_mntpt, first->mf_error == ESTALE ?
 		    dgettext(TEXT_DOMAIN, "another file system is mounted "
@@ -953,7 +954,8 @@ out:
 
 /*
  * The values of the given properties of a file system changed.  Bring the
- * per-mount flags of the mounted descendants that inherit them in line.
+ * per-mount flags of the mounted descendants and snapshots that inherit them
+ * in line.
  *
  * All of these properties are on or off, so a mount whose flag differs from
  * the old value, because of a temporary mount option, already has the new
@@ -985,6 +987,11 @@ zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags)
 		if (child == NULL)
 			continue;
 		inherited = inherited_namespace_props(zhp, child, nspflags);
+		/* Snapshots are always read-only, so atime doesn't matter. */
+		if (child->zfs_type == ZFS_TYPE_SNAPSHOT) {
+			inherited &= ZFS_MNT_PROP_EXEC | ZFS_MNT_PROP_SETUID |
+			    ZFS_MNT_PROP_DEVICES;
+		}
 		if (inherited == 0) {
 			zfs_close(child);
 			continue;
@@ -993,15 +1000,26 @@ zfs_mount_setattr_inherited(zfs_handle_t *zhp, uint32_t nspflags)
 		/*
 		 * As in zfs_mount_setattr(), all mounts of a legacy file
 		 * system follow its properties, but only the first one of
-		 * the others, which leaves out bind mounts.
+		 * the others, which leaves out bind mounts.  A snapshot has
+		 * no mountpoint property, and is like a legacy file system.
 		 */
-		if (zfs_prop_get(child, ZFS_PROP_MOUNTPOINT, mntpt,
+		if (child->zfs_type == ZFS_TYPE_SNAPSHOT)
+			legacy = B_TRUE;
+		else if (zfs_prop_get(child, ZFS_PROP_MOUNTPOINT, mntpt,
 		    sizeof (mntpt), NULL, NULL, 0, B_FALSE) == 0)
 			legacy = (strcmp(mntpt, ZFS_MOUNTPOINT_LEGACY) == 0);
 
 		for (size_t m = i; m < (legacy ? next : i + 1); m++) {
 			unsigned long flags = changed_mount_flags(child,
 			    list[m].mf_flags, inherited);
+
+			/*
+			 * nosuid below .zfs can come from the module parameter
+			 * zfs_snapshot_no_setuid, so it is never taken away.
+			 */
+			if (child->zfs_type == ZFS_TYPE_SNAPSHOT &&
+			    strstr(list[m].mf_mntpt, "/.zfs/snapshot/") != NULL)
+				flags |= list[m].mf_flags & MS_NOSUID;
 
 			if (flags == list[m].mf_flags)
 				continue;
