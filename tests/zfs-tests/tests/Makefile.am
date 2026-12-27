@@ -2577,6 +2577,7 @@ ZTS_SCRIPT_FILES = \
 	functional/snapdir/snapdir_lookup_stale.ksh \
 	functional/snapdir/snapdir_mount_bind.ksh \
 	functional/snapdir/snapdir_mount_destroy_defer.ksh \
+	functional/snapdir/snapdir_mount_exec.ksh \
 	functional/snapdir/snapdir_mount_expire_bind.ksh \
 	functional/snapdir/snapdir_mount_expire_busy.ksh \
 	functional/snapdir/snapdir_mount_expire_idle.ksh \
