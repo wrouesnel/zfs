@@ -3165,23 +3165,100 @@ out:
 }
 
 static int
+recv_has_dependent_cb(zfs_handle_t *zhp, void *arg)
+{
+	(void) arg;
+	zfs_close(zhp);
+	return (1);
+}
+
+/*
+ * Does the dataset have a child or a snapshot?  Returns -1 if that can't be
+ * found out.
+ */
+static int
+recv_has_dependent(zfs_handle_t *zhp)
+{
+	int err;
+
+	err = zfs_iter_filesystems_v2(zhp, 0, recv_has_dependent_cb, NULL);
+	if (err == 0) {
+		err = zfs_iter_snapshots_v2(zhp, ZFS_ITER_SIMPLE,
+		    recv_has_dependent_cb, NULL, 0, 0);
+	}
+	return (err);
+}
+
+static int
+recv_destroy_snapshot(libzfs_handle_t *hdl, zfs_handle_t *zhp,
+    recvflags_t *flags)
+{
+	const char *name = zfs_get_name(zhp);
+	boolean_t defer = B_FALSE;
+	nvlist_t *nv;
+	int spa_version;
+	int err;
+
+	if (zfs_spa_version(zhp, &spa_version) == 0 &&
+	    spa_version >= SPA_VERSION_USERREFS)
+		defer = B_TRUE;
+
+	if (flags->verbose)
+		(void) printf("attempting destroy %s\n", name);
+	nv = fnvlist_alloc();
+	fnvlist_add_boolean(nv, name);
+	err = lzc_destroy_snaps(nv, defer, NULL);
+	fnvlist_free(nv);
+	if (err == 0 && flags->verbose)
+		(void) printf("success\n");
+
+	/*
+	 * Deferred destroy might destroy the snapshot or only mark it to be
+	 * destroyed later, and it returns success in either case.
+	 */
+	if (err == 0 && defer &&
+	    zfs_dataset_exists(hdl, name, ZFS_TYPE_SNAPSHOT))
+		err = EBUSY;
+
+	return (err);
+}
+
+/*
+ * Destroy what the source doesn't have any more, or give it a temporary name
+ * if that isn't possible yet.  Clones can be mounted and in use anywhere, so
+ * only unmount what is in the way.
+ */
+static int
 recv_destroy(libzfs_handle_t *hdl, const char *name, int baselen,
     char *newname, recvflags_t *flags)
 {
-	int err = 0;
+	int err;
 	prop_changelist_t *clp;
 	zfs_handle_t *zhp;
-	boolean_t defer = B_FALSE;
-	int spa_version;
 
 	zhp = zfs_open(hdl, name, ZFS_TYPE_DATASET);
 	if (zhp == NULL)
 		return (-1);
-	zfs_type_t type = zfs_get_type(zhp);
-	if (type == ZFS_TYPE_SNAPSHOT &&
-	    zfs_spa_version(zhp, &spa_version) == 0 &&
-	    spa_version >= SPA_VERSION_USERREFS)
-		defer = B_TRUE;
+
+	if (zfs_get_type(zhp) == ZFS_TYPE_SNAPSHOT) {
+		/* No file system has to be unmounted for this. */
+		err = recv_destroy_snapshot(hdl, zhp, flags);
+		zfs_close(zhp);
+		goto out;
+	}
+
+	/*
+	 * With a child or a snapshot, the destroy can't succeed, so don't
+	 * unmount anything for it.  Without one, there are no clones either.
+	 */
+	err = recv_has_dependent(zhp);
+	if (err != 0) {
+		zfs_close(zhp);
+		if (err < 0)
+			return (-1);
+		goto out;
+	}
+
 	clp = changelist_gather(zhp, ZFS_PROP_NAME, 0,
 	    flags->force ? MS_FORCE : 0);
 	zfs_close(zhp);
@@ -3189,19 +3266,14 @@ recv_destroy(libzfs_handle_t *hdl, const char *name, int baselen,
 		return (-1);
 
 	err = changelist_prefix(clp);
-	if (err)
+	if (err) {
+		changelist_free(clp);
 		return (err);
+	}
 
 	if (flags->verbose)
 		(void) printf("attempting destroy %s\n", name);
-	if (type == ZFS_TYPE_SNAPSHOT) {
-		nvlist_t *nv = fnvlist_alloc();
-		fnvlist_add_boolean(nv, name);
-		err = lzc_destroy_snaps(nv, defer, NULL);
-		fnvlist_free(nv);
-	} else {
-		err = lzc_destroy(name);
-	}
+	err = lzc_destroy(name);
 	if (err == 0) {
 		if (flags->verbose)
 			(void) printf("success\n");
@@ -3211,14 +3283,10 @@ recv_destroy(libzfs_handle_t *hdl, const char *name, int baselen,
 	(void) changelist_postfix(clp);
 	changelist_free(clp);
 
-	/*
-	 * Deferred destroy might destroy the snapshot or only mark it to be
-	 * destroyed later, and it returns success in either case.
-	 */
-	if (err != 0 || (defer && zfs_dataset_exists(hdl, name,
-	    ZFS_TYPE_SNAPSHOT))) {
+out:
+	/* There is nothing to do if it has a temporary name already. */
+	if (err != 0 && strncmp(name + baselen, "recv-", 5) != 0)
 		err = recv_rename(hdl, name, NULL, baselen, newname, flags);
-	}
 
 	return (err);
 }
