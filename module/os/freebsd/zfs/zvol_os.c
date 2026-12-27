@@ -47,6 +47,7 @@
 #include <sys/errno.h>
 #include <sys/uio.h>
 #include <sys/bio.h>
+#include <sys/blockcount.h>
 #include <sys/buf.h>
 #include <sys/kmem.h>
 #include <sys/conf.h>
@@ -112,6 +113,7 @@ struct zvol_state_os {
 		struct zvol_state_dev {
 			struct cdev *zsd_cdev;
 			struct selinfo zsd_selinfo;
+			blockcount_t zsd_bios;	/* passed to d_strategy */
 		} _zso_dev;
 
 		/* volmode=geom */
@@ -580,6 +582,23 @@ zvol_cdev_kqfilter(struct cdev *dev, struct knote *kn)
 	return (0);
 }
 
+/*
+ * Complete a bio.  This must be the last use of the zvol: a rename or removal
+ * may be waiting for it.
+ */
+static void
+zvol_bio_done(struct bio *bp, int error)
+{
+	if (bp->bio_to) {
+		g_io_deliver(bp, error);
+	} else {
+		struct zvol_state_dev *zsd = bp->bio_driver1;
+
+		blockcount_release(&zsd->zsd_bios, 1);
+		biofinish(bp, NULL, error);
+	}
+}
+
 static void
 zvol_strategy_impl(zv_request_t *zvr)
 {
@@ -733,10 +752,7 @@ commit:
 resume:
 	rw_exit(&zv->zv_suspend_lock);
 out:
-	if (bp->bio_to)
-		g_io_deliver(bp, error);
-	else
-		biofinish(bp, NULL, error);
+	zvol_bio_done(bp, error);
 }
 
 static void
@@ -756,7 +772,6 @@ zvol_geom_bio_strategy(struct bio *bp, boolean_t sync)
 	zvol_state_t *zv;
 	uint_t tq_idx;
 	uint_t taskq_hash;
-	int error;
 
 	if (bp->bio_to)
 		zv = bp->bio_to->private;
@@ -764,11 +779,7 @@ zvol_geom_bio_strategy(struct bio *bp, boolean_t sync)
 		zv = bp->bio_dev->si_drv2;
 
 	if (zv == NULL) {
-		error = SET_ERROR(ENXIO);
-		if (bp->bio_to)
-			g_io_deliver(bp, error);
-		else
-			biofinish(bp, NULL, error);
+		zvol_bio_done(bp, SET_ERROR(ENXIO));
 		return;
 	}
 
@@ -793,6 +804,20 @@ zvol_geom_bio_strategy(struct bio *bp, boolean_t sync)
 static void
 zvol_cdev_bio_strategy(struct bio *bp)
 {
+	zvol_state_t *zv = atomic_load_ptr(&bp->bio_dev->si_drv2);
+	struct zvol_state_os *zso;
+
+	if (zv == NULL || (zso = atomic_load_ptr(&zv->zv_zso)) == NULL) {
+		biofinish(bp, NULL, SET_ERROR(ENXIO));
+		return;
+	}
+
+	/*
+	 * destroy_dev() waits for this function, but not for the bio, which
+	 * may only have been queued when it returns.
+	 */
+	blockcount_acquire(&zso->zso_dev.zsd_bios, 1);
+	bp->bio_driver1 = &zso->zso_dev;
 	zvol_geom_bio_strategy(bp, B_FALSE);
 }
 
@@ -1353,6 +1378,12 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 			mutex_enter(&zv->zv_state_lock);
 			if (zv->zv_open_count > 0) {
 				mutex_exit(&zv->zv_state_lock);
+				/*
+				 * Bios may still be queued or running.  There
+				 * can't be new ones.
+				 */
+				blockcount_wait(&zsd->zsd_bios, NULL,
+				    "zvol:bio", PRIBIO);
 				rw_enter(&zv->zv_suspend_lock, ZVOL_RW_READER);
 				mutex_enter(&zv->zv_state_lock);
 				ASSERT3U(zv->zv_open_count, >, 0);
@@ -1439,6 +1470,7 @@ zvol_alloc(const char *name, uint64_t dsobj, uint64_t volsize,
 		args.mda_uid = UID_ROOT;
 		args.mda_gid = GID_OPERATOR;
 		args.mda_mode = 0640;
+		blockcount_init(&zsd->zsd_bios);
 		args.mda_si_drv2 = zv;
 		error = make_dev_s(&args, &dev, "%s/%s", ZVOL_DRIVER, name);
 		if (error) {
@@ -1518,6 +1550,9 @@ zvol_os_remove_minor(zvol_state_t *zv)
 			knlist_clear(&zsd->zsd_selinfo.si_note, 0);
 			knlist_destroy(&zsd->zsd_selinfo.si_note);
 		}
+
+		/* Bios that are still queued use the zvol, too. */
+		blockcount_wait(&zsd->zsd_bios, NULL, "zvol:bio", PRIBIO);
 	}
 
 	kmem_free(zso, sizeof (struct zvol_state_os));
