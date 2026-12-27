@@ -3932,6 +3932,66 @@ doagain:
 	return (needagain || error != 0 || propfail);
 }
 
+/*
+ * Unmount the file systems that recv_incremental_replication() renamed, and
+ * what is mounted below them, because the streams may replace the directories
+ * that they are mounted on.  That is also needed for "zfs receive -u", because
+ * the mounts would stay, but can't be reached on FreeBSD.  Returns the
+ * changelists for recv_mount_renamed().
+ */
+static prop_changelist_t **
+recv_unmount_renamed(libzfs_handle_t *hdl, nvlist_t *renamed,
+    recvflags_t *flags, uint_t *nclps, boolean_t *softerr)
+{
+	prop_changelist_t **clps;
+	uint_t n = 0;
+
+	*nclps = 0;
+	if (renamed == NULL || nvlist_empty(renamed))
+		return (NULL);
+	clps = zfs_alloc(hdl, fnvlist_num_pairs(renamed) * sizeof (*clps));
+
+	for (nvpair_t *pair = nvlist_next_nvpair(renamed, NULL); pair != NULL;
+	    pair = nvlist_next_nvpair(renamed, pair)) {
+		zfs_handle_t *zhp;
+		prop_changelist_t *clp;
+
+		zhp = zfs_open(hdl, nvpair_name(pair), ZFS_TYPE_FILESYSTEM);
+		if (zhp == NULL)
+			continue;
+		clp = changelist_gather(zhp, ZFS_PROP_NAME,
+		    CL_GATHER_ITER_MOUNTED, flags->forceunmount ? MS_FORCE : 0);
+		zfs_close(zhp);
+		if (clp == NULL)
+			continue;
+		if (changelist_prefix(clp) != 0) {
+			/* It has mounted them again. */
+			*softerr = B_TRUE;
+			changelist_free(clp);
+			continue;
+		}
+		clps[n++] = clp;
+	}
+	*nclps = n;
+	return (clps);
+}
+
+/*
+ * Mount them again.  At the end, zfs_receive() mounts only the file systems
+ * that inherit the mountpoint of the top one, and only if there was no error.
+ */
+static void
+recv_mount_renamed(prop_changelist_t **clps, uint_t nclps)
+{
+	/* An earlier one can be mounted below a later one. */
+	while (nclps > 0) {
+		nclps--;
+		(void) changelist_postfix(clps[nclps]);
+		changelist_free(clps[nclps]);
+	}
+	free(clps);
+}
+
 static int
 zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
     recvflags_t *flags, dmu_replay_record_t *drr, zio_cksum_t *zc,
@@ -3950,6 +4010,8 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 	boolean_t anyerr = B_FALSE;
 	boolean_t softerr = B_FALSE;
 	boolean_t recursive, raw;
+	prop_changelist_t **moved = NULL;
+	uint_t nmoved = 0;
 
 	(void) snprintf(errbuf, sizeof (errbuf),
 	    "cannot receive");
@@ -4025,7 +4087,6 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 
 		if (fromsnap != NULL && recursive) {
 			nvlist_t *renamed = NULL;
-			nvpair_t *pair = NULL;
 
 			(void) strlcpy(tofs, destname, sizeof (tofs));
 			if (flags->isprefix) {
@@ -4050,33 +4111,15 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 				*strchr(tofs, '@') = '\0';
 			}
 
-			if (!flags->dryrun && !flags->nomount) {
+			if (!flags->dryrun)
 				renamed = fnvlist_alloc();
-			}
 
 			softerr = recv_incremental_replication(hdl, tofs, flags,
 			    stream_nv, stream_avl, renamed);
 
 			/* Unmount renamed filesystems before receiving. */
-			while ((pair = nvlist_next_nvpair(renamed,
-			    pair)) != NULL) {
-				zfs_handle_t *zhp;
-				prop_changelist_t *clp = NULL;
-
-				zhp = zfs_open(hdl, nvpair_name(pair),
-				    ZFS_TYPE_FILESYSTEM);
-				if (zhp != NULL) {
-					clp = changelist_gather(zhp,
-					    ZFS_PROP_MOUNTPOINT, 0,
-					    flags->forceunmount ? MS_FORCE : 0);
-					zfs_close(zhp);
-					if (clp != NULL) {
-						softerr |=
-						    changelist_prefix(clp);
-						changelist_free(clp);
-					}
-				}
-			}
+			moved = recv_unmount_renamed(hdl, renamed, flags,
+			    &nmoved, &softerr);
 
 			fnvlist_free(renamed);
 		}
@@ -4117,6 +4160,8 @@ zfs_receive_package(libzfs_handle_t *hdl, int fd, const char *destname,
 		}
 		anyerr |= error;
 	} while (error == 0);
+
+	recv_mount_renamed(moved, nmoved);
 
 	if (drr->drr_payloadlen != 0 && recursive && fromsnap != NULL) {
 		/*
