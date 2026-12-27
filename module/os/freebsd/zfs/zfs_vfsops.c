@@ -807,15 +807,15 @@ unregister:
 }
 
 /*
- * A snapshot inherits exec from its dataset, so it applies to its mount too,
- * and follows a change.
+ * A snapshot inherits exec and setuid from its dataset, so they apply to its
+ * mount too, and follow a change.
  */
 static int
 zfs_register_snapshot_callbacks(zfsvfs_t *zfsvfs)
 {
 	vfs_t *vfsp = zfsvfs->z_vfs;
 	objset_t *os = zfsvfs->z_os;
-	boolean_t noexec, exec;
+	boolean_t noexec, exec, nosetuid, setuid, do_setuid;
 	int error;
 
 	/*
@@ -827,17 +827,36 @@ zfs_register_snapshot_callbacks(zfsvfs_t *zfsvfs)
 	    vfs_optionisset(vfsp, MNTOPT_NOEXEC, NULL);
 	exec = vfs_optionisset(vfsp, MNTOPT_EXEC, NULL);
 
+	/*
+	 * mount_snapshot() sets the flag for each snapshot below .zfs.  It has
+	 * to stay, whatever the property is.
+	 */
+	nosetuid = vfs_optionisset(vfsp, MNTOPT_NOSETUID, NULL);
+	setuid = vfs_optionisset(vfsp, MNTOPT_SETUID, NULL);
+	do_setuid = (vfsp->vfs_flag & VFS_NOSETUID) == 0 || nosetuid;
+
 	dsl_pool_config_enter(dmu_objset_pool(os), FTAG);
 	error = dsl_prop_register(dmu_objset_ds(os),
 	    zfs_prop_to_name(ZFS_PROP_EXEC), exec_changed_cb, zfsvfs);
+	if (error == 0 && do_setuid) {
+		error = dsl_prop_register(dmu_objset_ds(os),
+		    zfs_prop_to_name(ZFS_PROP_SETUID), setuid_changed_cb,
+		    zfsvfs);
+	}
 	dsl_pool_config_exit(dmu_objset_pool(os), FTAG);
-	if (error != 0)
+	if (error != 0) {
+		dsl_prop_unregister_all(dmu_objset_ds(os), zfsvfs);
 		return (error);
+	}
 
 	if (noexec)
 		exec_changed_cb(zfsvfs, B_FALSE);
 	else if (exec)
 		exec_changed_cb(zfsvfs, B_TRUE);
+	if (nosetuid)
+		setuid_changed_cb(zfsvfs, B_FALSE);
+	else if (setuid)
+		setuid_changed_cb(zfsvfs, B_TRUE);
 
 	return (0);
 }
