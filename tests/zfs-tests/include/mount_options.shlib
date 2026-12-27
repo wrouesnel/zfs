@@ -1,0 +1,160 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Will Rouesnel. All rights reserved.
+#
+
+#
+# Check the properties that are mount options by what a mounted file system
+# does, and on Linux by the flags of the mount.  "zfs get" isn't enough: it
+# shows the value that the mount should have.
+#
+
+#
+# Two groups of properties, because a set-user-ID program needs exec, and an
+# access time needs a file system that isn't read-only.
+#
+MNTOPT_GROUPS="access program"
+
+function mntopt_values # group restrictive|permissive
+{
+	typeset off=off on=on
+	[[ $2 == permissive ]] && off=on && on=off
+	case $1 in
+	access)
+		echo "setuid=$off atime=$off"
+		is_linux && echo "devices=$off"
+		;;
+	program)
+		echo "exec=$off readonly=$on"
+		is_linux && echo "relatime=$on"
+		;;
+	esac
+}
+
+# The other direction
+function mntopt_reverse # restrictive|permissive
+{
+	[[ $1 == restrictive ]] && echo permissive || echo restrictive
+}
+
+# "$flag a=b c=d" as arguments: "$flag a=b $flag c=d"
+function mntopt_args # flag value...
+{
+	typeset flag=$1 v
+	shift
+	for v in $*; do
+		echo "$flag $v"
+	done
+}
+
+# Put what the checks need into the file system on a directory
+function mntopt_fill # directory...
+{
+	typeset d
+	for d in $*; do
+		log_must cp $(whence -p id) $(whence -p true) $d
+		log_must chmod 755 $d $d/true
+		log_must chmod 4755 $d/id
+		log_must eval "echo contents > $d/file"
+		is_linux && log_must mknod $d/zero c 1 5
+	done
+}
+
+# The options of the last mount on a directory (Linux)
+function mntopt_flags # directory
+{
+	awk -v dir=$1 '$5 == dir { flags = $6 } END { print flags }' \
+	    /proc/self/mountinfo
+}
+
+function mntopt_atime # file
+{
+	if is_freebsd; then stat -f %a $1; else stat -c %X $1; fi
+}
+
+# What the file system on a directory does
+function mntopt_in_force # directory property
+{
+	typeset ret=off before
+	case $2 in
+	setuid)
+		[[ $(sudo -u nobody $1/id -u 2> /dev/null) == 0 ]] && ret=on
+		;;
+	exec)
+		$1/true 2> /dev/null && ret=on
+		;;
+	devices)
+		dd if=$1/zero of=/dev/null bs=1 count=1 2> /dev/null && ret=on
+		;;
+	atime)
+		touch -a -t 202001010000 $1/file || log_fail "can't set atime"
+		before=$(mntopt_atime $1/file)
+		cat $1/file > /dev/null
+		(($(mntopt_atime $1/file) != before)) && ret=on
+		;;
+	relatime)
+		[[ ,$(mntopt_flags $1), == *,relatime,* ]] && ret=on
+		;;
+	readonly)
+		touch $1/other 2> /dev/null || ret=on
+		;;
+	esac
+	echo $ret
+}
+
+# Fail unless the values are in force in the file system on a directory.  For
+# the ones in $mntopt_flags_only, only the flags of the mount count (Linux).
+function mntopt_expect # description directory property=value...
+{
+	typeset what=$1 dir=$2 v prop flags value
+	shift 2
+
+	ismounted $dir || log_fail "$what: $dir isn't mounted"
+	is_linux && flags=",$(mntopt_flags $dir),"
+	for v in $*; do
+		prop=${v%=*}
+		value=
+		if is_linux; then
+			case $prop in
+			setuid)	[[ $flags == *,nosuid,* ]] && value=off ;;
+			devices) [[ $flags == *,nodev,* ]] && value=off ;;
+			exec)	[[ $flags == *,noexec,* ]] && value=off ;;
+			atime)	[[ $flags == *,noatime,* ]] && value=off ;;
+			relatime) value=${v#*=} ;;
+			# readonly=on is in force without the flag, but the
+			# flag must be gone for readonly=off.
+			readonly) [[ $flags == *,ro,* ]] || value=${v#*=} ;;
+			esac
+			[[ ${value:-on} == ${v#*=} ]] || log_fail "$what: the" \
+			    "flags on $dir are $flags, but $v is expected"
+		fi
+		# Some systems have an "id" that gives up the rights of a
+		# set-user-ID program.  Then it is only checked by the flag.
+		[[ $prop == setuid && -n $mntopt_no_setuid ]] && continue
+		is_linux && [[ " $mntopt_flags_only " == *" $v "* ]] && continue
+		value=$(mntopt_in_force $dir $prop)
+		[[ $value == ${v#*=} ]] || log_fail "$what: $prop is $value" \
+		    "on $dir, but $v is expected"
+	done
+}
+
+# Call with a filled file system that is mounted with setuid=on and exec=on
+function mntopt_check_setuid # directory
+{
+	mntopt_no_setuid=
+	if [[ $(mntopt_in_force $1 setuid) != on ]]; then
+		log_note "id can't be used to check setuid"
+		mntopt_no_setuid=1
+	fi
+}
