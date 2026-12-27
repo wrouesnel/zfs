@@ -2121,9 +2121,6 @@ get_numeric_property(zfs_handle_t *zhp, zfs_prop_t prop, zprop_source_t *src,
 	case ZFS_PROP_EXEC:
 	case ZFS_PROP_READONLY:
 	case ZFS_PROP_SETUID:
-#ifndef __FreeBSD__
-	case ZFS_PROP_XATTR:
-#endif
 	case ZFS_PROP_NBMAND:
 		*val = getprop_uint64(zhp, prop, source);
 
@@ -2140,6 +2137,38 @@ get_numeric_property(zfs_handle_t *zhp, zfs_prop_t prop, zprop_source_t *src,
 				*src = ZPROP_SRC_TEMPORARY;
 		}
 		break;
+
+#ifndef __FreeBSD__
+	case ZFS_PROP_XATTR:
+	{
+		uint64_t cur;
+
+		*val = getprop_uint64(zhp, prop, source);
+
+		if (received)
+			break;
+
+		/*
+		 * A plain "xattr" doesn't say how xattrs are stored: as the
+		 * property says, or in the SA if the property is off.
+		 */
+		cur = *val;
+		if (hasmntopt(&mnt, mntopt_off))
+			cur = ZFS_XATTR_OFF;
+		else if (hasmntopt(&mnt, MNTOPT_DIRXATTR))
+			cur = ZFS_XATTR_DIR;
+		else if (hasmntopt(&mnt, MNTOPT_SAXATTR) ||
+		    (hasmntopt(&mnt, mntopt_on) && cur == ZFS_XATTR_OFF))
+			cur = ZFS_XATTR_SA;
+
+		if (cur != *val) {
+			*val = cur;
+			if (src)
+				*src = ZPROP_SRC_TEMPORARY;
+		}
+		break;
+	}
+#endif
 
 	case ZFS_PROP_CANMOUNT:
 	case ZFS_PROP_VOLSIZE:

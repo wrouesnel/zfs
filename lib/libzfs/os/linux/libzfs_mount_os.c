@@ -125,6 +125,8 @@ static const option_map_t option_map[] = {
 	/* Custom zfs options */
 	{ MNTOPT_XATTR,		MS_COMMENT,	ZS_COMMENT	},
 	{ MNTOPT_NOXATTR,	MS_COMMENT,	ZS_COMMENT	},
+	{ MNTOPT_DIRXATTR,	MS_COMMENT,	ZS_COMMENT	},
+	{ MNTOPT_SAXATTR,	MS_COMMENT,	ZS_COMMENT	},
 	{ MNTOPT_ZFSUTIL,	MS_COMMENT,	ZS_ZFSUTIL	},
 	{ NULL,			0,		0		} };
 

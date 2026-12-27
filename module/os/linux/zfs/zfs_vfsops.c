@@ -146,6 +146,10 @@ xattr_changed_cb(void *arg, uint64_t newval)
 {
 	zfsvfs_t *zfsvfs = arg;
 
+	/* A new value of the property replaces a temporary one. */
+	zfsvfs->z_vfs->vfs_do_xattr = B_FALSE;
+	zfsvfs->z_flags &= ~ZSB_XATTR_KIND;
+
 	if (newval == ZFS_XATTR_OFF) {
 		zfsvfs->z_flags &= ~ZSB_XATTR;
 	} else {
@@ -271,6 +275,35 @@ longname_changed_cb(void *arg, uint64_t newval)
 	((zfsvfs_t *)arg)->z_longname = newval;
 }
 
+/*
+ * Apply an xattr mount option on top of the property, which is in force when
+ * this is called.  Only an option that changes something is temporary.
+ */
+static void
+zfs_restore_xattr_option(zfsvfs_t *zfsvfs, uint64_t xattr)
+{
+	vfs_t *vfsp = zfsvfs->z_vfs;
+	uint64_t prop, on;
+
+	if (!(zfsvfs->z_flags & ZSB_XATTR))
+		prop = ZFS_XATTR_OFF;
+	else
+		prop = zfsvfs->z_xattr_sa ? ZFS_XATTR_SA : ZFS_XATTR_DIR;
+
+	/* What a plain "xattr" stands for. */
+	on = (prop == ZFS_XATTR_OFF) ? ZFS_XATTR_SA : prop;
+	if (xattr == VFS_XATTR_ON)
+		xattr = on;
+	if (xattr == prop)
+		return;
+
+	xattr_changed_cb(zfsvfs, xattr);
+	vfsp->vfs_xattr = xattr;
+	vfsp->vfs_do_xattr = B_TRUE;
+	if (xattr != ZFS_XATTR_OFF && xattr != on)
+		zfsvfs->z_flags |= ZSB_XATTR_KIND;
+}
+
 static int
 zfs_register_callbacks(vfs_t *vfsp)
 {
@@ -278,10 +311,11 @@ zfs_register_callbacks(vfs_t *vfsp)
 	objset_t *os = NULL;
 	zfsvfs_t *zfsvfs = NULL;
 	int error = 0;
-	boolean_t atime;
+	boolean_t atime, do_xattr;
 
 	ASSERT(vfsp);
 	atime = vfsp->vfs_atime;
+	do_xattr = vfsp->vfs_do_xattr;
 	zfsvfs = vfsp->vfs_data;
 	ASSERT(zfsvfs);
 	os = zfsvfs->z_os;
@@ -335,12 +369,15 @@ zfs_register_callbacks(vfs_t *vfsp)
 	    zfs_prop_to_name(ZFS_PROP_NBMAND), nbmand_changed_cb, zfsvfs);
 	error = error ? error : dsl_prop_register(ds,
 	    zfs_prop_to_name(ZFS_PROP_LONGNAME), longname_changed_cb, zfsvfs);
-	dsl_pool_config_exit(dmu_objset_pool(os), FTAG);
-	if (error)
+	if (error) {
+		dsl_pool_config_exit(dmu_objset_pool(os), FTAG);
 		goto unregister;
+	}
 
 	/*
-	 * Invoke our callbacks to restore temporary mount options.
+	 * Invoke our callbacks to restore temporary mount options.  The pool
+	 * config lock keeps a property that is set now from calling them at
+	 * the same time.
 	 */
 	if (vfsp->vfs_do_readonly)
 		readonly_changed_cb(zfsvfs, vfsp->vfs_readonly);
@@ -350,14 +387,15 @@ zfs_register_callbacks(vfs_t *vfsp)
 		exec_changed_cb(zfsvfs, vfsp->vfs_exec);
 	if (vfsp->vfs_do_devices)
 		devices_changed_cb(zfsvfs, vfsp->vfs_devices);
-	if (vfsp->vfs_do_xattr)
-		xattr_changed_cb(zfsvfs, vfsp->vfs_xattr);
+	if (do_xattr)
+		zfs_restore_xattr_option(zfsvfs, vfsp->vfs_xattr);
 	if (vfsp->vfs_do_atime)
 		atime_changed_cb(zfsvfs, atime);
 	if (vfsp->vfs_do_relatime)
 		relatime_changed_cb(zfsvfs, vfsp->vfs_relatime);
 	if (vfsp->vfs_do_nbmand)
 		nbmand_changed_cb(zfsvfs, vfsp->vfs_nbmand);
+	dsl_pool_config_exit(dmu_objset_pool(os), FTAG);
 
 	return (0);
 

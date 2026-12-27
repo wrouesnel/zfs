@@ -306,8 +306,16 @@ zpl_show_devname(struct seq_file *seq, struct dentry *root)
 static int
 __zpl_show_options(struct seq_file *seq, zfsvfs_t *zfsvfs)
 {
-	seq_printf(seq, ",%s",
-	    zfsvfs->z_flags & ZSB_XATTR ? "xattr" : "noxattr");
+	/*
+	 * mount(8) passes these back at a remount.  Say how xattrs are stored
+	 * only if a mount option chose that, and "xattr" wouldn't keep it.
+	 */
+	if (!(zfsvfs->z_flags & ZSB_XATTR))
+		seq_puts(seq, ",noxattr");
+	else if (!(zfsvfs->z_flags & ZSB_XATTR_KIND))
+		seq_puts(seq, ",xattr");
+	else
+		seq_puts(seq, zfsvfs->z_xattr_sa ? ",saxattr" : ",dirxattr");
 
 #ifdef CONFIG_FS_POSIX_ACL
 	switch (zfsvfs->z_acl_type) {
@@ -481,7 +489,7 @@ zpl_prune_sb(uint64_t nr_to_scan, void *arg)
  *
  *	strictatime	atime=on, relatime=off
  *
- *	xattr:		xattr=sa
+ *	xattr:		xattr=sa if the property is off, else no change
  *	saxattr:	xattr=sa
  *	dirxattr:	xattr=dir
  *	noxattr:	xattr=off
@@ -569,7 +577,7 @@ enum {
 	Opt_source,
 	Opt_exec, Opt_suid, Opt_dev,
 	Opt_atime, Opt_relatime, Opt_strictatime,
-	Opt_saxattr, Opt_dirxattr, Opt_noxattr,
+	Opt_xattr, Opt_saxattr, Opt_dirxattr, Opt_noxattr,
 	Opt_mntpoint,
 
 	Opt_ignore, Opt_warn,
@@ -586,7 +594,7 @@ static const struct fs_parameter_spec zpl_param_spec[] = {
 	fsparam_flag_no("relatime",	Opt_relatime),
 	fsparam_flag("strictatime",	Opt_strictatime),
 
-	fsparam_flag("xattr",		Opt_saxattr),
+	fsparam_flag("xattr",		Opt_xattr),
 	fsparam_flag("saxattr",		Opt_saxattr),
 	fsparam_flag("dirxattr",	Opt_dirxattr),
 	fsparam_flag("noxattr",		Opt_noxattr),
@@ -690,6 +698,10 @@ zpl_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		vfs->vfs_do_relatime = B_TRUE;
 		break;
 
+	case Opt_xattr:
+		vfs->vfs_xattr = VFS_XATTR_ON;
+		vfs->vfs_do_xattr = B_TRUE;
+		break;
 	case Opt_saxattr:
 		vfs->vfs_xattr = ZFS_XATTR_SA;
 		vfs->vfs_do_xattr = B_TRUE;

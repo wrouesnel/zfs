@@ -163,6 +163,13 @@ struct zfsvfs {
 	RRM_LOCK_HELD(&(zfsvfs)->z_teardown_lock)
 
 #define	ZSB_XATTR	0x0001		/* Enable user xattrs */
+#define	ZSB_XATTR_KIND	0x0002		/* A mount option set the xattr kind */
+
+/*
+ * vfs_xattr for the plain "xattr" mount option: enable xattrs, and store them
+ * the way the property says.
+ */
+#define	VFS_XATTR_ON	UINT64_MAX
 
 /*
  * Allow a maximum number of links.  While ZFS does not internally limit

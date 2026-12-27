@@ -2174,15 +2174,22 @@ SELinux or POSIX ACLs.
 Both of these features heavily rely on extended
 attributes and benefit significantly from the reduced access time.
 .Pp
-The values
-.Sy on
-and
+The value
 .Sy off
-are equivalent to the
-.Sy xattr
-and
+is equivalent to the
 .Sy noxattr
-mount options.
+mount option.
+On Linux, the
+.Sy xattr
+mount option enables extended attributes in the style set by the property, or
+.Sy sa
+if the property is
+.Sy off .
+The
+.Sy dirxattr
+and
+.Sy saxattr
+mount options select a style.
 .It Sy jailed Ns = Ns Sy off Ns | Ns Sy on
 Controls whether the dataset is managed from a jail.
 See
@@ -2414,7 +2421,7 @@ relatime/norelatime
 .It Sy setuid
 suid/nosuid
 .It Sy xattr
-xattr/noxattr
+xattr/dirxattr/saxattr/noxattr
 .It Sy nbmand
 mand/nomand
 .It Sy context Ns =
