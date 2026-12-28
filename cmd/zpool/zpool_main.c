@@ -3821,8 +3821,9 @@ zfs_force_import_required(nvlist_t *config)
  */
 static int
 do_import(nvlist_t *config, const char *newname, const char *mntopts,
-    nvlist_t *props, int flags, uint_t mntthreads)
+    nvlist_t *props, int flags, uint_t mntthreads, nvlist_t *done)
 {
+	static pthread_mutex_t done_lock = PTHREAD_MUTEX_INITIALIZER;
 	int ret = 0;
 	int ms_status = 0;
 	zpool_handle_t *zhp;
@@ -3908,6 +3909,16 @@ do_import(nvlist_t *config, const char *newname, const char *mntopts,
 	if (zpool_import_props(g_zfs, config, newname, props, flags) != 0)
 		return (1);
 
+	/*
+	 * The pool is imported, even if something below fails, for example
+	 * because somebody has exported it again already.
+	 */
+	if (done != NULL) {
+		(void) pthread_mutex_lock(&done_lock);
+		fnvlist_add_boolean(done, name);
+		(void) pthread_mutex_unlock(&done_lock);
+	}
+
 	if (newname != NULL)
 		name = newname;
 
@@ -3945,13 +3956,16 @@ typedef struct import_parameters {
 	int ip_flags;
 	uint_t ip_mntthreads;
 	int *ip_err;
+	nvlist_t *ip_done;
 } import_parameters_t;
 
 /*
  * Report the pools of a cachefile that a search of the devices didn't find.
+ * Only those that are still in the cachefile make the command fail, see
+ * zpool_do_import().
  */
 static int
-report_not_found(nvlist_t *contents, nvlist_t *found)
+report_not_found(nvlist_t *contents, nvlist_t *found, nvlist_t *current)
 {
 	nvpair_t *elem = NULL;
 	int err = 0;
@@ -3979,7 +3993,8 @@ report_not_found(nvlist_t *contents, nvlist_t *found)
 
 		(void) fprintf(stderr, "cannot import '%s': no such pool "
 		    "available\n", name);
-		err = 1;
+		if (nvlist_exists(current, name))
+			err = 1;
 	}
 
 	return (err);
@@ -3990,15 +4005,21 @@ do_import_task(void *arg)
 {
 	import_parameters_t *ip = arg;
 	*ip->ip_err |= do_import(ip->ip_config, NULL, ip->ip_mntopts,
-	    ip->ip_props, ip->ip_flags, ip->ip_mntthreads);
+	    ip->ip_props, ip->ip_flags, ip->ip_mntthreads, ip->ip_done);
 	free(ip);
 }
 
 
+/*
+ * "done" gets the names of the pools that were imported.  If "current" is set,
+ * only a failure of a pool in it makes "zpool import -a" fail.
+ */
 static int
 import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
-    char *orig_name, char *new_name, importargs_t *import)
+    char *orig_name, char *new_name, importargs_t *import, nvlist_t *done,
+    nvlist_t *current)
 {
+	int ignored = 0;
 	nvlist_t *config = NULL;
 	nvlist_t *found_config = NULL;
 	uint64_t pool_state;
@@ -4059,6 +4080,11 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 				ip->ip_flags = flags;
 				ip->ip_mntthreads = mount_tp_nthr / npools;
 				ip->ip_err = &err;
+				if (current != NULL && !nvlist_exists(current,
+				    fnvlist_lookup_string(config,
+				    ZPOOL_CONFIG_POOL_NAME)))
+					ip->ip_err = &ignored;
+				ip->ip_done = done;
 
 				(void) taskq_dispatch(tq, do_import_task,
 				    (void *)ip, TQ_SLEEP);
@@ -4125,7 +4151,7 @@ import_pools(nvlist_t *pools, nvlist_t *props, char *mntopts, int flags,
 			err = B_TRUE;
 		} else {
 			err |= do_import(found_config, new_name,
-			    mntopts, props, flags, mount_tp_nthr);
+			    mntopts, props, flags, mount_tp_nthr, done);
 		}
 	}
 
@@ -4172,6 +4198,42 @@ name_or_guid_exists(zpool_handle_t *zhp, void *data)
 	zpool_close(zhp);
 
 	return (found);
+}
+
+/*
+ * The first import with a cachefile has failed for all pools in "contents",
+ * and "pools" are those of them that a search of the devices has found.  Leave
+ * out a pool if its name is in use: it was reported already, and it can't be
+ * imported now, either.  If the pool has another name on its devices than in
+ * the cachefile, that name hasn't been tried yet.
+ */
+static int
+remove_names_in_use(nvlist_t *pools, nvlist_t *contents, nvlist_t *current)
+{
+	nvpair_t *elem, *next;
+	int err = 0;
+
+	for (elem = nvlist_next_nvpair(pools, NULL); elem != NULL;
+	    elem = next) {
+		const char *name = nvpair_name(elem);
+		target_exists_args_t search = { name, 0 };
+		nvlist_t *tried;
+
+		next = nvlist_next_nvpair(pools, elem);
+		if (nvlist_lookup_nvlist(contents, name, &tried) != 0 ||
+		    fnvlist_lookup_uint64(tried, ZPOOL_CONFIG_POOL_GUID) !=
+		    fnvlist_lookup_uint64(fnvpair_value_nvlist(elem),
+		    ZPOOL_CONFIG_POOL_GUID) ||
+		    zpool_iter(g_zfs, name_or_guid_exists, &search) == 0)
+			continue;
+
+		if (nvlist_exists(current, name))
+			err = 1;
+		fnvlist_remove(contents, name);
+		fnvlist_remove_nvpair(pools, elem);
+	}
+
+	return (err);
 }
 /*
  * zpool checkpoint <pool>
@@ -4422,7 +4484,8 @@ zpool_do_import(int argc, char **argv)
 	uint64_t txg = -1ULL;
 	char *cachefile = NULL;
 	importargs_t idata = { 0 };
-	nvlist_t *contents;
+	nvlist_t *contents = NULL;
+	nvlist_t *done = NULL;
 	char *endptr;
 
 	struct option long_options[] = {
@@ -4675,7 +4738,13 @@ zpool_do_import(int argc, char **argv)
 		.lpc_ops = &libzfs_config_ops,
 		.lpc_printerr = B_TRUE
 	};
-	pools = zpool_search_import(&lpch, &idata);
+	if (cachefile != NULL) {
+		contents = zpool_read_cachefile(&lpch, cachefile);
+		if (contents != NULL)
+			pools = zpool_search_cachefile(&lpch, &idata, contents);
+	} else {
+		pools = zpool_search_import(&lpch, &idata);
+	}
 
 	if (pools != NULL && pool_exists &&
 	    (argc == 1 || strcmp(argv[0], argv[1]) == 0)) {
@@ -4707,11 +4776,14 @@ zpool_do_import(int argc, char **argv)
 		nvlist_free(policy);
 		nvlist_free(pools);
 		nvlist_free(props);
+		nvlist_free(contents);
 		return (1);
 	}
 
+	done = fnvlist_alloc();
 	err = import_pools(pools, props, mntopts, flags,
-	    argc >= 1 ? argv[0] : NULL, argc >= 2 ? argv[1] : NULL, &idata);
+	    argc >= 1 ? argv[0] : NULL, argc >= 2 ? argv[1] : NULL, &idata,
+	    done, NULL);
 
 	/*
 	 * If we're using the cachefile and we failed to import, then
@@ -4726,25 +4798,55 @@ zpool_do_import(int argc, char **argv)
 		 * in the cachefile. If we need to fallback to searching for
 		 * the pool config, we will only search devices in these
 		 * directories.
+		 *
+		 * Every pool that was imported made the kernel write the
+		 * cachefile again, with the imported pools only.  So search
+		 * for the pools that were in it before.  Leave out those that
+		 * have been imported, now or earlier: if somebody has exported
+		 * one since, it must not come back.
 		 */
+		nvpair_t *elem = nvlist_next_nvpair(contents, NULL);
+		while (elem != NULL) {
+			nvpair_t *next = nvlist_next_nvpair(contents, elem);
+
+			if (!nvlist_exists(pools, nvpair_name(elem)) ||
+			    nvlist_exists(done, nvpair_name(elem)))
+				fnvlist_remove_nvpair(contents, elem);
+			elem = next;
+		}
+
+		/*
+		 * A pool that isn't in the cachefile any more is reported, but
+		 * it doesn't make the command fail.  At boot, one that is
+		 * missing or in use elsewhere must not stop the import service
+		 * if others were imported.
+		 */
+		lpch.lpc_printerr = B_FALSE;
+		nvlist_t *current = zpool_read_cachefile(&lpch, cachefile);
+		lpch.lpc_printerr = B_TRUE;
+		if (current == NULL)
+			current = fnvlist_alloc();
+
 		idata.scan = B_TRUE;
 		nvlist_free(pools);
-		contents = zpool_read_cachefile(&lpch, cachefile);
-		pools = contents == NULL ? NULL :
-		    zpool_search_cachefile(&lpch, &idata, contents);
+		pools = zpool_search_cachefile(&lpch, &idata, contents);
 
-		err = import_pools(pools, props, mntopts, flags,
+		int in_use = do_all ?
+		    remove_names_in_use(pools, contents, current) : 0;
+		err = in_use | import_pools(pools, props, mntopts, flags,
 		    argc >= 1 ? argv[0] : NULL, argc >= 2 ? argv[1] : NULL,
-		    &idata);
+		    &idata, NULL, current);
 		if (argc == 0)
-			err |= report_not_found(contents, pools);
-		nvlist_free(contents);
+			err |= report_not_found(contents, pools, current);
+		nvlist_free(current);
 	}
 
 error:
 	nvlist_free(props);
 	nvlist_free(pools);
 	nvlist_free(policy);
+	nvlist_free(contents);
+	nvlist_free(done);
 	free(searchdirs);
 	free(envdup);
 
