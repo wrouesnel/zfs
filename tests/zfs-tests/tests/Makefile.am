@@ -1389,6 +1389,7 @@ ZTS_SCRIPT_FILES = \
 	functional/cli_root/zpool_import/import_cachefile_mirror_attached.ksh \
 	functional/cli_root/zpool_import/import_cachefile_mirror_detached.ksh \
 	functional/cli_root/zpool_import/import_cachefile_paths_changed.ksh \
+	functional/cli_root/zpool_import/import_cachefile_pool_missing.ksh \
 	functional/cli_root/zpool_import/import_cachefile_shared_device.ksh \
 	functional/cli_root/zpool_import/import_deadlist_damaged.ksh \
 	functional/cli_root/zpool_import/import_devices_missing.ksh \
