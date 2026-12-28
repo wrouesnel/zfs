@@ -3947,6 +3947,44 @@ typedef struct import_parameters {
 	int *ip_err;
 } import_parameters_t;
 
+/*
+ * Report the pools of a cachefile that a search of the devices didn't find.
+ */
+static int
+report_not_found(nvlist_t *contents, nvlist_t *found)
+{
+	nvpair_t *elem = NULL;
+	int err = 0;
+
+	while ((elem = nvlist_next_nvpair(contents, elem)) != NULL) {
+		nvlist_t *config = fnvpair_value_nvlist(elem);
+		const char *name = fnvlist_lookup_string(config,
+		    ZPOOL_CONFIG_POOL_NAME);
+		uint64_t guid = fnvlist_lookup_uint64(config,
+		    ZPOOL_CONFIG_POOL_GUID);
+		nvpair_t *pool = NULL;
+		boolean_t active;
+
+		while ((pool = nvlist_next_nvpair(found, pool)) != NULL) {
+			if (fnvlist_lookup_uint64(fnvpair_value_nvlist(pool),
+			    ZPOOL_CONFIG_POOL_GUID) == guid)
+				break;
+		}
+		if (pool != NULL)
+			continue;
+
+		if (libzfs_config_ops.pco_pool_active(g_zfs, name, guid,
+		    &active) == 0 && active)
+			continue;
+
+		(void) fprintf(stderr, "cannot import '%s': no such pool "
+		    "available\n", name);
+		err = 1;
+	}
+
+	return (err);
+}
+
 static void
 do_import_task(void *arg)
 {
@@ -4384,6 +4422,7 @@ zpool_do_import(int argc, char **argv)
 	uint64_t txg = -1ULL;
 	char *cachefile = NULL;
 	importargs_t idata = { 0 };
+	nvlist_t *contents;
 	char *endptr;
 
 	struct option long_options[] = {
@@ -4690,11 +4729,16 @@ zpool_do_import(int argc, char **argv)
 		 */
 		idata.scan = B_TRUE;
 		nvlist_free(pools);
-		pools = zpool_search_import(&lpch, &idata);
+		contents = zpool_read_cachefile(&lpch, cachefile);
+		pools = contents == NULL ? NULL :
+		    zpool_search_cachefile(&lpch, &idata, contents);
 
 		err = import_pools(pools, props, mntopts, flags,
 		    argc >= 1 ? argv[0] : NULL, argc >= 2 ? argv[1] : NULL,
 		    &idata);
+		if (argc == 0)
+			err |= report_not_found(contents, pools);
+		nvlist_free(contents);
 	}
 
 error:

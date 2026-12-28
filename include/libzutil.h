@@ -86,6 +86,9 @@ typedef struct libpc_handle {
 
 _LIBZUTIL_H const char *libpc_error_description(libpc_handle_t *);
 _LIBZUTIL_H nvlist_t *zpool_search_import(libpc_handle_t *, importargs_t *);
+_LIBZUTIL_H nvlist_t *zpool_read_cachefile(libpc_handle_t *, const char *);
+_LIBZUTIL_H nvlist_t *zpool_search_cachefile(libpc_handle_t *, importargs_t *,
+    nvlist_t *);
 _LIBZUTIL_H int zpool_find_config(libpc_handle_t *, const char *, nvlist_t **,
     importargs_t *);
 

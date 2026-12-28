@@ -1831,26 +1831,17 @@ discover_cached_paths(libpc_handle_t *hdl, nvlist_t *nv,
 }
 
 /*
- * Given a cache file, return the contents as a list of importable pools.
- * poolname or guid (but not both) are provided by the caller when trying
- * to import a specific pool.
+ * Read a cachefile.  Returns the configs of its pools by name, or NULL.
  */
-static nvlist_t *
-zpool_find_import_cached(libpc_handle_t *hdl, importargs_t *iarg)
+nvlist_t *
+zpool_read_cachefile(libpc_handle_t *hdl, const char *cachefile)
 {
 	char *buf;
 	int fd;
 	struct stat64 statbuf;
-	nvlist_t *raw, *src, *dst;
-	nvlist_t *pools;
-	nvpair_t *elem;
-	const char *name;
-	uint64_t this_guid;
-	boolean_t active;
+	nvlist_t *raw;
 
-	verify(iarg->poolname == NULL || iarg->guid == 0);
-
-	if ((fd = open(iarg->cachefile, O_RDONLY | O_CLOEXEC)) < 0) {
+	if ((fd = open(cachefile, O_RDONLY | O_CLOEXEC)) < 0) {
 		zutil_error_aux(hdl, "%s", zfs_strerror(errno));
 		(void) zutil_error(hdl, LPC_BADCACHE,
 		    "failed to open cache file");
@@ -1888,6 +1879,30 @@ zpool_find_import_cached(libpc_handle_t *hdl, importargs_t *iarg)
 	}
 
 	free(buf);
+
+	return (raw);
+}
+
+/*
+ * Given a cache file, return the contents as a list of importable pools.
+ * poolname or guid (but not both) are provided by the caller when trying
+ * to import a specific pool.
+ */
+static nvlist_t *
+zpool_find_import_cached(libpc_handle_t *hdl, importargs_t *iarg,
+    nvlist_t *contents)
+{
+	nvlist_t *raw, *src, *dst;
+	nvlist_t *pools;
+	nvpair_t *elem;
+	const char *name;
+	uint64_t this_guid;
+	boolean_t active;
+
+	verify(iarg->poolname == NULL || iarg->guid == 0);
+
+	/* The loop below adds to the configs. */
+	raw = fnvlist_dup(contents);
 
 	/*
 	 * Go through and get the current state of the pools and refresh their
@@ -1959,6 +1974,8 @@ zpool_find_import_cached(libpc_handle_t *hdl, importargs_t *iarg)
 			nvlist_t *nv = zpool_find_import_impl(hdl, iarg,
 			    &lock, cache);
 			pthread_mutex_destroy(&lock);
+			iarg->guid = saved_guid;
+			iarg->poolname = saved_poolname;
 
 			/*
 			 * zpool_find_import_impl will return back
@@ -1970,15 +1987,15 @@ zpool_find_import_cached(libpc_handle_t *hdl, importargs_t *iarg)
 			 * caller.
 			 */
 			nvpair_t *pair = nvlist_next_nvpair(nv, NULL);
-			if (pair == NULL)
+			if (pair == NULL) {
+				nvlist_free(nv);
 				continue;
+			}
 			fnvlist_add_nvlist(pools, nvpair_name(pair),
 			    fnvpair_value_nvlist(pair));
 
 			VERIFY0P(nvlist_next_nvpair(nv, pair));
-
-			iarg->guid = saved_guid;
-			iarg->poolname = saved_poolname;
+			nvlist_free(nv);
 			continue;
 		}
 
@@ -2052,18 +2069,9 @@ zpool_find_import(libpc_handle_t *hdl, importargs_t *iarg)
 }
 
 
-nvlist_t *
-zpool_search_import(libpc_handle_t *hdl, importargs_t *import)
+static nvlist_t *
+check_open_access(libpc_handle_t *hdl, nvlist_t *pools)
 {
-	nvlist_t *pools = NULL;
-
-	verify(import->poolname == NULL || import->guid == 0);
-
-	if (import->cachefile != NULL)
-		pools = zpool_find_import_cached(hdl, import);
-	else
-		pools = zpool_find_import(hdl, import);
-
 	if ((pools == NULL || nvlist_empty(pools)) &&
 	    hdl->lpc_open_access_error && geteuid() != 0) {
 		(void) zutil_error(hdl, LPC_EACCESS,
@@ -2071,6 +2079,41 @@ zpool_search_import(libpc_handle_t *hdl, importargs_t *import)
 	}
 
 	return (pools);
+}
+
+/*
+ * Like zpool_search_import() with a cachefile, but with contents that
+ * zpool_read_cachefile() has read from it before.
+ */
+nvlist_t *
+zpool_search_cachefile(libpc_handle_t *hdl, importargs_t *import,
+    nvlist_t *contents)
+{
+	return (check_open_access(hdl,
+	    zpool_find_import_cached(hdl, import, contents)));
+}
+
+nvlist_t *
+zpool_search_import(libpc_handle_t *hdl, importargs_t *import)
+{
+	nvlist_t *pools = NULL;
+
+	verify(import->poolname == NULL || import->guid == 0);
+
+	if (import->cachefile != NULL) {
+		nvlist_t *contents = zpool_read_cachefile(hdl,
+		    import->cachefile);
+
+		if (contents != NULL) {
+			pools = zpool_find_import_cached(hdl, import,
+			    contents);
+			nvlist_free(contents);
+		}
+	} else {
+		pools = zpool_find_import(hdl, import);
+	}
+
+	return (check_open_access(hdl, pools));
 }
 
 static boolean_t
