@@ -3763,17 +3763,17 @@ dsl_scan_async_block_should_pause(dsl_scan_t *scn)
 	 * write throttle.  Pause if this txg has already accumulated too
 	 * much dirty data, including the reservations for DDT/BRT updates
 	 * that have not been applied yet at this point of the sync.
-	 * Once this txg's frees have reserved something, also pause if the
-	 * pool-wide dirty data, including the open txg, gets 3/4 of the way
-	 * between the write throttle start and its maximum, so that the
-	 * frees would not push it beyond.  Other frees reserve nothing, so
-	 * they should not be stopped by the writers.
+	 * Once this txg's frees have reserved 1/4 of the maximum, also pause
+	 * if the pool-wide dirty data, including the open txg, gets 3/4 of
+	 * the way between the write throttle start and its maximum.  The
+	 * writers may keep it there for as long as they run, so the frees
+	 * need a share of every txg to keep up with them.
 	 */
 	dsl_pool_t *dp = scn->scn_dp;
 	uint64_t txg = spa_syncing_txg(dp->dp_spa) & TXG_MASK;
 	if (dp->dp_dirty_pertxg[txg] + dp->dp_sync_reserve_pertxg[txg] >
 	    zfs_dirty_data_max / 2 ||
-	    (dp->dp_sync_reserve_pertxg[txg] != 0 &&
+	    (dp->dp_sync_reserve_pertxg[txg] > zfs_dirty_data_max / 4 &&
 	    dp->dp_dirty_total + dp->dp_sync_reserve_total >
 	    zfs_dirty_data_max * (300 + zfs_delay_min_dirty_percent) / 400)) {
 		return (B_TRUE);
