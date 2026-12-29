@@ -9,7 +9,9 @@ name: zfs-precheck
 # pass.  PRs without this pattern finish after the detect job.
 #
 # A test commit changes only files under tests/ and adds or modifies a test
-# script; see scripts/failfirst-detect.py.
+# script; see scripts/failfirst-detect.py.  Tests that aren't run on the OS
+# used here, such as those only in freebsd.run, are left out and reported as
+# not checked.
 
 on:
   push:
@@ -45,6 +47,7 @@ jobs:
       found: ${{ steps.detect.outputs.found }}
       labels: ${{ steps.detect.outputs.labels }}
       jobs: ${{ steps.detect.outputs.jobs }}
+      note: ${{ steps.detect.outputs.note }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -55,6 +58,7 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           INPUT_BASE: ${{ github.event.inputs.base }}
+          OS: ${{ github.event.inputs.os || vars.FAILFIRST_OS || 'ubuntu24' }}
           UPSTREAM: ${{ vars.FAILFIRST_UPSTREAM || 'https://github.com/openzfs/zfs' }}
         run: |
           if [ -n "$PR_BASE" ]; then
@@ -69,12 +73,18 @@ jobs:
           base=$(git merge-base "$base" "$HEAD_SHA")
           echo "Commits in $base..$HEAD_SHA"
           python3 .github/workflows/scripts/failfirst-detect.py \
-            "$base" "$HEAD_SHA" > /tmp/detect.json
+            "$base" "$HEAD_SHA" "$OS" > /tmp/detect.json
           jq . /tmp/detect.json
           echo "found=$(jq -r .found /tmp/detect.json)" >> $GITHUB_OUTPUT
           echo "labels=$(jq -c .labels /tmp/detect.json)" >> $GITHUB_OUTPUT
           echo "jobs=$(jq -c .jobs /tmp/detect.json)" >> $GITHUB_OUTPUT
+          echo "note=$(jq -r .note /tmp/detect.json)" >> $GITHUB_OUTPUT
           jq -r .summary /tmp/detect.json >> $GITHUB_STEP_SUMMARY
+          error=$(jq -r .error /tmp/detect.json)
+          if [ -n "$error" ]; then
+            echo "::error::$error"
+            exit 1
+          fi
 
   verify:
     # A static name: GitHub doesn't evaluate a name that uses the matrix
@@ -182,8 +192,14 @@ jobs:
     - name: Summary
       env:
         FOUND: ${{ needs.detect.outputs.found }}
+        NOTE: ${{ needs.detect.outputs.note }}
         VERIFY: ${{ needs.verify.result }}
       run: |
+        if [ "$FOUND" != "true" ] && [ -n "$NOTE" ]; then
+          echo "Nothing was verified. $NOTE" | tee -a $GITHUB_STEP_SUMMARY
+          echo "::notice::Nothing was verified. $NOTE"
+          exit 0
+        fi
         if [ "$FOUND" != "true" ]; then
           echo "No failing test -> fix commit pairs to verify." \
             | tee -a $GITHUB_STEP_SUMMARY
@@ -193,9 +209,13 @@ jobs:
         for f in results/test-*.md results/head-*.md; do
           if [ -f "$f" ]; then cat "$f"; fi
         done >> $GITHUB_STEP_SUMMARY
+        if [ -n "$NOTE" ]; then
+          printf '%s\n\n' "$NOTE" | tee -a $GITHUB_STEP_SUMMARY
+          echo "::notice::$NOTE"
+        fi
         if [ "$VERIFY" != "success" ]; then
           echo "::error::Verification $VERIFY; see the jobs above."
           exit 1
         fi
-        echo "All test commits fail without their fix and pass with it." \
+        echo "All checked tests fail without their fix and pass with it." \
           | tee -a $GITHUB_STEP_SUMMARY

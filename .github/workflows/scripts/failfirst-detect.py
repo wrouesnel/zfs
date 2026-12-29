@@ -7,7 +7,7 @@ A PR in this format adds a test that demonstrates a bug in one commit, then
 fixes the bug in a later commit.  The test commit only touches files under
 tests/, and so should build and fail on its own; the PR head should pass.
 
-Usage: failfirst-detect.py BASE HEAD
+Usage: failfirst-detect.py BASE HEAD [OS]
 
 A test commit is a non-merge commit in BASE..HEAD that:
 - changes only files under tests/,
@@ -15,6 +15,10 @@ A test commit is a non-merge commit in BASE..HEAD that:
   other than setup.ksh and cleanup.ksh), or a channel program (.zcp) whose
   .ksh test of the same name exists, and
 - is followed by at least one commit that changes files outside tests/.
+
+Tests that no runfile used on OS (default: ubuntu24) lists, such as those
+only in freebsd.run, are left out and named in the summary and the note.
+A test that no runfile lists at all is an error.
 
 Prints a JSON object to stdout:
 
@@ -26,6 +30,8 @@ Prints a JSON object to stdout:
             ...,
             LABEL: {"role": "head", "ref": HEAD_SHA, "expect": "pass",
                     "tests": "...", "title": "...", "timeout": MINUTES}},
+   "note": "tests that were left out, and why; empty if none",
+   "error": "tests that no runfile lists; empty if none",
    "summary": "markdown text"}
 
 The labels are the verify job's only matrix key, so that GitHub shows them
@@ -37,6 +43,8 @@ expects.  The "head" entry runs every test from every test commit that still
 exists at HEAD.
 """
 
+import ast
+import configparser
 import json
 import os
 import re
@@ -57,6 +65,9 @@ TEST_SCRIPT_RE = re.compile(r'^tests/zfs-tests/(tests/[A-Za-z0-9_./-]+\.ksh)$')
 # A channel program (.zcp) is run by the .ksh test of the same name.
 ZCP_RE = re.compile(r'^tests/zfs-tests/(tests/[A-Za-z0-9_./-]+)\.zcp$')
 NOT_A_TEST = ('setup.ksh', 'cleanup.ksh')
+
+# Runfiles used on every OS; linux.run or freebsd.run is used as well.
+COMMON_RUNFILES = ('common', 'sanity')
 
 
 def git(*args):
@@ -108,11 +119,45 @@ def exists_at(sha, test):
                           capture_output=True).returncode == 0
 
 
+def listed_tests(sha):
+    """Return {test: set of the runfiles that list it} for a commit."""
+    listed = {}
+    for path in git('ls-tree', '--name-only', sha, 'tests/runfiles/').split():
+        name, ext = os.path.splitext(os.path.basename(path))
+        if ext != '.run':
+            continue
+        config = configparser.RawConfigParser()
+        config.read_string(git('show', f'{sha}:{path}'), path)
+        for section in config.sections():
+            # [DIRECTORY] or [DIRECTORY:ID] with tests, or a single [TEST]
+            tests = [section]
+            if config.has_option(section, 'tests'):
+                directory = section.split(':', 1)[0]
+                tests = [f'{directory}/{t}' for t in
+                         ast.literal_eval(config.get(section, 'tests'))]
+            for t in tests:
+                listed.setdefault(t.removesuffix('.ksh') + '.ksh',
+                                  set()).add(name)
+    return listed
+
+
+def why_left_out(runfiles, platform):
+    """Why a test in these runfiles isn't run here, or None if it is."""
+    if runfiles & {*COMMON_RUNFILES, platform}:
+        return None
+    for name, text in ('freebsd', 'FreeBSD only'), ('linux', 'Linux only'):
+        if runfiles == {name}:
+            return text
+    return 'only in ' + ', '.join(f'{r}.run' for r in sorted(runfiles))
+
+
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     base, head = sys.argv[1], git('rev-parse', sys.argv[2]).strip()
+    target = sys.argv[3] if len(sys.argv) == 4 else 'ubuntu24'
+    platform = 'freebsd' if target.startswith('freebsd') else 'linux'
 
     commits = git('rev-list', '--reverse', '--no-merges',
                   f'{base}..{head}').split()
@@ -136,9 +181,43 @@ def main():
         if fix is not None:
             pairs.append((c, fix))
 
+    # Leave out the tests that aren't run on this OS.  The runfiles are
+    # those of HEAD, or of the test commit if HEAD no longer has the test.
+    found_pairs = bool(pairs)
+    left_out = {}
+    unlisted = []
+    head_listed = listed_tests(head) if pairs else {}
+    for c, _ in pairs:
+        listed = None
+        kept = []
+        for t in c['tests']:
+            if exists_at(head, t):
+                runfiles = head_listed.get(t)
+            else:
+                listed = listed or listed_tests(c['sha'])
+                runfiles = listed.get(t)
+            if not runfiles:
+                if t not in unlisted:
+                    unlisted.append(t)
+                continue
+            why = why_left_out(runfiles, platform)
+            if why is None:
+                kept.append(t)
+            elif t not in left_out.setdefault(why, []):
+                left_out[why].append(t)
+        c['tests'] = kept
+    pairs = [(c, fix) for c, fix in pairs if c['tests']]
+    note = '; '.join(f"Not checked here: {why}: {' '.join(tests)}"
+                     for why, tests in left_out.items())
+    error = ''
+    if unlisted:
+        error = f"No runfile lists: {' '.join(unlisted)}"
+
     lines = []
     include = []
-    if not pairs:
+    if not pairs and found_pairs:
+        lines.append(f'None of the tests can be checked on {target}.')
+    elif not pairs:
         lines.append('No "failing test -> fix" commit pairs found in '
                      f'{len(commits)} commit(s).')
     else:
@@ -174,6 +253,9 @@ def main():
             if t not in head_tests:
                 lines.append(f'Note: {t} no longer exists at HEAD and is '
                              'not run there.')
+    for text in note, error:
+        if text:
+            lines += ['', text]
 
     for j in include:
         j['timeout'] = min(MAX_MINUTES, MINUTES_EXTRA +
@@ -183,6 +265,8 @@ def main():
         'found': bool(include),
         'labels': list(jobs),
         'jobs': jobs,
+        'note': note,
+        'error': error,
         'summary': '\n'.join(lines),
     }))
 
