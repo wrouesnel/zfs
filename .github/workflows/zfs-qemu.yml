@@ -203,12 +203,22 @@ jobs:
       run: .github/workflows/scripts/qemu-4-build.sh --poweroff --enable-debug ${{ matrix.os }}
 
     - name: Setup testing machines
+      id: setup-vms
       if: env.REUSED_JOB == ''
       timeout-minutes: 5
       run: .github/workflows/scripts/qemu-5-setup.sh
 
-    - name: Run tests
+    # Fails the job if the packages don't import a pool at boot, but
+    # the tests still run.
+    - name: Check boot-time pool import
       if: env.REUSED_JOB == ''
+      timeout-minutes: 10
+      run: .github/workflows/scripts/qemu-5-boot-import.sh
+
+    - name: Run tests
+      if: >-
+        env.REUSED_JOB == '' && !cancelled() &&
+        steps.setup-vms.outcome == 'success'
       timeout-minutes: 300
       run: .github/workflows/scripts/qemu-6-tests.sh
       env:
