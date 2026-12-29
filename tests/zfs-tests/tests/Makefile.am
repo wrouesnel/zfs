@@ -2315,6 +2315,7 @@ ZTS_SCRIPT_FILES = \
 	functional/removal/cleanup.ksh \
 	functional/removal/removal_all_vdev.ksh \
 	functional/removal/removal_cancel.ksh \
+	functional/removal/removal_cancel_running.ksh \
 	functional/removal/removal_check_space.ksh \
 	functional/removal/removal_condense_export.ksh \
 	functional/removal/removal_gaps_unallocated.ksh \
