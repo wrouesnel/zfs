@@ -264,6 +264,12 @@ or by an export.
 holds such a suspend, once it has found the removal but before it tells the
 removal to stop.
 A failed import reaches it with the pool namespace lock held.
+.Sy vdev_removal:cancel
+holds
+.Nm zpool Cm remove Fl s
+once it has suspended the removal but before it cancels it.
+The paused command holds the pool open, so the pool can't be exported until the
+handler is cleared.
 A thread paused at
 .Sy dsl_prop:hasrecvd ,
 where a receive or a property change marks a dataset as having received

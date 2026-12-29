@@ -2099,6 +2099,8 @@ spa_vdev_remove_cancel(spa_t *spa)
 {
 	spa_vdev_remove_suspend(spa);
 
+	(void) ZINJECT_POINT(spa, "vdev_removal:cancel", NULL);
+
 	if (spa->spa_vdev_removal == NULL)
 		return (ENOTACTIVE);
 
