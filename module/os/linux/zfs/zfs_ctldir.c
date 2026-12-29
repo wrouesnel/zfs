@@ -1372,14 +1372,28 @@ zfsctl_snapshot_unmount_nfs_flush(void)
 	 * init namespaces, so the only thing that prevents this from working
 	 * is if /proc is not mounted. That's the most unlikely thing of all,
 	 * and since this is best-effort, it will have to do.
+	 *
+	 * Both caches have to be flushed, as either can hold the mount. They
+	 * exist only if the nfsd module is loaded; without it, there is
+	 * nothing to do.
 	 */
 	char *argv[] = {
 	    "/bin/sh", "-c",
-	    "echo 1 > /proc/net/rpc/nfsd.h/flush ; "
-	    "echo 1 > /proc/net/rpc/nfsd.export/flush", NULL };
+	    "cd /proc/net || exit 1 ; "
+	    "set -- rpc/nfsd.* ; [ -e \"$1\" ] || exit 0 ; "
+	    "r=0 ; "
+	    "echo 1 > rpc/nfsd.fh/flush || r=1 ; "
+	    "echo 1 > rpc/nfsd.export/flush || r=1 ; "
+	    "exit $r", NULL };
 	char *envp[] = { NULL };
 
-	call_usermodehelper(argv[0], argv, envp, UMH_WAIT_PROC);
+	/* A negative error, or the exit status of the shell. */
+	int err = call_usermodehelper(argv[0], argv, envp, UMH_WAIT_PROC);
+	if (err != 0) {
+		cmn_err_once(CE_WARN, "ZFS: couldn't flush the caches of the "
+		    "NFS server (error %d). A snapshot that was used over NFS "
+		    "may stay busy.", err);
+	}
 }
 
 /*
