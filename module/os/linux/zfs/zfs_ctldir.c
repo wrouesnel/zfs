@@ -276,7 +276,8 @@
  * snapshot alive, preventing the operation. We try to detect this possibilty
  * in zfsctl_snapshot_unmount() by seeing if the snapshot is still alive
  * somewhere, and in those cases call zfsctl_snapshot_unmount_nfs_flush()
- * to flush the cache in the hopes it will release the mount. See those two
+ * to flush the cache in the hopes it will release the mount. That must never
+ * keep the kernel from flushing these caches for anyone else. See those two
  * functions for more info.
  *
  * ## Note for future spelunkers
@@ -1342,6 +1343,23 @@ zfsctl_snapshot_unmount_invalidate_task(void *arg)
 }
 
 /*
+ * What the helper below reports: 0 if it flushed the caches, or one of these
+ * if it didn't, because the kernel would have put the flush off.
+ */
+#define	NFS_FLUSH_SAME_SECOND	2	/* until the next second */
+#define	NFS_FLUSH_AHEAD		3	/* for longer than that */
+
+/*
+ * The last flush we did (when it started, in which second, for which process),
+ * and the last process that waited for the next second.
+ */
+static DEFINE_MUTEX(zfsctl_nfs_flush_lock);
+static hrtime_t zfsctl_nfs_flush_start;
+static time64_t zfsctl_nfs_flush_sec;
+static pid_t zfsctl_nfs_flush_tgid;
+static pid_t zfsctl_nfs_flush_waiter;
+
+/*
  * Flush the kernel's NFS export table.
  *
  * If the snapshot dir has been used over NFS, the relevant entries in the
@@ -1353,8 +1371,8 @@ zfsctl_snapshot_unmount_invalidate_task(void *arg)
  * paths related to the path we're unmounting, but that's a lot more involved
  * for minimal gain.
  */
-static void
-zfsctl_snapshot_unmount_nfs_flush(void)
+static int
+zfsctl_nfs_flush_helper(void)
 {
 	/*
 	 * We use a userspace callout for this, as there are no kernel APIs
@@ -1376,24 +1394,102 @@ zfsctl_snapshot_unmount_nfs_flush(void)
 	 * Both caches have to be flushed, as either can hold the mount. They
 	 * exist only if the nfsd module is loaded; without it, there is
 	 * nothing to do.
+	 *
+	 * Reading the files gives the time of the last flush. See
+	 * zfsctl_snapshot_unmount_nfs_flush() for why it has to have passed.
 	 */
+	char now[24];
+	(void) snprintf(now, sizeof (now), "%lld",
+	    (longlong_t)gethrestime_sec());
+
 	char *argv[] = {
 	    "/bin/sh", "-c",
 	    "cd /proc/net || exit 1 ; "
 	    "set -- rpc/nfsd.* ; [ -e \"$1\" ] || exit 0 ; "
+	    "read a < rpc/nfsd.fh/flush || exit 1 ; "
+	    "read b < rpc/nfsd.export/flush || exit 1 ; "
+	    "[ $a -gt $0 ] || [ $b -gt $0 ] && exit 3 ; "
+	    "[ $a -eq $0 ] || [ $b -eq $0 ] && exit 2 ; "
 	    "r=0 ; "
 	    "echo 1 > rpc/nfsd.fh/flush || r=1 ; "
 	    "echo 1 > rpc/nfsd.export/flush || r=1 ; "
-	    "exit $r", NULL };
+	    "exit $r",
+	    now,	/* $0 */
+	    NULL };
 	char *envp[] = { NULL };
 
-	/* A negative error, or the exit status of the shell. */
+	/* A negative error, or the wait status of the shell. */
 	int err = call_usermodehelper(argv[0], argv, envp, UMH_WAIT_PROC);
+	if (err == NFS_FLUSH_SAME_SECOND << 8 || err == NFS_FLUSH_AHEAD << 8)
+		return (err >> 8);
 	if (err != 0) {
 		cmn_err_once(CE_WARN, "ZFS: couldn't flush the caches of the "
 		    "NFS server (error %d). A snapshot that was used over NFS "
 		    "may stay busy.", err);
 	}
+	return (err);
+}
+
+/*
+ * Flush the NFS caches, unless that would make things worse.
+ *
+ * The kernel doesn't flush a cache twice in the same second. Instead, it moves
+ * the flush time of the cache one second ahead, and one more for each further
+ * attempt. Until that time has passed, nothing at all is flushed, no matter
+ * who asks, so file systems that were used over NFS can't be unmounted and
+ * their pools can't be exported. We're called for each snapshot that is still
+ * mounted, which can be thousands in one command, so without care we could
+ * cause that for many minutes, for the whole system. Better to leave our
+ * snapshot busy than to do that, so only flush if the flush time has passed.
+ *
+ * If someone else has flushed in this second, waiting for the next one is
+ * enough. Each process does that only once, so it doesn't add up, and never
+ * with the namespace lock held. Callers don't hold a pool config lock, see
+ * zfs_unmount_snap().
+ */
+static void
+zfsctl_snapshot_unmount_nfs_flush(void)
+{
+	hrtime_t called = gethrtime();
+	pid_t self = current->tgid;
+
+	mutex_lock(&zfsctl_nfs_flush_lock);
+
+	/* A flush that started after we were called did our work too. */
+	if (zfsctl_nfs_flush_start > called)
+		goto out;
+
+	/* Nothing to gain from a second flush in the same second. */
+	if (zfsctl_nfs_flush_tgid == self &&
+	    zfsctl_nfs_flush_sec == gethrestime_sec())
+		goto out;
+
+	hrtime_t start = gethrtime();
+	time64_t sec = gethrestime_sec();
+	int err = zfsctl_nfs_flush_helper();
+
+	if (err == NFS_FLUSH_SAME_SECOND && zfsctl_nfs_flush_waiter != self &&
+	    !spa_namespace_held()) {
+		inode_timespec_t ts;
+
+		zfsctl_nfs_flush_waiter = self;
+		gethrestime(&ts);
+		if (ts.tv_sec == sec) {
+			(void) schedule_timeout_interruptible(
+			    NSEC_TO_TICK((NANOSEC - ts.tv_nsec)) + 1);
+		}
+		start = gethrtime();
+		sec = gethrestime_sec();
+		err = zfsctl_nfs_flush_helper();
+	}
+
+	if (err == 0) {
+		zfsctl_nfs_flush_start = start;
+		zfsctl_nfs_flush_sec = sec;
+		zfsctl_nfs_flush_tgid = self;
+	}
+out:
+	mutex_unlock(&zfsctl_nfs_flush_lock);
 }
 
 /*
