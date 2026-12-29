@@ -162,7 +162,7 @@ uint_t vdev_removal_max_span = 32 * 1024;
 #define	VDEV_REMOVAL_ZAP_OBJS	"lzap"
 
 static __attribute__((noreturn)) void spa_vdev_remove_thread(void *arg);
-static int spa_vdev_remove_cancel_impl(spa_t *spa);
+static int spa_vdev_remove_cancel_impl(spa_t *spa, uint64_t *vdev);
 
 /* A pause at "vdev_removal:copy" ends when this is true. */
 static boolean_t
@@ -650,10 +650,17 @@ spa_remove_init(spa_t *spa)
 void
 spa_restart_removal(spa_t *spa)
 {
-	spa_vdev_removal_t *svr = spa->spa_vdev_removal;
+	dsl_pool_t *dp = spa_get_dsl(spa);
 
-	if (svr == NULL)
+	if (spa->spa_vdev_removal == NULL)
 		return;
+
+	/*
+	 * Keep out the sync task that cancels the removal: once it has checked
+	 * that there is no thread, none may start.
+	 */
+	dsl_pool_config_enter(dp, FTAG);
+	spa_vdev_removal_t *svr = spa->spa_vdev_removal;
 
 	/*
 	 * In general when this function is called there is no
@@ -664,16 +671,16 @@ spa_restart_removal(spa_t *spa)
 	 * import a pool that has an ongoing removal we don't
 	 * want to spawn a second thread.
 	 */
-	if (svr->svr_thread != NULL)
+	if (svr == NULL || svr->svr_thread != NULL || !spa_writeable(spa)) {
+		dsl_pool_config_exit(dp, FTAG);
 		return;
-
-	if (!spa_writeable(spa))
-		return;
+	}
 
 	zfs_dbgmsg("restarting removal of %llu",
 	    (u_longlong_t)svr->svr_vdev_id);
 	svr->svr_thread = thread_create(NULL, 0, spa_vdev_remove_thread, spa,
 	    0, &p0, TS_RUN, minclsyspri);
+	dsl_pool_config_exit(dp, FTAG);
 }
 
 /*
@@ -1645,6 +1652,7 @@ spa_vdev_remove_thread(void *arg)
 {
 	spa_t *spa = arg;
 	spa_vdev_removal_t *svr = spa->spa_vdev_removal;
+	uint64_t vdev_id = svr->svr_vdev_id;
 	vdev_copy_arg_t vca;
 	uint64_t max_alloc = spa_remove_max_segment(spa);
 	uint64_t last_txg = 0;
@@ -1870,7 +1878,7 @@ again:
 			    "[read_error_bytes=%llu] [write_error_bytes=%llu]",
 			    (u_longlong_t)vca.vca_read_error_bytes,
 			    (u_longlong_t)vca.vca_write_error_bytes);
-			spa_vdev_remove_cancel_impl(spa);
+			spa_vdev_remove_cancel_impl(spa, &vdev_id);
 		}
 	} else {
 		ASSERT0(zfs_range_tree_space(svr->svr_allocd_segs));
@@ -1926,12 +1934,22 @@ vdev_prop_allocating_off(vdev_t *vd)
 static int
 spa_vdev_remove_cancel_check(void *arg, dmu_tx_t *tx)
 {
-	(void) arg;
+	uint64_t *vdev = arg;
 	spa_t *spa = dmu_tx_pool(tx)->dp_spa;
+	spa_vdev_removal_t *svr = spa->spa_vdev_removal;
 
-	if (spa->spa_vdev_removal == NULL)
+	if (svr == NULL || (vdev != NULL && *vdev != svr->svr_vdev_id))
 		return (ENOTACTIVE);
-	return (0);
+
+	/*
+	 * A thread can have started since the caller suspended the removal:
+	 * that of the next removal, or this removal's again, after a failed
+	 * export.  It has to be suspended before we can cancel.
+	 */
+	mutex_enter(&svr->svr_lock);
+	boolean_t running = (svr->svr_thread != NULL);
+	mutex_exit(&svr->svr_lock);
+	return (running ? EBUSY : 0);
 }
 
 /*
@@ -2086,11 +2104,14 @@ spa_vdev_remove_cancel_sync(void *arg, dmu_tx_t *tx)
 }
 
 static int
-spa_vdev_remove_cancel_impl(spa_t *spa)
+spa_vdev_remove_cancel_impl(spa_t *spa, uint64_t *vdev)
 {
-	int error = dsl_sync_task(spa->spa_name, spa_vdev_remove_cancel_check,
-	    spa_vdev_remove_cancel_sync, NULL, 0,
-	    ZFS_SPACE_CHECK_EXTRA_RESERVED);
+	int error;
+
+	while ((error = dsl_sync_task(spa->spa_name,
+	    spa_vdev_remove_cancel_check, spa_vdev_remove_cancel_sync, vdev, 0,
+	    ZFS_SPACE_CHECK_EXTRA_RESERVED)) == EBUSY)
+		spa_vdev_remove_suspend(spa);
 	return (error);
 }
 
@@ -2104,7 +2125,7 @@ spa_vdev_remove_cancel(spa_t *spa)
 	if (spa->spa_vdev_removal == NULL)
 		return (ENOTACTIVE);
 
-	return (spa_vdev_remove_cancel_impl(spa));
+	return (spa_vdev_remove_cancel_impl(spa, NULL));
 }
 
 void
