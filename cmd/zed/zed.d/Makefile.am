@@ -24,7 +24,8 @@ dist_zedexec_SCRIPTS = \
 	%D%/vdev_clear-sync-led.sh
 
 nodist_zedexec_SCRIPTS = \
-	%D%/history_event-zfs-list-cacher.sh
+	%D%/history_event-zfs-list-cacher.sh \
+	%D%/pool_export-zfs-import-late.sh
 
 SUBSTFILES += $(nodist_zedexec_SCRIPTS)
 
@@ -33,6 +34,7 @@ zedconfdefaults = \
 	data-notify.sh \
 	deadman-sync-slot_off.sh \
 	history_event-zfs-list-cacher.sh \
+	pool_export-zfs-import-late.sh \
 	pool_import-sync-led.sh \
 	resilver_finish-notify.sh \
 	resilver_finish-start-scrub.sh \

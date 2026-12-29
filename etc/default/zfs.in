@@ -80,6 +80,18 @@ DO_OVERLAY_MOUNTS='no'
 # do the same, but on a case-to-case basis.
 ZPOOL_IMPORT_OPTS=""
 
+# With systemd: how many seconds may the boot wait for pools whose devices
+# aren't there yet?  This only happens if a pool that was imported when the
+# system went down is missing, or some of its devices are.  The boot goes on as
+# soon as they are there.  After that, or with 0, the pool is imported in the
+# background when its devices appear.  This doesn't apply to the root pool, nor
+# to devices that crypttab leaves locked (noauto or _netdev).
+#ZFS_IMPORT_WAIT="15"
+
+# When only some devices of a missing pool have appeared after that, how many
+# seconds to wait for the others before the pool is imported without them.
+#ZFS_IMPORT_LATE_TIMEOUT="90"
+
 # Full path to the ZFS cache file?
 # See "cachefile" in zpool(8).
 # The default is "@sysconfdir@/zfs/zpool.cache".

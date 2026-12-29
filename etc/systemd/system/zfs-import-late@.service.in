@@ -1,0 +1,13 @@
+[Unit]
+Description=Import ZFS pool %I when its devices appear
+Documentation=man:zpool-import(8)
+
+# Started by zfs-import-late.service for a pool that wasn't imported at boot.
+# Nothing waits for this unit, so it has as much time as it takes.  Its status
+# says what is missing.
+
+[Service]
+Type=simple
+NotifyAccess=all
+EnvironmentFile=-@initconfdir@/zfs
+ExecStart=@zfsexecdir@/zfs-import-pool --late "%I"
