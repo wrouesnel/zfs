@@ -44,6 +44,19 @@ function set_removed_disk
 }
 
 #
+# Check the state of a disk that was missing when the pool was reopened.
+# It is REMOVED if ZFS had marked it so before the reopen, which keeps that
+# state. Otherwise, also if it was FAULTED, the reopen makes it UNAVAIL.
+#
+function check_missing_disk #pool disk
+{
+	typeset state=$(get_device_state $1 $2)
+
+	log_note "State of the missing disk $2: $state"
+	[[ $state == "UNAVAIL" || $state == "REMOVED" ]]
+}
+
+#
 # Generate random file of the given size in MiB
 #
 function generate_random_file #path size_mb

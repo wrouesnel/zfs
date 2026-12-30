@@ -60,7 +60,7 @@ default_mirror_setup_noexit $REMOVED_DISK_ID $DISK2
 remove_disk $REMOVED_DISK
 
 log_must zpool reopen $TESTPOOL
-log_must check_state $TESTPOOL "$REMOVED_DISK_ID" "unavail"
+log_must check_missing_disk $TESTPOOL "$REMOVED_DISK_ID"
 
 # 3. Write a test file to the pool and calculate its checksum.
 TESTFILE=/$TESTPOOL/data

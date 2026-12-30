@@ -25,7 +25,7 @@
 # STRATEGY:
 # 1. Create a pool.
 # 2. Remove a disk.
-# 3. Reopen a pool and verify if removed disk is marked as unavailable.
+# 3. Reopen a pool and verify if removed disk is marked as missing.
 # 4. "Plug back" disk.
 # 5. Reopen a pool and verify if removed disk is marked online again.
 # 6. Check if reopen caused resilver start.
@@ -51,9 +51,9 @@ scsi_host=$(get_scsi_host $REMOVED_DISK)
 default_mirror_setup_noexit $REMOVED_DISK_ID $DISK2
 # 2. Remove a disk.
 remove_disk $REMOVED_DISK
-# 3. Reopen a pool and verify if removed disk is marked as unavailable.
+# 3. Reopen a pool and verify if removed disk is marked as missing.
 log_must zpool reopen $TESTPOOL
-log_must check_state $TESTPOOL "$REMOVED_DISK_ID" "unavail"
+log_must check_missing_disk $TESTPOOL "$REMOVED_DISK_ID"
 # Write some data to the pool
 log_must generate_random_file /$TESTPOOL/data $SMALL_FILE_SIZE
 sync_pool $TESTPOOL
