@@ -402,6 +402,7 @@ ZTS_DATA_FILES = \
 	functional/nfs/nfs.kshlib \
 	functional/nfs/nfs_change.py \
 	functional/nfs/stream_seq.py \
+	functional/nfs/symlink_seq.dat.bz2 \
 	functional/nopwrite/nopwrite.shlib \
 	functional/no_space/enospc.cfg \
 	functional/online_offline/online_offline.cfg \
@@ -2115,6 +2116,7 @@ ZTS_SCRIPT_FILES = \
 	functional/nestedfs/nestedfs_001_pos.ksh \
 	functional/nestedfs/setup.ksh \
 	functional/nfs/nfs_change_high.ksh \
+	functional/nfs/nfs_change_symlink.ksh \
 	functional/nfs/nfs_change_unique.ksh \
 	functional/nopwrite/cleanup.ksh \
 	functional/nopwrite/nopwrite_copies.ksh \

@@ -942,7 +942,7 @@ tests = ['nestedfs_001_pos']
 tags = ['functional', 'nestedfs']
 
 [tests/functional/nfs]
-tests = ['nfs_change_high', 'nfs_change_unique']
+tests = ['nfs_change_high', 'nfs_change_symlink', 'nfs_change_unique']
 pre =
 post =
 tags = ['functional', 'nfs']
