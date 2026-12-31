@@ -3187,12 +3187,12 @@ function write_compressible
 		for (( i = 0; i < $nfiles; i++ )); do
 			truncate -s $file_bytes $dir/$fname.$i
 
-			# Write every third block to get 66% compression.
-			for (( j = 0; j < $blocks; j += 3 )); do
-				dd if=/dev/urandom of=$dir/$fname.$i \
-				    seek=$j bs=$bs_bytes count=1 \
-				    conv=notrunc >/dev/null 2>&1
-			done
+			# Write every third block to get 66% compression.  One
+			# process writes all of them: starting a dd for each
+			# takes minutes where dd is slow to start.
+			log_must stride_dd -i /dev/urandom \
+			    -o $dir/$fname.$i -b $bs_bytes \
+			    -c $(((blocks + 2) / 3)) -s 3
 		done
 	else
 		command -v fio > /dev/null || log_unsupported "fio missing"
