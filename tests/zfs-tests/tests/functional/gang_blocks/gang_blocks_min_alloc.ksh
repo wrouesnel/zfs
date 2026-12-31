@@ -52,8 +52,10 @@ function cleanup_min_alloc
 	[[ -n $writer ]] && wait $writer
 	destroy_pool $TESTPOOL
 	rm -f $VDEV
-	restore_tunable METASLAB_FORCE_GANGING
-	restore_tunable METASLAB_FORCE_GANGING_PCT
+	# Back to the group's values: setup.ksh saved the system's, and
+	# cleanup.ksh restores them after the group's last test.
+	log_must set_tunable64 METASLAB_FORCE_GANGING $FORCE_GANGING
+	log_must set_tunable32 METASLAB_FORCE_GANGING_PCT $FORCE_GANGING_PCT
 }
 
 function test_min_alloc
@@ -100,7 +102,6 @@ function test_min_alloc
 
 log_assert "Forced ganging doesn't fail blocks too small to gang."
 
-preamble
 log_onexit cleanup_min_alloc
 
 test_min_alloc 12 1500
