@@ -421,6 +421,9 @@ write_free_diffs(FILE *fp, differ_info_t *di, dmu_diff_record_t *dr)
 	return (0);
 }
 
+/*
+ * Returns the output stream, still open, or NULL if there is none.
+ */
 static void *
 differ(void *arg)
 {
@@ -433,7 +436,7 @@ differ(void *arg)
 		di->zerr = errno;
 		strlcpy(di->errbuf, zfs_strerror(errno), sizeof (di->errbuf));
 		(void) close(di->datafd);
-		return ((void *)-1);
+		return (NULL);
 	}
 
 	for (;;) {
@@ -471,17 +474,14 @@ differ(void *arg)
 			break;
 	}
 
-	(void) fclose(ofp);
+	(void) fflush(ofp);
 	(void) close(di->datafd);
-	if (err)
-		return ((void *)-1);
-	if (di->zerr) {
+	if (err == 0 && di->zerr) {
 		ASSERT(di->zerr == EPIPE);
 		(void) snprintf(di->errbuf, sizeof (di->errbuf),
 		    "Internal error: bad data from diff IOCTL");
-		return ((void *)-1);
 	}
-	return ((void *)0);
+	return (ofp);
 }
 
 static int
@@ -723,6 +723,11 @@ setup_differ_info(zfs_handle_t *zhp, const char *fromsnap,
 	return (0);
 }
 
+/*
+ * Write the differences to outfd.  Once the differ thread runs, this closes
+ * outfd, whether the diff works or not, after the temporary snapshot has been
+ * released.  If it fails before that, outfd is left open for the caller.
+ */
 int
 zfs_show_diffs(zfs_handle_t *zhp, int outfd, const char *fromsnap,
     const char *tosnap, int flags)
@@ -731,6 +736,7 @@ zfs_show_diffs(zfs_handle_t *zhp, int outfd, const char *fromsnap,
 	char errbuf[ERRBUFLEN];
 	differ_info_t di = { 0 };
 	pthread_t tid;
+	void *ofp;
 	int pipefd[2];
 	int iocerr;
 
@@ -785,10 +791,12 @@ zfs_show_diffs(zfs_handle_t *zhp, int outfd, const char *fromsnap,
 		} else if (errno != EPIPE || di.zerr == 0) {
 			zfs_error_aux(zhp->zfs_hdl, "%s", zfs_strerror(errno));
 		}
+		/* This ends the thread too: its read() gets end-of-file. */
 		(void) close(pipefd[1]);
-		(void) pthread_cancel(tid);
-		(void) pthread_join(tid, NULL);
+		(void) pthread_join(tid, &ofp);
 		teardown_differ_info(&di);
+		if (ofp != NULL)
+			(void) fclose(ofp);
 		if (di.zerr != 0 && di.zerr != EPIPE) {
 			zfs_error_aux(zhp->zfs_hdl, "%s",
 			    zfs_strerror(di.zerr));
@@ -799,9 +807,15 @@ zfs_show_diffs(zfs_handle_t *zhp, int outfd, const char *fromsnap,
 	}
 
 	(void) close(pipefd[1]);
-	(void) pthread_join(tid, NULL);
+	(void) pthread_join(tid, &ofp);
 
+	/*
+	 * Close the caller's descriptor last.  A reader that acts on
+	 * end-of-file must not find the temporary snapshot still held.
+	 */
 	teardown_differ_info(&di);
+	if (ofp != NULL)
+		(void) fclose(ofp);
 	if (di.zerr != 0) {
 		zfs_error_aux(zhp->zfs_hdl, "%s", zfs_strerror(di.zerr));
 		return (zfs_error(zhp->zfs_hdl, EZFS_DIFF, di.errbuf));
