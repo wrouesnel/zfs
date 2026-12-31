@@ -149,18 +149,24 @@ log_must eval "zfs recv $badrecv <$good"
 log_must cmp $cmnt/file $(get_prop mountpoint $badrecv)/file
 log_must zfs destroy -r $badrecv
 
-# So does a genuine raw stream, with OFF records and a compressed spill.
+# So does a genuine raw stream, with the file's lz4 record, OFF records and a
+# compressed spill.
 log_must eval "echo 'password' >$keyfile"
 log_must zfs create -o compression=lz4 -o xattr=sa -o encryption=on \
     -o keyformat=passphrase -o keylocation=file://$keyfile $esrc
 typeset emnt=$(get_prop mountpoint $esrc)
-log_must eval "yes 'raw write block' | head -c 16384 >$emnt/file"
+# 1024 lines of 16 bytes.
+log_must eval "printf 'raw write block\\n%.0s' {1..1024} >$emnt/file"
+log_must test "$(stat_size $emnt/file)" -eq 16384
 typeset xval=$(printf 'spill xattr value %.0s' {1..150})
 log_must set_xattr big "$xval" $emnt/file
 log_must zfs snapshot $esrc@s
 log_must eval "zfs send -w $esrc@s >$good"
+typeset lz4="^WRITE object = $(get_objnum $emnt/file) .* compression type = 15 "
+typeset same="logical_size = ([0-9]+) compressed_size = \\1 "
+log_must eval "zstream dump -v $good | grep -Eq '$lz4'"
 log_must eval "zstream dump -v $good | \\
-    grep -Eq '^WRITE .* compression type = 2 .*'"
+    grep -Eq '^WRITE .* compression type = 2 .* $same'"
 log_must eval "zstream dump -v $good | \\
     grep -Eq '^SPILL .* compression type = 15 .*'"
 log_must eval "zstream dump $good >$err"
