@@ -33,6 +33,11 @@
 #	  b. Degraded pool dRAID distributed spare active
 #	  c. Degraded pool hot spare active
 #
+#	Building a degraded pool takes most of the time.  So each pool is used
+#	for all vdevs to be added: an add that is refused and a dry run leave
+#	it unchanged.  The last add is a real one, of a different vdev for
+#	each pool, so that each vdev is also added for real.
+#
 
 verify_runnable "global"
 
@@ -105,6 +110,7 @@ set -A draid3_args "$vdev1" "draid3-0-0"
 
 typeset -i i=0
 typeset -i j=0
+typeset -i pools=0
 
 function zpool_create_degraded_add
 {
@@ -114,17 +120,21 @@ function zpool_create_degraded_add
 
 	i=0
 	while ((i < ${#create_args[@]})); do
+		log_must zpool create $TESTPOOL1 ${create_args[$i]}
+		log_must zpool offline -f $TESTPOOL1 ${rm_args[0]}
+		log_must zpool replace -w $TESTPOOL1 ${rm_args[0]} ${rm_args[1]}
+
 		j=0
 		while ((j < ${#add_args[@]})); do
-			log_must zpool create $TESTPOOL1 ${create_args[$i]}
-			log_must zpool offline -f $TESTPOOL1 ${rm_args[0]}
-			log_must zpool replace -w $TESTPOOL1 ${rm_args[0]} ${rm_args[1]}
-			log_must zpool add $TESTPOOL1 ${add_args[$j]}
-			log_must zpool destroy -f $TESTPOOL1
-			log_must zpool labelclear -f ${rm_args[0]}
-
+			log_must zpool add -n $TESTPOOL1 ${add_args[$j]}
 			((j += 1))
 		done
+		log_must zpool add $TESTPOOL1 \
+		    ${add_args[$((pools % ${#add_args[@]}))]}
+
+		log_must zpool destroy -f $TESTPOOL1
+		log_must zpool labelclear -f ${rm_args[0]}
+		((pools += 1))
 		((i += 1))
 	done
 }
@@ -137,18 +147,23 @@ function zpool_create_forced_degraded_add
 
 	i=0
 	while ((i < ${#create_args[@]})); do
+		log_must zpool create $TESTPOOL1 ${create_args[$i]}
+		log_must zpool offline -f $TESTPOOL1 ${rm_args[0]}
+		log_must zpool replace -w $TESTPOOL1 ${rm_args[0]} ${rm_args[1]}
+
 		j=0
 		while ((j < ${#add_args[@]})); do
-			log_must zpool create $TESTPOOL1 ${create_args[$i]}
-			log_must zpool offline -f $TESTPOOL1 ${rm_args[0]}
-			log_must zpool replace -w $TESTPOOL1 ${rm_args[0]} ${rm_args[1]}
 			log_mustnot zpool add $TESTPOOL1 ${add_args[$j]}
-			log_must zpool add --allow-replication-mismatch $TESTPOOL1 ${add_args[$j]}
-			log_must zpool destroy -f $TESTPOOL1
-			log_must zpool labelclear -f ${rm_args[0]}
-
+			log_must zpool add -n --allow-replication-mismatch \
+			    $TESTPOOL1 ${add_args[$j]}
 			((j += 1))
 		done
+		log_must zpool add --allow-replication-mismatch $TESTPOOL1 \
+		    ${add_args[$((pools % ${#add_args[@]}))]}
+
+		log_must zpool destroy -f $TESTPOOL1
+		log_must zpool labelclear -f ${rm_args[0]}
+		((pools += 1))
 		((i += 1))
 	done
 }
